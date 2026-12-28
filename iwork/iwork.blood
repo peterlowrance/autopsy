@@ -133,8 +133,8 @@ priv fn extract_images(
             break
         }
         let bytes = archive.bytes_at(entry_idx, zip_opts) catch {
-            _e => {
-                warnings.push("Failed to read iWork image ${path}")
+            e => {
+                warnings.push("Failed to read iWork image ${path}: ${std.text.show(e)}")
                 continue
             }
         }

@@ -188,7 +188,8 @@ test "extract_images flag gates embedded image extraction" {
 test "fuzz iwork extract never panics on arbitrary bytes" (seed: u64, mut random: std.Tape) {
     let _ = seed
     let buf = random.bytes(256u64)
-    let _res = try extract(buf.view_of(), "application/vnd.apple.pages", make_opts("application/vnd.apple.pages"))
+    let res = try extract(buf.view_of(), "application/vnd.apple.pages", make_opts("application/vnd.apple.pages"))
+    assert res.is_ok() || res.is_err()
 }
 
 test "tika corpus pages files" {

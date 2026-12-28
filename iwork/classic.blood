@@ -82,8 +82,8 @@ pub fn extract_classic_xml(
 
     loop {
         let step = scanner.next() catch {
-            _e => {
-                warnings.push("Classic iWork XML parse stopped early on malformed token")
+            e => {
+                warnings.push("Classic iWork XML parse stopped early: ${std.text.show(e)}")
                 break
             }
         }

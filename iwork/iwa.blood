@@ -56,6 +56,7 @@ const DEFAULT_TILE_SIZE: u64 = 256u64
 const IWORK_EPOCH_OFFSET: i64 = 978307200i64
 const SECONDS_PER_DAY: i64 = 86400i64
 
+@derive(Copy)
 priv struct IwaBudget {
     max_total: u64
     used: u64
@@ -76,6 +77,7 @@ priv fn IwaBudget.reserve(mut b: IwaBudget, add: u64) fails { autopsy.Error } {
     b.used += add
 }
 
+@derive(Copy)
 priv struct IwaMessageInfo {
     object_type: u32
     payload_len: u64
@@ -88,6 +90,7 @@ priv struct IwaObject {
     is_merge_patch: bool
 }
 
+@derive(Copy)
 priv struct ProtoStepBudget {
     steps: u64
     max_steps: u64
@@ -129,12 +132,12 @@ priv fn decode_iwa_stream_budgeted(data: [u8], mut budget: IwaBudget) -> Vec<u8>
         let payload = data[start..end]
         if chunk_type == 0u8 {
             let expected = snappy.uncompressed_length(payload) catch {
-                _e => fail autopsy.Error.Malformed,
+                e => fail autopsy.Error.Malformed,
             }
             budget.reserve(expected)?
             let remaining = budget.max_total - budget.used + expected
             let decoded = snappy.decompress(payload, remaining) catch {
-                _e => fail autopsy.Error.Malformed,
+                e => fail autopsy.Error.Malformed,
             }
             for byte in decoded.view_of() {
                 out.push(byte)
@@ -201,25 +204,25 @@ priv fn is_needed_object_type(object_type: u32) -> bool {
 
 priv fn parse_message_info(data: [u8]) -> Option<IwaMessageInfo> {
     let reader = proto.Reader.new(data, proto_opts_for(data.len())) catch {
-        _e => return .None,
+        proto.Error { .. } => return .None,
     }
     let obj_type: Option<u32> = .None
     let payload_len: Option<u64> = .None
     let base_index: Option<u64> = .None
     loop {
         let next_f = reader.next(data) catch {
-            _e => return .None,
+            proto.Error { .. } => return .None,
         }
         let .Some(f) = next_f else { break }
         let num = f.number()
         if num == 1u32 {
-            let v = reader.uint32(data, f) catch { _e => return .None }
+            let v = reader.uint32(data, f) catch { proto.Error { .. } => return .None }
             obj_type = .Some(v)
         } else if num == 3u32 {
-            let v = reader.uint64(data, f) catch { _e => return .None }
+            let v = reader.uint64(data, f) catch { proto.Error { .. } => return .None }
             payload_len = .Some(v)
         } else if num == 7u32 {
-            let v = reader.uint64(data, f) catch { _e => return .None }
+            let v = reader.uint64(data, f) catch { proto.Error { .. } => return .None }
             base_index = .Some(v)
         }
     }
@@ -234,27 +237,27 @@ priv fn parse_message_info(data: [u8]) -> Option<IwaMessageInfo> {
 
 priv fn parse_archive_info(data: [u8]) -> Option<(u64, bool, Vec<IwaMessageInfo>)> {
     let reader = proto.Reader.new(data, proto_opts_for(data.len())) catch {
-        _e => return .None,
+        proto.Error { .. } => return .None,
     }
     let identifier: Option<u64> = .None
     let should_merge = false
     let infos: Vec<IwaMessageInfo> = []
     loop {
         let next_f = reader.next(data) catch {
-            _e => return .None,
+            proto.Error { .. } => return .None,
         }
         let .Some(f) = next_f else { break }
         let num = f.number()
         if num == 1u32 {
-            let v = reader.uint64(data, f) catch { _e => return .None }
+            let v = reader.uint64(data, f) catch { proto.Error { .. } => return .None }
             identifier = .Some(v)
         } else if num == 2u32 {
-            let bytes = reader.bytes_view(data, f) catch { _e => return .None }
+            let bytes = reader.bytes_view(data, f) catch { proto.Error { .. } => return .None }
             if parse_message_info(bytes) is .Some(info) {
                 infos.push(info)
             }
         } else if num == 3u32 {
-            let v = reader.uint64(data, f) catch { _e => return .None }
+            let v = reader.uint64(data, f) catch { proto.Error { .. } => return .None }
             should_merge = v != 0u64
         }
     }
@@ -342,13 +345,13 @@ priv fn find_table_data_list(objects: Map<u64, Vec<IwaObject>>, id: u64) -> Opti
 
 priv fn read_reference_id(data: [u8]) -> Option<u64> {
     let reader = proto.Reader.new(data, proto_opts_for(data.len())) catch {
-        _e => return .None,
+        proto.Error { .. } => return .None,
     }
     loop {
-        let next_f = reader.next(data) catch { _e => return .None }
+        let next_f = reader.next(data) catch { proto.Error { .. } => return .None }
         let .Some(f) = next_f else { break }
         if f.number() == 1u32 {
-            let v = reader.uint64(data, f) catch { _e => return .None }
+            let v = reader.uint64(data, f) catch { proto.Error { .. } => return .None }
             return .Some(v)
         }
     }
@@ -395,14 +398,14 @@ priv fn clean_storage_text(raw: str, mut out: Vec<str>) {
 
 priv fn extract_storage_field_lines(payload: [u8], target_field: u32, mut out: Vec<str>) {
     let reader = proto.Reader.new(payload, proto_opts_for(payload.len())) catch {
-        _e => return,
+        proto.Error { .. } => return,
     }
     let buf = std.bytes.Bytes.new()
     loop {
-        let next_f = reader.next(payload) catch { _e => break }
+        let next_f = reader.next(payload) catch { proto.Error { .. } => break }
         let .Some(f) = next_f else { break }
         if f.number() == target_field && f.wire() == proto.WireType.LengthDelimited {
-            let b = reader.bytes_view(payload, f) catch { _e => continue }
+            let b = reader.bytes_view(payload, f) catch { proto.Error { .. } => continue }
             if (try std.text.from_utf8_slice(b)) is .Ok(s) {
                 buf.push_str(s)
             }
@@ -415,21 +418,21 @@ priv fn extract_storage_field_lines(payload: [u8], target_field: u32, mut out: V
 
 priv fn extract_data_list_strings(payload: [u8], mut out: Vec<str>) {
     let reader = proto.Reader.new(payload, proto_opts_for(payload.len())) catch {
-        _e => return,
+        proto.Error { .. } => return,
     }
     loop {
-        let next_f = reader.next(payload) catch { _e => break }
+        let next_f = reader.next(payload) catch { proto.Error { .. } => break }
         let .Some(f) = next_f else { break }
         if f.number() == 3u32 && f.wire() == proto.WireType.LengthDelimited {
-            let entry_bytes = reader.bytes_view(payload, f) catch { _e => continue }
+            let entry_bytes = reader.bytes_view(payload, f) catch { proto.Error { .. } => continue }
             let er = proto.Reader.new(entry_bytes, proto_opts_for(entry_bytes.len())) catch {
-                _e => continue,
+                proto.Error { .. } => continue,
             }
             loop {
-                let ef_opt = er.next(entry_bytes) catch { _e => break }
+                let ef_opt = er.next(entry_bytes) catch { proto.Error { .. } => break }
                 let .Some(ef) = ef_opt else { break }
                 if ef.number() == 3u32 && ef.wire() == proto.WireType.LengthDelimited {
-                    let sb = er.bytes_view(entry_bytes, ef) catch { _e => continue }
+                    let sb = er.bytes_view(entry_bytes, ef) catch { proto.Error { .. } => continue }
                     if (try std.text.from_utf8_slice(sb)) is .Ok(s) {
                         let t = s.trim()
                         if !t.is_empty() {
@@ -754,26 +757,26 @@ priv fn format_iwork_date(seconds: f64) -> str {
 priv fn parse_string_table(payload: [u8]) -> Map<i32, str> {
     let map: Map<i32, str> = Map.new()
     let reader = proto.Reader.new(payload, proto_opts_for(payload.len())) catch {
-        _e => return map,
+        proto.Error { .. } => return map,
     }
     loop {
-        let next_f = reader.next(payload) catch { _e => break }
+        let next_f = reader.next(payload) catch { proto.Error { .. } => break }
         let .Some(f) = next_f else { break }
         if f.number() == 3u32 && f.wire() == proto.WireType.LengthDelimited {
-            let entry = reader.bytes_view(payload, f) catch { _e => continue }
+            let entry = reader.bytes_view(payload, f) catch { proto.Error { .. } => continue }
             let er = proto.Reader.new(entry, proto_opts_for(entry.len())) catch {
-                _e => continue,
+                proto.Error { .. } => continue,
             }
             let key: Option<i32> = .None
             let val: Option<str> = .None
             loop {
-                let ef_opt = er.next(entry) catch { _e => break }
+                let ef_opt = er.next(entry) catch { proto.Error { .. } => break }
                 let .Some(ef) = ef_opt else { break }
                 if ef.number() == 1u32 {
-                    let k = er.int32(entry, ef) catch { _e => continue }
+                    let k = er.int32(entry, ef) catch { proto.Error { .. } => continue }
                     key = .Some(k)
                 } else if ef.number() == 3u32 && ef.wire() == proto.WireType.LengthDelimited {
-                    let sb = er.bytes_view(entry, ef) catch { _e => continue }
+                    let sb = er.bytes_view(entry, ef) catch { proto.Error { .. } => continue }
                     if (try std.text.from_utf8_slice(sb)) is .Ok(s) {
                         val = .Some(s)
                     }
@@ -790,26 +793,26 @@ priv fn parse_string_table(payload: [u8]) -> Map<i32, str> {
 priv fn parse_rich_text_table(payload: [u8], objects: Map<u64, Vec<IwaObject>>) -> Map<i32, str> {
     let map: Map<i32, str> = Map.new()
     let reader = proto.Reader.new(payload, proto_opts_for(payload.len())) catch {
-        _e => return map,
+        proto.Error { .. } => return map,
     }
     loop {
-        let next_f = reader.next(payload) catch { _e => break }
+        let next_f = reader.next(payload) catch { proto.Error { .. } => break }
         let .Some(f) = next_f else { break }
         if f.number() == 3u32 && f.wire() == proto.WireType.LengthDelimited {
-            let entry = reader.bytes_view(payload, f) catch { _e => continue }
+            let entry = reader.bytes_view(payload, f) catch { proto.Error { .. } => continue }
             let er = proto.Reader.new(entry, proto_opts_for(entry.len())) catch {
-                _e => continue,
+                proto.Error { .. } => continue,
             }
             let key: Option<i32> = .None
             let rt_id: Option<u64> = .None
             loop {
-                let ef_opt = er.next(entry) catch { _e => break }
+                let ef_opt = er.next(entry) catch { proto.Error { .. } => break }
                 let .Some(ef) = ef_opt else { break }
                 if ef.number() == 1u32 {
-                    let k = er.int32(entry, ef) catch { _e => continue }
+                    let k = er.int32(entry, ef) catch { proto.Error { .. } => continue }
                     key = .Some(k)
                 } else if ef.number() == 9u32 && ef.wire() == proto.WireType.LengthDelimited {
-                    let rb = er.bytes_view(entry, ef) catch { _e => continue }
+                    let rb = er.bytes_view(entry, ef) catch { proto.Error { .. } => continue }
                     rt_id = read_reference_id(rb)
                 }
             }
@@ -817,14 +820,14 @@ priv fn parse_rich_text_table(payload: [u8], objects: Map<u64, Vec<IwaObject>>) 
             let .Some(rid) = rt_id else { continue }
             let .Some(rt_payload) = find_object(objects, rid, RICH_TEXT_PAYLOAD_TYPE) else { continue }
             let rr = proto.Reader.new(rt_payload.view_of(), proto_opts_for(rt_payload.len())) catch {
-                _e => continue,
+                proto.Error { .. } => continue,
             }
             let st_id: Option<u64> = .None
             loop {
-                let rf_opt = rr.next(rt_payload.view_of()) catch { _e => break }
+                let rf_opt = rr.next(rt_payload.view_of()) catch { proto.Error { .. } => break }
                 let .Some(rf) = rf_opt else { break }
                 if rf.number() == 1u32 && rf.wire() == proto.WireType.LengthDelimited {
-                    let sb = rr.bytes_view(rt_payload.view_of(), rf) catch { _e => continue }
+                    let sb = rr.bytes_view(rt_payload.view_of(), rf) catch { proto.Error { .. } => continue }
                     st_id = read_reference_id(sb)
                 }
             }
@@ -1010,17 +1013,17 @@ priv fn fill_tile_rows(
     mut rows: Vec<Vec<str>>,
 ) {
     let reader = proto.Reader.new(payload, proto_opts_for(payload.len())) catch {
-        _e => return,
+        proto.Error { .. } => return,
     }
     loop {
-        let next_f = reader.next(payload) catch { _e => break }
+        let next_f = reader.next(payload) catch { proto.Error { .. } => break }
         let .Some(f) = next_f else { break }
         if f.number() != 5u32 || f.wire() != proto.WireType.LengthDelimited {
             continue
         }
-        let rbytes = reader.bytes_view(payload, f) catch { _e => continue }
+        let rbytes = reader.bytes_view(payload, f) catch { proto.Error { .. } => continue }
         let rr = proto.Reader.new(rbytes, proto_opts_for(rbytes.len())) catch {
-            _e => continue,
+            proto.Error { .. } => continue,
         }
         let row_idx: Option<u64> = .None
         let storage_mod: Vec<u8> = []
@@ -1029,22 +1032,22 @@ priv fn fill_tile_rows(
         let offsets_old: Vec<u8> = []
         let wide = false
         loop {
-            let rf_opt = rr.next(rbytes) catch { _e => break }
+            let rf_opt = rr.next(rbytes) catch { proto.Error { .. } => break }
             let .Some(rf) = rf_opt else { break }
             let rnum = rf.number()
             if rnum == 1u32 {
-                let v = rr.uint64(rbytes, rf) catch { _e => continue }
+                let v = rr.uint64(rbytes, rf) catch { proto.Error { .. } => continue }
                 row_idx = .Some(v)
             } else if rnum == 6u32 && rf.wire() == proto.WireType.LengthDelimited {
-                storage_mod = rr.bytes(rbytes, rf) catch { _e => continue }
+                storage_mod = rr.bytes(rbytes, rf) catch { proto.Error { .. } => continue }
             } else if rnum == 7u32 && rf.wire() == proto.WireType.LengthDelimited {
-                offsets_mod = rr.bytes(rbytes, rf) catch { _e => continue }
+                offsets_mod = rr.bytes(rbytes, rf) catch { proto.Error { .. } => continue }
             } else if rnum == 3u32 && rf.wire() == proto.WireType.LengthDelimited {
-                storage_old = rr.bytes(rbytes, rf) catch { _e => continue }
+                storage_old = rr.bytes(rbytes, rf) catch { proto.Error { .. } => continue }
             } else if rnum == 4u32 && rf.wire() == proto.WireType.LengthDelimited {
-                offsets_old = rr.bytes(rbytes, rf) catch { _e => continue }
+                offsets_old = rr.bytes(rbytes, rf) catch { proto.Error { .. } => continue }
             } else if rnum == 8u32 {
-                let v = rr.uint64(rbytes, rf) catch { _e => continue }
+                let v = rr.uint64(rbytes, rf) catch { proto.Error { .. } => continue }
                 wide = v != 0u64
             }
         }
@@ -1098,29 +1101,29 @@ priv fn parse_numbers_table(table_id: u64, objects: Map<u64, Vec<IwaObject>>) ->
         return .None
     }
     let mr = proto.Reader.new(model.view_of(), proto_opts_for(model.len())) catch {
-        _e => return .None,
+        proto.Error { .. } => return .None,
     }
     let name = "Table"
     let num_rows: u64 = 0u64
     let num_cols: u64 = 0u64
     let data_store: Vec<u8> = []
     loop {
-        let f_opt = mr.next(model.view_of()) catch { _e => break }
+        let f_opt = mr.next(model.view_of()) catch { proto.Error { .. } => break }
         let .Some(f) = f_opt else { break }
         let num = f.number()
         if num == 8u32 && f.wire() == proto.WireType.LengthDelimited {
-            let nb = mr.bytes_view(model.view_of(), f) catch { _e => continue }
+            let nb = mr.bytes_view(model.view_of(), f) catch { proto.Error { .. } => continue }
             if (try std.text.from_utf8_slice(nb)) is .Ok(s) {
                 name = s
             }
         } else if num == 6u32 {
-            let v = mr.uint64(model.view_of(), f) catch { _e => continue }
+            let v = mr.uint64(model.view_of(), f) catch { proto.Error { .. } => continue }
             num_rows = v
         } else if num == 7u32 {
-            let v = mr.uint64(model.view_of(), f) catch { _e => continue }
+            let v = mr.uint64(model.view_of(), f) catch { proto.Error { .. } => continue }
             num_cols = v
         } else if num == 4u32 && f.wire() == proto.WireType.LengthDelimited {
-            data_store = mr.bytes(model.view_of(), f) catch { _e => continue }
+            data_store = mr.bytes(model.view_of(), f) catch { proto.Error { .. } => continue }
         }
     }
     if num_rows == 0u64 || num_cols == 0u64 || data_store.is_empty() {
@@ -1134,31 +1137,31 @@ priv fn parse_numbers_table(table_id: u64, objects: Map<u64, Vec<IwaObject>>) ->
     }
 
     let dsr = proto.Reader.new(data_store.view_of(), proto_opts_for(data_store.len())) catch {
-        _e => return .None,
+        proto.Error { .. } => return .None,
     }
     let strings: Map<i32, str> = Map.new()
     let rich: Map<i32, str> = Map.new()
     let tile_storage: Vec<u8> = []
     loop {
-        let f_opt = dsr.next(data_store.view_of()) catch { _e => break }
+        let f_opt = dsr.next(data_store.view_of()) catch { proto.Error { .. } => break }
         let .Some(f) = f_opt else { break }
         let num = f.number()
         if num == 4u32 && f.wire() == proto.WireType.LengthDelimited {
-            let rb = dsr.bytes_view(data_store.view_of(), f) catch { _e => continue }
+            let rb = dsr.bytes_view(data_store.view_of(), f) catch { proto.Error { .. } => continue }
             if read_reference_id(rb) is .Some(sid) {
                 if find_table_data_list(objects, sid) is .Some(sp) {
                     strings = parse_string_table(sp.view_of())
                 }
             }
         } else if num == 17u32 && f.wire() == proto.WireType.LengthDelimited {
-            let rb = dsr.bytes_view(data_store.view_of(), f) catch { _e => continue }
+            let rb = dsr.bytes_view(data_store.view_of(), f) catch { proto.Error { .. } => continue }
             if read_reference_id(rb) is .Some(rid) {
                 if find_table_data_list(objects, rid) is .Some(rp) {
                     rich = parse_rich_text_table(rp.view_of(), objects)
                 }
             }
         } else if num == 3u32 && f.wire() == proto.WireType.LengthDelimited {
-            tile_storage = dsr.bytes(data_store.view_of(), f) catch { _e => continue }
+            tile_storage = dsr.bytes(data_store.view_of(), f) catch { proto.Error { .. } => continue }
         }
     }
 
@@ -1169,33 +1172,33 @@ priv fn parse_numbers_table(table_id: u64, objects: Map<u64, Vec<IwaObject>>) ->
 
     if !tile_storage.is_empty() {
         let tsr = proto.Reader.new(tile_storage.view_of(), proto_opts_for(tile_storage.len())) catch {
-            _e => return .Some((name, rows)),
+            proto.Error { .. } => return .Some((name, rows)),
         }
         let tile_size = DEFAULT_TILE_SIZE
         let tile_entries: Vec<(u64, u64)> = []
         loop {
-            let f_opt = tsr.next(tile_storage.view_of()) catch { _e => break }
+            let f_opt = tsr.next(tile_storage.view_of()) catch { proto.Error { .. } => break }
             let .Some(f) = f_opt else { break }
             if f.number() == 2u32 {
-                let v = tsr.uint64(tile_storage.view_of(), f) catch { _e => continue }
+                let v = tsr.uint64(tile_storage.view_of(), f) catch { proto.Error { .. } => continue }
                 if v > 0u64 {
                     tile_size = v
                 }
             } else if f.number() == 1u32 && f.wire() == proto.WireType.LengthDelimited {
-                let tb = tsr.bytes_view(tile_storage.view_of(), f) catch { _e => continue }
+                let tb = tsr.bytes_view(tile_storage.view_of(), f) catch { proto.Error { .. } => continue }
                 let tr = proto.Reader.new(tb, proto_opts_for(tb.len())) catch {
-                    _e => continue,
+                    proto.Error { .. } => continue,
                 }
                 let tidx: u64 = 0u64
                 let tid: Option<u64> = .None
                 loop {
-                    let tf_opt = tr.next(tb) catch { _e => break }
+                    let tf_opt = tr.next(tb) catch { proto.Error { .. } => break }
                     let .Some(tf) = tf_opt else { break }
                     if tf.number() == 1u32 {
-                        let v = tr.uint64(tb, tf) catch { _e => continue }
+                        let v = tr.uint64(tb, tf) catch { proto.Error { .. } => continue }
                         tidx = v
                     } else if tf.number() == 2u32 && tf.wire() == proto.WireType.LengthDelimited {
-                        let refb = tr.bytes_view(tb, tf) catch { _e => continue }
+                        let refb = tr.bytes_view(tb, tf) catch { proto.Error { .. } => continue }
                         tid = read_reference_id(refb)
                     }
                 }
@@ -1275,14 +1278,14 @@ priv fn extract_iwa_pages(
     let comment_texts: Vec<str> = []
     for path in doc_paths.view_of() {
         let raw = archive.bytes(path, zip_opts) catch {
-            _e => {
-                warnings.push("Failed to read iWork member ${path}")
+            e => {
+                warnings.push("Failed to read iWork member ${path}: ${std.text.show(e)}")
                 continue
             }
         }
         let stream = decode_iwa_stream_budgeted(raw.view_of(), mut budget) catch {
-            _e => {
-                warnings.push("Failed to decode iWork member ${path}")
+            e => {
+                warnings.push("Failed to decode iWork member ${path}: ${std.text.show(e)}")
                 continue
             }
         }
@@ -1310,10 +1313,16 @@ priv fn extract_iwa_pages(
     }
     for path in other_paths.view_of() {
         let raw = archive.bytes(path, zip_opts) catch {
-            _e => continue,
+            e => {
+                warnings.push("Skipped member ${path}: ${std.text.show(e)}")
+                continue
+            },
         }
         let stream = decode_iwa_stream_budgeted(raw.view_of(), mut budget) catch {
-            _e => continue,
+            e => {
+                warnings.push("Skipped iWork stream ${path}: ${std.text.show(e)}")
+                continue
+            },
         }
         let st = extract_storage_texts(stream.view_of())
         if !st.body.is_empty() || !st.comments.is_empty() {
@@ -1363,14 +1372,14 @@ priv fn extract_iwa_numbers(
             continue
         }
         let raw = archive.bytes(path, zip_opts) catch {
-            _e => {
-                warnings.push("Failed to read iWork member ${path}")
+            e => {
+                warnings.push("Failed to read iWork member ${path}: ${std.text.show(e)}")
                 continue
             }
         }
         let stream = decode_iwa_stream_budgeted(raw.view_of(), mut budget) catch {
-            _e => {
-                warnings.push("Failed to decode iWork member ${path}")
+            e => {
+                warnings.push("Failed to decode iWork member ${path}: ${std.text.show(e)}")
                 continue
             }
         }
@@ -1395,14 +1404,14 @@ priv fn extract_iwa_numbers(
 
     if doc_payload is .Some(dp) {
         let dr = proto.Reader.new(dp.view_of(), proto_opts_for(dp.len())) catch {
-            _e => return [],
+            proto.Error { .. } => return [],
         }
         let sheet_ids: Vec<u64> = []
         loop {
-            let f_opt = dr.next(dp.view_of()) catch { _e => break }
+            let f_opt = dr.next(dp.view_of()) catch { proto.Error { .. } => break }
             let .Some(f) = f_opt else { break }
             if f.number() == 1u32 && f.wire() == proto.WireType.LengthDelimited {
-                let rb = dr.bytes_view(dp.view_of(), f) catch { _e => continue }
+                let rb = dr.bytes_view(dp.view_of(), f) catch { proto.Error { .. } => continue }
                 if read_reference_id(rb) is .Some(sid) {
                     sheet_ids.push(sid)
                 }
@@ -1415,20 +1424,20 @@ priv fn extract_iwa_numbers(
             }
             let .Some(sp) = find_object(objects, sid, SHEET_ARCHIVE_TYPE) else { continue }
             let sr = proto.Reader.new(sp.view_of(), proto_opts_for(sp.len())) catch {
-                _e => continue,
+                proto.Error { .. } => continue,
             }
             let sheet_name = "Sheet"
             let drawable_ids: Vec<u64> = []
             loop {
-                let f_opt = sr.next(sp.view_of()) catch { _e => break }
+                let f_opt = sr.next(sp.view_of()) catch { proto.Error { .. } => break }
                 let .Some(f) = f_opt else { break }
                 if f.number() == 1u32 && f.wire() == proto.WireType.LengthDelimited {
-                    let nb = sr.bytes_view(sp.view_of(), f) catch { _e => continue }
+                    let nb = sr.bytes_view(sp.view_of(), f) catch { proto.Error { .. } => continue }
                     if (try std.text.from_utf8_slice(nb)) is .Ok(s) {
                         sheet_name = s
                     }
                 } else if f.number() == 2u32 && f.wire() == proto.WireType.LengthDelimited {
-                    let db = sr.bytes_view(sp.view_of(), f) catch { _e => continue }
+                    let db = sr.bytes_view(sp.view_of(), f) catch { proto.Error { .. } => continue }
                     if read_reference_id(db) is .Some(did) {
                         drawable_ids.push(did)
                     }
@@ -1439,14 +1448,14 @@ priv fn extract_iwa_numbers(
             for did in drawable_ids.view_of() {
                 if find_object(objects, did, TABLE_INFO_TYPE) is .Some(ti) {
                     let tir = proto.Reader.new(ti.view_of(), proto_opts_for(ti.len())) catch {
-                        _e => continue,
+                        proto.Error { .. } => continue,
                     }
                     let model_id: Option<u64> = .None
                     loop {
-                        let f_opt = tir.next(ti.view_of()) catch { _e => break }
+                        let f_opt = tir.next(ti.view_of()) catch { proto.Error { .. } => break }
                         let .Some(f) = f_opt else { break }
                         if f.number() == 2u32 && f.wire() == proto.WireType.LengthDelimited {
-                            let rb = tir.bytes_view(ti.view_of(), f) catch { _e => continue }
+                            let rb = tir.bytes_view(ti.view_of(), f) catch { proto.Error { .. } => continue }
                             model_id = read_reference_id(rb)
                         }
                     }
@@ -1517,8 +1526,8 @@ priv fn extract_iwa_keynote(
     let slide_num: u64 = 1u64
     for path in slide_paths.view_of() {
         let raw = archive.bytes(path, zip_opts) catch {
-            _e => {
-                warnings.push("Failed to read iWork slide ${path}")
+            e => {
+                warnings.push("Failed to read iWork slide ${path}: ${std.text.show(e)}")
                 pages.push(autopsy.Page {
                     number: slide_num,
                     content: "",
@@ -1531,8 +1540,8 @@ priv fn extract_iwa_keynote(
             }
         }
         let stream = decode_iwa_stream_budgeted(raw.view_of(), mut budget) catch {
-            _e => {
-                warnings.push("Failed to decode iWork slide ${path}")
+            e => {
+                warnings.push("Failed to decode iWork slide ${path}: ${std.text.show(e)}")
                 pages.push(autopsy.Page {
                     number: slide_num,
                     content: "",
@@ -1575,10 +1584,16 @@ priv fn extract_iwa_keynote(
     let extra_lines: Vec<str> = []
     for path in other_paths.view_of() {
         let raw = archive.bytes(path, zip_opts) catch {
-            _e => continue,
+            e => {
+                warnings.push("Skipped member ${path}: ${std.text.show(e)}")
+                continue
+            },
         }
         let stream = decode_iwa_stream_budgeted(raw.view_of(), mut budget) catch {
-            _e => continue,
+            e => {
+                warnings.push("Skipped iWork stream ${path}: ${std.text.show(e)}")
+                continue
+            },
         }
         let st = extract_storage_texts(stream.view_of())
         for t in st.body.view_of() {
