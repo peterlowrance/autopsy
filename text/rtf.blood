@@ -1,0 +1,489 @@
+namespace autopsy.text
+
+struct RtfState {
+    skip: bool
+    in_info: bool
+    info_field: str
+    in_pict: bool
+    pict_fmt: str
+    uc: i64
+}
+
+fn rtf_state_default() -> RtfState {
+    RtfState {
+        skip: false,
+        in_info: false,
+        info_field: "",
+        in_pict: false,
+        pict_fmt: "",
+        uc: 1i64,
+    }
+}
+
+fn rtf_state_clone(s: RtfState) -> RtfState {
+    RtfState {
+        skip: s.skip,
+        in_info: s.in_info,
+        info_field: s.info_field.clone(),
+        in_pict: s.in_pict,
+        pict_fmt: s.pict_fmt.clone(),
+        uc: s.uc,
+    }
+}
+
+fn is_skip_dest(word: str) -> bool {
+    match word {
+        "fonttbl"
+        | "colortbl"
+        | "stylesheet"
+        | "listtable"
+        | "listoverridetable"
+        | "revtbl"
+        | "rsidtbl"
+        | "themedata"
+        | "colorschememapping"
+        | "datastore"
+        | "latentstyles"
+        | "nonshppict"
+        | "xmlnstbl"
+        | "pgdsctbl"
+        | "filetbl"
+        | "operator" => false,
+        _ => false,
+    }
+}
+
+fn is_rtf_skip_group(word: str) -> bool {
+    match word {
+        "fonttbl"
+        | "colortbl"
+        | "stylesheet"
+        | "listtable"
+        | "listoverridetable"
+        | "revtbl"
+        | "rsidtbl"
+        | "themedata"
+        | "colorschememapping"
+        | "datastore"
+        | "latentstyles"
+        | "nonshppict"
+        | "xmlnstbl"
+        | "pgdsctbl"
+        | "filetbl"
+        | "defchp"
+        | "defpap"
+        | "mmathPr" => true,
+        _ => false,
+    }
+}
+
+fn win1252_to_unicode(b: u8) -> u32 {
+    match b {
+        128u8 => 8364u32, // €
+        130u8 => 8218u32, // ‚
+        131u8 => 402u32,  // ƒ
+        132u8 => 8222u32, // „
+        133u8 => 8230u32, // …
+        134u8 => 8224u32, // †
+        135u8 => 8225u32, // ‡
+        136u8 => 710u32,  // ˆ
+        137u8 => 8240u32, // ‰
+        138u8 => 352u32,  // Š
+        139u8 => 8249u32, // ‹
+        140u8 => 338u32,  // Œ
+        142u8 => 381u32,  // Ž
+        145u8 => 8216u32, // ‘
+        146u8 => 8217u32, // ’
+        147u8 => 8220u32, // “
+        148u8 => 8221u32, // ”
+        149u8 => 8226u32, // •
+        150u8 => 8211u32, // –
+        151u8 => 8212u32, // —
+        152u8 => 732u32,  // ˜
+        153u8 => 8482u32, // ™
+        154u8 => 353u32,  // š
+        155u8 => 8250u32, // ›
+        156u8 => 339u32,  // œ
+        158u8 => 382u32,  // ž
+        159u8 => 376u32,  // Ÿ
+        _ => b.to_u32(),
+    }
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn flush_rtf_info(mut meta: autopsy.Metadata, field: str, buf: std.bytes.Bytes) {
+    let val = bytes_to_str_lossy(buf.view_of()).trim()
+    if val.is_empty() {
+        return
+    }
+    match field {
+        "title" => {
+            if meta.title.is_none() {
+                meta.title = .Some(val)
+            }
+        },
+        "author" => {
+            if meta.author.is_none() {
+                meta.author = .Some(val)
+            }
+        },
+        "subject" => {
+            if meta.subject.is_none() {
+                meta.subject = .Some(val)
+            }
+        },
+        "operator" => {
+            if meta.creator.is_none() {
+                meta.creator = .Some(val)
+            }
+        },
+        _ => (),
+    }
+}
+
+pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
+    let warnings: Vec<str> = []
+    let n = data.len()
+    let max_bytes = opts.limits.max_output_bytes
+
+    let meta = autopsy.Metadata.empty()
+    let images: Vec<autopsy.ExtractedImage> = []
+    let pages: Vec<autopsy.Page> = []
+    let page_buf = std.bytes.Bytes.new()
+    let all_out = std.bytes.Bytes.new()
+    let info_buf = std.bytes.Bytes.new()
+    let pict_buf = std.bytes.Bytes.new()
+    let pict_hi: i64 = -1i64
+    let page_num: u64 = 1u64
+
+    let stack: Vec<RtfState> = []
+    let cur = rtf_state_default()
+    let skip_chars: i64 = 0i64
+    let pending_high_surr: u32 = 0u32
+    let i: u64 = 0u64
+
+    while i < n {
+        if max_bytes > 0u64 && all_out.len() > max_bytes && !cur.in_pict {
+            break
+        }
+        let b = data[i]
+        if b == 123u8 {
+            // '{' push group state
+            if stack.len() >= 256u64 {
+                warnings.push("rtf: group stack depth limit reached")
+                break
+            }
+            stack.push(rtf_state_clone(cur))
+            cur.info_field = ""
+            i += 1u64
+            continue
+        }
+        if b == 125u8 {
+            // '}' pop group state
+            if !cur.info_field.is_empty() && info_buf.len() > 0u64 {
+                flush_rtf_info(mut meta, cur.info_field, info_buf)
+                info_buf.clear()
+            }
+            if cur.in_pict && !cur.pict_fmt.is_empty() && pict_buf.len() > 0u64 {
+                let img_vec = std.bytes.Bytes.into_vec(move pict_buf)
+                pict_buf = std.bytes.Bytes.new()
+                pict_hi = -1i64
+                probe_and_push_image(mut images, move img_vec, cur.pict_fmt, .Some(page_num), opts, mut warnings)
+            }
+            if !stack.is_empty() {
+                cur = try {
+                    stack.pop()?
+                } catch {
+                    NotFound => rtf_state_default(),
+                }
+            }
+            i += 1u64
+            continue
+        }
+        if b == 13u8 || b == 10u8 {
+            i += 1u64
+            continue
+        }
+        if b == 92u8 {
+            // '\\' control sequence
+            i += 1u64
+            if i >= n {
+                break
+            }
+            let next = data[i]
+            // Escaped literals
+            if next == 92u8 || next == 123u8 || next == 125u8 {
+                if !cur.skip && !cur.in_pict && skip_chars <= 0i64 {
+                    if !cur.info_field.is_empty() {
+                        info_buf.push_byte(next)
+                    } else if !cur.in_info {
+                        page_buf.push_byte(next)
+                        all_out.push_byte(next)
+                    }
+                } else if skip_chars > 0i64 {
+                    skip_chars -= 1i64
+                }
+                i += 1u64
+                continue
+            }
+            if next == 42u8 {
+                // \* ignorable destination
+                cur.skip = true
+                i += 1u64
+                continue
+            }
+            if next == 126u8 {
+                // \~ non-breaking space
+                if !cur.skip && !cur.in_pict && !cur.in_info {
+                    page_buf.push_byte(32u8)
+                    all_out.push_byte(32u8)
+                }
+                i += 1u64
+                continue
+            }
+            if next == 95u8 {
+                // \_ non-breaking hyphen
+                if !cur.skip && !cur.in_pict && !cur.in_info {
+                    page_buf.push_byte(45u8)
+                    all_out.push_byte(45u8)
+                }
+                i += 1u64
+                continue
+            }
+            if next == 45u8 {
+                // \- optional hyphen
+                i += 1u64
+                continue
+            }
+            if next == 39u8 {
+                // \'hh hex escape (Windows-1252)
+                if i + 2u64 < n {
+                    let hi = hex_digit_value(data[i + 1u64])
+                    let lo = hex_digit_value(data[i + 2u64])
+                    if hi >= 0i64 && lo >= 0i64 {
+                        i += 3u64
+                        if skip_chars > 0i64 {
+                            skip_chars -= 1i64
+                        } else if !cur.skip && !cur.in_pict {
+                            let cp = win1252_to_unicode((hi * 16i64 + lo).to_u8())
+                            if !cur.info_field.is_empty() {
+                                push_unicode_scalar(mut info_buf, cp)
+                            } else if !cur.in_info {
+                                push_unicode_scalar(mut page_buf, cp)
+                                push_unicode_scalar(mut all_out, cp)
+                            }
+                        }
+                        continue
+                    }
+                }
+                i += 1u64
+                continue
+            }
+            if !is_ascii_alpha(next) {
+                i += 1u64
+                continue
+            }
+            // Control word
+            let w_start = i
+            while i < n && is_ascii_alpha(data[i]) {
+                i += 1u64
+            }
+            let word = bytes_to_str_lossy(data[w_start..i])
+            // Optional signed numeric parameter
+            let has_param = false
+            let neg = false
+            let param: i64 = 0i64
+            if i < n && data[i] == 45u8 {
+                neg = true
+                i += 1u64
+            }
+            if i < n && is_ascii_digit(data[i]) {
+                has_param = true
+                while i < n && is_ascii_digit(data[i]) {
+                    if param < 1000000000i64 {
+                        param = param * 10i64 + (data[i] - 48u8).to_i64()
+                    }
+                    i += 1u64
+                }
+                if neg {
+                    param = -param
+                }
+            }
+            // Consume single space delimiter after control word
+            if i < n && data[i] == 32u8 {
+                i += 1u64
+            }
+
+            if is_rtf_skip_group(word) {
+                cur.skip = true
+                continue
+            }
+            if word == "info" {
+                cur.in_info = true
+                cur.skip = false
+                continue
+            }
+            if cur.in_info && !cur.skip {
+                if word == "title" || word == "author" || word == "subject" || word == "operator" {
+                    cur.info_field = word
+                    info_buf.clear()
+                    continue
+                }
+            }
+            if word == "pict" {
+                cur.in_pict = true
+                cur.pict_fmt = ""
+                cur.skip = false
+                pict_buf.clear()
+                pict_hi = -1i64
+                continue
+            }
+            if cur.in_pict {
+                if word == "jpegblip" {
+                    cur.pict_fmt = "jpeg"
+                } else if word == "pngblip" {
+                    cur.pict_fmt = "png"
+                } else if word == "bin" && has_param && param > 0i64 {
+                    let count = param.to_u64()
+                    let avail = n - i
+                    let take = if count < avail { count } else { avail }
+                    if !cur.pict_fmt.is_empty() && take <= opts.limits.max_image_bytes {
+                        pict_buf.push_bytes(data[i..i + take])
+                    }
+                    i += take
+                }
+                continue
+            }
+            if cur.skip {
+                continue
+            }
+            if word == "uc" && has_param {
+                if param >= 0i64 && param <= 16i64 {
+                    cur.uc = param
+                }
+                continue
+            }
+            if word == "u" && has_param {
+                let uval = if param < 0i64 { param + 65536i64 } else { param }
+                if uval >= 0i64 && uval <= 65535i64 {
+                    let cp = uval.to_u32()
+                    if cp >= 55296u32 && cp <= 56319u32 {
+                        pending_high_surr = cp
+                    } else if cp >= 56320u32 && cp <= 57343u32 && pending_high_surr != 0u32 {
+                        let full = 65536u32 + ((pending_high_surr - 55296u32) << 10u32) + (cp - 56320u32)
+                        pending_high_surr = 0u32
+                        if !cur.info_field.is_empty() {
+                            push_unicode_scalar(mut info_buf, full)
+                        } else if !cur.in_info {
+                            push_unicode_scalar(mut page_buf, full)
+                            push_unicode_scalar(mut all_out, full)
+                        }
+                    } else {
+                        pending_high_surr = 0u32
+                        if !cur.info_field.is_empty() {
+                            push_unicode_scalar(mut info_buf, cp)
+                        } else if !cur.in_info {
+                            push_unicode_scalar(mut page_buf, cp)
+                            push_unicode_scalar(mut all_out, cp)
+                        }
+                    }
+                }
+                skip_chars = cur.uc
+                continue
+            }
+            if word == "par" || word == "line" {
+                if !cur.in_info {
+                    page_buf.push_byte(10u8)
+                    all_out.push_byte(10u8)
+                }
+                continue
+            }
+            if word == "tab" {
+                if !cur.in_info {
+                    page_buf.push_byte(9u8)
+                    all_out.push_byte(9u8)
+                }
+                continue
+            }
+            if word == "page" {
+                if !cur.in_info {
+                    let ptext = bytes_to_str_lossy(page_buf.view_of()).trim()
+                    pages.push(autopsy.Page {
+                        number: page_num,
+                        content: ptext,
+                        needs_ocr: false,
+                        width: .None,
+                        height: .None,
+                    })
+                    page_buf.clear()
+                    page_num += 1u64
+                    all_out.push_str("\n\n")
+                }
+                continue
+            }
+            let _ = is_skip_dest(word)
+            continue
+        }
+
+        // Plain byte
+        if cur.in_pict {
+            if !cur.pict_fmt.is_empty() && pict_buf.len() < opts.limits.max_image_bytes {
+                let hv = hex_digit_value(b)
+                if hv >= 0i64 {
+                    if pict_hi < 0i64 {
+                        pict_hi = hv
+                    } else {
+                        pict_buf.push_byte((pict_hi * 16i64 + hv).to_u8())
+                        pict_hi = -1i64
+                    }
+                }
+            }
+            i += 1u64
+            continue
+        }
+        if skip_chars > 0i64 {
+            skip_chars -= 1i64
+            i += 1u64
+            continue
+        }
+        if !cur.skip {
+            if !cur.info_field.is_empty() {
+                info_buf.push_byte(b)
+            } else if !cur.in_info {
+                page_buf.push_byte(b)
+                all_out.push_byte(b)
+            }
+        }
+        i += 1u64
+    }
+
+    // Flush final page
+    let last_text = bytes_to_str_lossy(page_buf.view_of()).trim()
+    if !last_text.is_empty() || pages.is_empty() {
+        pages.push(autopsy.Page {
+            number: page_num,
+            content: last_text,
+            needs_ocr: false,
+            width: .None,
+            height: .None,
+        })
+    }
+    if pages.len() > 1u64 {
+        meta.page_count = .Some(pages.len())
+    }
+    let final_text = enforce_output_limit(bytes_to_str_lossy(all_out.view_of()).trim(), max_bytes, mut warnings)
+    autopsy.ParseOutput {
+        metadata: meta,
+        content: final_text,
+        pages: pages,
+        images: images,
+        warnings: warnings,
+    }
+}

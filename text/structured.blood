@@ -1,0 +1,286 @@
+namespace autopsy.text
+
+pub fn extract_xml(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
+    let warnings: Vec<str> = []
+    let scanner = xml.Scanner.new()
+    scanner.push(strip_utf8_bom(data))
+    scanner.finish()
+
+    let out = std.bytes.Bytes.new()
+    let need_space: bool = false
+    let failed: bool = false
+    loop {
+        let step = try {
+            scanner.next()?
+        } catch {
+            err => {
+                warnings.push("xml: parse error (${std.text.show(err)}); falling back to raw text")
+                failed = true
+                break
+            },
+        }
+        match step {
+            .Eof | .NeedMore => break,
+            .Token { token } => {
+                let raw = scanner.buffer()[token.body_start..token.body_end]
+                match token.kind {
+                    .Text => {
+                        let decoded = xml.decode(raw)
+                        let trimmed = decoded.trim()
+                        if !trimmed.is_empty() {
+                            if need_space && out.len() > 0u64 {
+                                out.push_byte(32u8)
+                            }
+                            out.push_str(trimmed)
+                            need_space = true
+                        }
+                    },
+                    .Cdata => {
+                        let s = bytes_to_str_lossy(raw)
+                        let trimmed = s.trim()
+                        if !trimmed.is_empty() {
+                            if need_space && out.len() > 0u64 {
+                                out.push_byte(32u8)
+                            }
+                            out.push_str(trimmed)
+                            need_space = true
+                        }
+                    },
+                    .StartTag | .EndTag | .EmptyTag => {
+                        if out.len() > 0u64 {
+                            need_space = true
+                        }
+                    },
+                    _ => (),
+                }
+            },
+        }
+        if opts.limits.max_output_bytes > 0u64 && out.len() > opts.limits.max_output_bytes {
+            break
+        }
+    }
+
+    let text = if failed && out.len() == 0u64 {
+        bytes_to_str_with_warning(data, mut warnings, "xml")
+    } else {
+        try {
+            out.to_str()?
+        } catch {
+            std.Malformed => bytes_to_str_lossy(out.view_of()),
+        }
+    }
+    let final_text = enforce_output_limit(text, opts.limits.max_output_bytes, mut warnings)
+    single_page_output(autopsy.Metadata.empty(), final_text, [], move warnings)
+}
+
+pub fn extract_markdown(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
+    let warnings: Vec<str> = []
+    let raw = bytes_to_str_with_warning(data, mut warnings, "markdown")
+    let meta = autopsy.Metadata.empty()
+    let body = raw.clone()
+
+    if raw.starts_with("---\n") || raw.starts_with("---\r\n") {
+        let start = if raw.starts_with("---\r\n") { 5u64 } else { 4u64 }
+        let end_idx = try {
+            raw.find_from("\n---", start)?
+        } catch {
+            NotFound => 0u64,
+        }
+        if end_idx > start {
+            let fm = raw[start..end_idx]
+            let after_marker = end_idx + 4u64
+            let body_start = if after_marker < raw.len() && raw.byte(after_marker) == 13u8 {
+                if after_marker + 1u64 < raw.len() && raw.byte(after_marker + 1u64) == 10u8 {
+                    after_marker + 2u64
+                } else {
+                    after_marker + 1u64
+                }
+            } else if after_marker < raw.len() && raw.byte(after_marker) == 10u8 {
+                after_marker + 1u64
+            } else {
+                after_marker
+            }
+            if body_start <= raw.len() {
+                body = raw[body_start..raw.len()].clone()
+            }
+            let lines = fm.lines()
+            for line in lines.view_of() {
+                let colon = try {
+                    line.find(":")?
+                } catch {
+                    NotFound => continue,
+                }
+                let k = ascii_lower(line[0..colon].trim())
+                let v_raw = line[colon + 1u64..line.len()].trim()
+                let v = strip_yaml_quotes(v_raw)
+                if v.is_empty() {
+                    continue
+                }
+                if k == "title" {
+                    meta.title = .Some(v)
+                } else if k == "author" {
+                    meta.author = .Some(v)
+                } else if k == "subject" || k == "description" {
+                    meta.subject = .Some(v)
+                } else if k == "date" || k == "created" {
+                    meta.created = .Some(v)
+                } else if k == "lang" || k == "language" {
+                    meta.language = .Some(v)
+                } else {
+                    meta.add_extra(k, v)
+                }
+            }
+        }
+    }
+
+    let final_text = enforce_output_limit(body, opts.limits.max_output_bytes, mut warnings)
+    single_page_output(meta, final_text, [], move warnings)
+}
+
+fn strip_yaml_quotes(s: str) -> str {
+    if s.len() >= 2u64 {
+        let first = s.byte(0u64)
+        let last = s.byte(s.len() - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            return s[1u64..s.len() - 1u64].clone()
+        }
+    }
+    s.clone()
+}
+
+pub fn extract_csv(data: [u8], is_tsv: bool, opts: autopsy.Options) -> autopsy.ParseOutput {
+    let warnings: Vec<str> = []
+    let clean = strip_utf8_bom(data)
+    let csv_opts = if is_tsv { csv.Options.tsv() } else { csv.Options.rfc4180() }
+    let rec = csv.OwnedRecord.new()
+    let rows: Vec<Vec<str>> = []
+    let max_cols: u64 = 0u64
+    let at: u64 = 0u64
+    let line: u64 = 1u64
+
+    loop {
+        let maybe_row = try {
+            csv.parse_record(clean, at, csv_opts, line, mut rec)?
+        } catch {
+            err => {
+                warnings.push("csv: malformed record (${std.text.show(err)}); stopping parse")
+                break
+            },
+        }
+        let .Some(row) = maybe_row else { break }
+        let cols: Vec<str> = []
+        for i in 0..rec.len() {
+            let cell = bytes_to_str_lossy(rec.field(i))
+            let escaped = cell.replace("|", "\\|").replace("\r\n", " ").replace("\n", " ")
+            cols.push(escaped)
+        }
+        if cols.len() > max_cols {
+            max_cols = cols.len()
+        }
+        rows.push(cols)
+        at = row.next
+        line = row.line
+        if at >= clean.len() {
+            break
+        }
+        if rows.len() >= 100000u64 {
+            warnings.push("csv: row limit reached")
+            break
+        }
+    }
+
+    let meta = autopsy.Metadata.empty()
+    meta.add_extra("rows", std.text.show(rows.len()))
+    meta.add_extra("columns", std.text.show(max_cols))
+
+    let out = std.bytes.Bytes.new()
+    if !rows.is_empty() && max_cols > 0u64 {
+        for r in 0..rows.len() {
+            let row_cells = rows[r].view_of()
+            out.push_str("| ")
+            for c in 0..max_cols {
+                if c > 0u64 {
+                    out.push_str(" | ")
+                }
+                if c < row_cells.len() {
+                    out.push_str(row_cells[c])
+                }
+            }
+            out.push_str(" |\n")
+            if r == 0u64 {
+                out.push_str("| ")
+                for c in 0..max_cols {
+                    if c > 0u64 {
+                        out.push_str(" | ")
+                    }
+                    out.push_str("---")
+                }
+                out.push_str(" |\n")
+            }
+            if opts.limits.max_output_bytes > 0u64 && out.len() > opts.limits.max_output_bytes {
+                break
+            }
+        }
+    }
+
+    let text = try {
+        out.to_str()?
+    } catch {
+        std.Malformed => bytes_to_str_lossy(out.view_of()),
+    }
+    let final_text = enforce_output_limit(text, opts.limits.max_output_bytes, mut warnings)
+    single_page_output(meta, final_text, [], move warnings)
+}
+
+pub fn extract_json(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
+    let warnings: Vec<str> = []
+    let raw = bytes_to_str_with_warning(data, mut warnings, "json")
+    let formatted = try {
+        std.json.format_pretty(raw)?
+    } catch {
+        std.json.Bad => {
+            warnings.push("json: malformed JSON; returning raw text")
+            raw
+        },
+    }
+    let final_text = enforce_output_limit(formatted, opts.limits.max_output_bytes, mut warnings)
+    single_page_output(autopsy.Metadata.empty(), final_text, [], move warnings)
+}
+
+pub fn extract_yaml(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
+    let warnings: Vec<str> = []
+    let raw = bytes_to_str_with_warning(data, mut warnings, "yaml")
+    let _parsed = try {
+        let _doc = yaml.parse(raw)?
+        true
+    } catch {
+        yaml.Error => {
+            warnings.push("yaml: invalid YAML; returning raw text")
+            false
+        },
+    }
+    let final_text = enforce_output_limit(raw, opts.limits.max_output_bytes, mut warnings)
+    single_page_output(autopsy.Metadata.empty(), final_text, [], move warnings)
+}
+
+pub fn extract_toml(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
+    let warnings: Vec<str> = []
+    let raw = bytes_to_str_with_warning(data, mut warnings, "toml")
+    let formatted = try {
+        toml.format(raw)?
+    } catch {
+        toml.Error => {
+            warnings.push("toml: invalid TOML; returning raw text")
+            raw
+        },
+    }
+    let final_text = enforce_output_limit(formatted, opts.limits.max_output_bytes, mut warnings)
+    single_page_output(autopsy.Metadata.empty(), final_text, [], move warnings)
+}
+
+pub fn extract_plain(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
+    let warnings: Vec<str> = []
+    let text = bytes_to_str_with_warning(data, mut warnings, "text")
+    let final_text = enforce_output_limit(text, opts.limits.max_output_bytes, mut warnings)
+    single_page_output(autopsy.Metadata.empty(), final_text, [], move warnings)
+}

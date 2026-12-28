@@ -1,0 +1,252 @@
+namespace autopsy.text
+
+fn read_tika_or_skip(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError => .None,
+    }
+}
+
+test "html metadata scripts entities tables links" {
+    let html_src = """
+        <html lang="en"><head>
+        <title>Annual Report &amp; Summary</title>
+        <meta name="author" content="Alice Smith">
+        <meta name="description" content="Q4 Results">
+        <style>body { color: red; }</style>
+        </head><body>
+        <script>alert("xss")</script>
+        <h1>Heading One</h1>
+        <p>Hello &lt;world&gt; &amp; <a href="https://example.com">Example</a>.</p>
+        <ul><li>Item A</li><li>Item B</li></ul>
+        <table><tr><th>Name</th><th>Score</th></tr><tr><td>Bob</td><td>42</td></tr></table>
+        </body></html>
+        """
+    let out = extract(std.bytes.of_str(html_src).view_of(), "text/html", autopsy.Options.default())?
+    assert out.metadata.title == .Some("Annual Report & Summary")
+    assert out.metadata.language == .Some("en")
+    assert out.metadata.author == .Some("Alice Smith")
+    assert out.metadata.subject == .Some("Q4 Results")
+    assert !out.content.contains("alert")
+    assert !out.content.contains("color: red")
+    assert out.content.contains("# Heading One")
+    assert out.content.contains("<world>")
+    assert out.content.contains("[Example](https://example.com)")
+    assert out.content.contains("- Item A")
+    assert out.content.contains("| Name | Score |")
+    assert out.content.contains("| --- | --- |")
+    assert out.content.contains("| Bob | 42 |")
+}
+
+test "html max_output_bytes truncation" {
+    let html_src = "<p>ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789</p>"
+    let lim = autopsy.Limits.default()
+    lim.max_output_bytes = 10u64
+    let opts = autopsy.Options {
+        limits: lim,
+        extract_images: true,
+        filename_hint: .None,
+        mime_hint: .None,
+    }
+    let out = extract(std.bytes.of_str(html_src).view_of(), "text/html", opts)?
+    assert out.content.len() <= 10u64
+    assert !out.warnings.is_empty()
+}
+
+test "eml rfc2047 folded headers multipart and png attachment" {
+    // 1x1 PNG in base64
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    let eml = "From: =?UTF-8?Q?Alice_Smith?= <alice@example.com>\r\n"
+    eml.push("To: bob@example.com\r\n")
+    eml.push("Subject: =?UTF-8?B?SGVsbG8gV29ybGQ=?=\r\n")
+    eml.push(" folded continuation\r\n")
+    eml.push("Date: Mon, 28 Dec 2026 12:00:00 +0000\r\n")
+    eml.push("Content-Type: multipart/mixed; boundary=\"BND123\"\r\n\r\n")
+    eml.push("--BND123\r\n")
+    eml.push("Content-Type: text/plain; charset=utf-8\r\n")
+    eml.push("Content-Transfer-Encoding: quoted-printable\r\n\r\n")
+    eml.push("Hello=20World!\r\n")
+    eml.push("--BND123\r\n")
+    eml.push("Content-Type: image/png; name=\"dot.png\"\r\n")
+    eml.push("Content-Transfer-Encoding: base64\r\n\r\n")
+    eml.push(png_b64)
+    eml.push("\r\n--BND123--\r\n")
+
+    let out = extract(std.bytes.of_str(eml).view_of(), "message/rfc822", autopsy.Options.default())?
+    assert out.metadata.title == .Some("Hello World folded continuation")
+    assert out.metadata.author == .Some("Alice Smith <alice@example.com>")
+    assert out.metadata.created == .Some("Mon, 28 Dec 2026 12:00:00 +0000")
+    assert out.content.contains("Hello World!")
+    assert out.images.len() == 1u64
+    assert out.images[0].format == "png"
+    assert out.images[0].width == .Some(1u32)
+    assert out.images[0].height == .Some(1u32)
+}
+
+test "eml html fallback when no plain part" {
+    let eml = "Subject: HTML Only\r\nContent-Type: text/html\r\n\r\n<h1>Hi</h1><p>Body</p>"
+    let out = extract(std.bytes.of_str(eml).view_of(), "message/rfc822", autopsy.Options.default())?
+    assert out.metadata.title == .Some("HTML Only")
+    assert out.content.contains("# Hi")
+    assert out.content.contains("Body")
+}
+
+test "rtf info metadata unicode hex page and embedded png" {
+    let rtf = "{\\rtf1\\ansi\\deff0"
+    rtf.push("{\\fonttbl{\\f0 Arial;}}")
+    rtf.push("{\\info{\\title My RTF Doc}{\\author Jane Doe}}")
+    rtf.push("Hello \\uc1\\u233? world\\par")
+    rtf.push("Page two\\page Second page\\par")
+    rtf.push("{\\pict\\pngblip 89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6364f8cf500f00038601805a347d6b0000000049454e44ae426082}")
+    rtf.push("}")
+    let out = extract(std.bytes.of_str(rtf).view_of(), "application/rtf", autopsy.Options.default())?
+    assert out.metadata.title == .Some("My RTF Doc")
+    assert out.metadata.author == .Some("Jane Doe")
+    assert !out.content.contains("Arial")
+    assert out.content.contains("Hello")
+    assert out.content.contains("Second page")
+    assert out.pages.len() >= 2u64
+    assert out.images.len() == 1u64
+    assert out.images[0].format == "png"
+    assert out.images[0].width == .Some(1u32)
+    assert out.images[0].height == .Some(1u32)
+}
+
+test "xml scanner text and cdata" {
+    let xml_src = "<?xml version=\"1.0\"?><root><item>Hello &amp; Bye</item><note><![CDATA[Raw data]]></note></root>"
+    let out = extract(std.bytes.of_str(xml_src).view_of(), "application/xml", autopsy.Options.default())?
+    assert out.content.contains("Hello & Bye")
+    assert out.content.contains("Raw data")
+}
+
+test "markdown yaml frontmatter" {
+    let md_src = "---\ntitle: \"Guide\"\nauthor: Bob\n---\n# Intro\nHello markdown."
+    let out = extract(std.bytes.of_str(md_src).view_of(), "text/markdown", autopsy.Options.default())?
+    assert out.metadata.title == .Some("Guide")
+    assert out.metadata.author == .Some("Bob")
+    assert out.content.contains("# Intro")
+    assert !out.content.contains("author: Bob")
+}
+
+test "csv and tsv markdown tables" {
+    let csv_src = "name,age\nAlice,30\nBob,25\n"
+    let out = extract(std.bytes.of_str(csv_src).view_of(), "text/csv", autopsy.Options.default())?
+    assert out.content.contains("| name | age |")
+    assert out.content.contains("| Alice | 30 |")
+    assert out.metadata.get_extra("rows") == .Some("3")
+    assert out.metadata.get_extra("columns") == .Some("2")
+
+    let tsv_src = "col1\tcol2\nval1\tval2\n"
+    let out2 = extract(std.bytes.of_str(tsv_src).view_of(), "text/tab-separated-values", autopsy.Options.default())?
+    assert out2.content.contains("| col1 | col2 |")
+}
+
+test "json yaml toml and plain fallback" {
+    let j = extract(std.bytes.of_str("{\"a\":1,\"b\":2}").view_of(), "application/json", autopsy.Options.default())?
+    assert j.content.contains("\"a\"")
+    assert j.warnings.is_empty()
+
+    let jbad = extract(std.bytes.of_str("{bad json").view_of(), "application/json", autopsy.Options.default())?
+    assert !jbad.warnings.is_empty()
+
+    let y = extract(std.bytes.of_str("key: value\nlist:\n  - one\n").view_of(), "application/yaml", autopsy.Options.default())?
+    assert y.content.contains("key: value")
+    assert y.warnings.is_empty()
+
+    let t = extract(std.bytes.of_str("title = \"demo\"\n[sec]\nx = 1\n").view_of(), "application/toml", autopsy.Options.default())?
+    assert t.content.contains("title")
+    assert t.warnings.is_empty()
+
+    // Invalid UTF-8 triggers lossy Latin-1 fallback warning
+    let bad_utf8: Vec<u8> = [72u8, 105u8, 32u8, 255u8, 33u8]
+    let p = extract(bad_utf8.view_of(), "text/plain", autopsy.Options.default())?
+    assert p.content.starts_with("Hi ")
+    assert !p.warnings.is_empty()
+}
+
+@overflow(wrap)
+fn lcg_next(x: u64) -> u64 {
+    x * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+test "property fuzz html eml rtf never panic" (seed: u64, mut random: std.Tape) {
+    let _ = random
+    let st: u64 = seed ^ 2654435761u64
+    let len = st % 128u64
+    let buf: Vec<u8> = []
+    for _ in 0..len {
+        st = lcg_next(st)
+        buf.push(((st >> 33u64) & 255u64).to_u8())
+    }
+    let opts = autopsy.Options.default()
+    let h = extract(buf.view_of(), "text/html", opts)?
+    let e = extract(buf.view_of(), "message/rfc822", opts)?
+    let r = extract(buf.view_of(), "application/rtf", opts)?
+    assert h.pages.len() >= 1u64
+    assert e.pages.len() >= 1u64
+    assert r.pages.len() >= 1u64
+}
+
+test "tika corpus html eml rtf and structured" {
+    let checked: u64 = 0u64
+    provide { std.sys.Host } {
+        let opts = autopsy.Options.default()
+    let html_paths: Vec<str> = [
+        "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-html-module/src/test/resources/test-documents/testHTML_charset_utf8.html",
+        "/home/antigravity/tika/tika-server/tika-server-standard/src/test/resources/test-documents/testHTML.html",
+        "/home/antigravity/tika/tika-java7/src/test/resources/test-documents/test.html",
+        "/home/antigravity/tika/overview.html",
+        "/home/antigravity/tika/tika-app/src/test/resources/test-data/testJsonMultipleInts.html",
+    ]
+    for p in html_paths.view_of() {
+        if read_tika_or_skip(p) is .Some(bytes) {
+            let out = extract(bytes.view_of(), "text/html", opts)?
+            assert out.pages.len() >= 1u64
+        }
+    }
+
+    let eml_paths: Vec<str> = [
+        "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-mail-module/src/test/resources/test-documents/testRFC822_dkim.eml",
+        "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-mail-module/src/test/resources/test-documents/testEmailWithPNGAtt.eml",
+        "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-mail-module/src/test/resources/test-documents/testRFC822_multipart_attachments.eml",
+        "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-mail-module/src/test/resources/test-documents/testGroupWiseEml.eml",
+        "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-mail-module/src/test/resources/test-documents/testRFC822_x-.eml",
+    ]
+    for p in eml_paths.view_of() {
+        if read_tika_or_skip(p) is .Some(bytes) {
+            let out = extract(bytes.view_of(), "message/rfc822", opts)?
+            assert out.pages.len() >= 1u64
+        }
+    }
+
+    let rtf_paths: Vec<str> = [
+        "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testRTFControls.rtf",
+        "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testRTFInvalidUnicode.rtf",
+        "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testRTFHexEscapeInsideWord.rtf",
+        "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/test_list_override.rtf",
+        "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testRTF_annotation_spacing.rtf",
+    ]
+    for p in rtf_paths.view_of() {
+        if read_tika_or_skip(p) is .Some(bytes) {
+            let out = extract(bytes.view_of(), "application/rtf", opts)?
+            assert out.pages.len() >= 1u64
+        }
+    }
+
+    if read_tika_or_skip("/home/antigravity/tika/tika-core/src/test/resources/org/apache/tika/mime/test-utf8.xml") is .Some(b) {
+        let _x = extract(b.view_of(), "application/xml", opts)?
+    }
+    if read_tika_or_skip("/home/antigravity/tika/tika-server/tika-server-standard/src/test/resources/test-documents/foo.csv") is .Some(b) {
+        let _c = extract(b.view_of(), "text/csv", opts)?
+    }
+    if read_tika_or_skip("/home/antigravity/tika/tika-server/tika-server-core/src/test/resources/config-examples/server-basic.json") is .Some(b) {
+        let _j = extract(b.view_of(), "application/json", opts)?
+    }
+    if read_tika_or_skip("/home/antigravity/tika/tika-server/tika-server-core/src/test/resources/test-documents/english.txt") is .Some(b) {
+        let _t = extract(b.view_of(), "text/plain", opts)?
+        checked += 1u64
+    }
+    }
+    assert checked > 0u64
+}
