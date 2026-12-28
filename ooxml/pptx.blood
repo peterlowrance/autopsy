@@ -1,0 +1,321 @@
+namespace autopsy.ooxml
+
+// PPTX (PresentationML) extractor.
+
+fn parse_slide_rids(xml_bytes: [u8]) -> Vec<str> {
+    let rids: Vec<str> = []
+    let sc = xml.Scanner.with_options(xml_opts())
+    sc.push(xml_bytes)
+    sc.finish()
+    let in_list: bool = false
+    loop {
+        let step = sc.next() catch { xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => break }
+        match step {
+            .Token { token } => {
+                let buf = sc.buffer()
+                let tag = tok_local(token, buf)
+                match token.kind {
+                    .StartTag => {
+                        if tag == "sldIdLst" {
+                            in_list = true
+                        } else if tag == "sldId" && in_list {
+                            if token.attr_qualified(buf, "r:id") is .Some(a) {
+                                rids.push(a.value(buf))
+                            } else if attr_by_local(token, buf, "id") is .Some(rid) {
+                                rids.push(rid)
+                            }
+                        }
+                    }
+                    .EmptyTag => {
+                        if tag == "sldId" && in_list {
+                            if token.attr_qualified(buf, "r:id") is .Some(a) {
+                                rids.push(a.value(buf))
+                            } else if attr_by_local(token, buf, "id") is .Some(rid) {
+                                rids.push(rid)
+                            }
+                        }
+                    }
+                    .EndTag => {
+                        if tag == "sldIdLst" {
+                            in_list = false
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            .NeedMore => break,
+            .Eof => break,
+        }
+    }
+    rids
+}
+
+fn slide_rels_path(slide_path: str) -> str {
+    let slash_idx: u64 = 0u64
+    let found: bool = false
+    for i in 0..slide_path.len() {
+        if slide_path.byte(i) == 47u8 { // '/'
+            slash_idx = i
+            found = true
+        }
+    }
+    if !found {
+        return "_rels/$slide_path.rels"
+    }
+    let dir = slide_path[0..slash_idx].clone()
+    let base = slide_path[(slash_idx + 1u64)..slide_path.len()].clone()
+    "$dir/_rels/$base.rels"
+}
+
+fn parent_dir(path: str) -> str {
+    let slash_idx: u64 = 0u64
+    let found: bool = false
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 {
+            slash_idx = i
+            found = true
+        }
+    }
+    if !found { "" } else { path[0..slash_idx].clone() }
+}
+
+fn extract_a_text(xml_bytes: [u8]) -> str {
+    let sc = xml.Scanner.with_options(xml_opts())
+    sc.push(xml_bytes)
+    sc.finish()
+    let out: str = ""
+    let in_t: bool = false
+    let cur_p: str = ""
+    loop {
+        let step = sc.next() catch { xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => break }
+        match step {
+            .Token { token } => {
+                let buf = sc.buffer()
+                let tag = tok_local(token, buf)
+                match token.kind {
+                    .StartTag => {
+                        if tag == "t" { in_t = true }
+                        else if tag == "p" { cur_p = "" }
+                    }
+                    .EmptyTag => {
+                        if tag == "br" { cur_p.push("\n") }
+                    }
+                    .Text | .Cdata => {
+                        if in_t {
+                            cur_p.push(tok_text_decoded(token, buf))
+                        }
+                    }
+                    .EndTag => {
+                        if tag == "t" { in_t = false }
+                        else if tag == "p" {
+                            let tr = cur_p.trim()
+                            if !tr.is_empty() {
+                                out.push(tr)
+                                out.push("\n")
+                            }
+                            cur_p = ""
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            .NeedMore => break,
+            .Eof => break,
+        }
+    }
+    out.trim()
+}
+
+pub fn extract_pptx(
+    archive: zip.Archive,
+    zopts: zip.Options,
+    opts: autopsy.Options,
+    move meta: autopsy.Metadata,
+    move warnings: Vec<str>,
+) -> autopsy.ParseOutput fails { autopsy.Error } {
+    let pres_bytes = match read_entry_opt(archive, "ppt/presentation.xml", zopts) {
+        .Some(b) => b,
+        .None => fail autopsy.Error.Malformed,
+    }
+    let pres_rels: Map<str, Rel> = match read_entry_opt(archive, "ppt/_rels/presentation.xml.rels", zopts) {
+        .Some(b) => parse_rels(b.view_of()),
+        .None => Map.new(),
+    }
+    let slide_rids = parse_slide_rids(pres_bytes.view_of())
+
+    let pages: Vec<autopsy.Page> = []
+    let full_parts: Vec<str> = []
+    let images: Vec<autopsy.ExtractedImage> = []
+    let seen_media: Set<str> = Set.new()
+    let slide_num: u64 = 1u64
+
+    for rid in slide_rids.view_of() {
+        if pages.len() >= opts.limits.max_pages {
+            warnings.push("slide limit exceeded; skipping remaining slides")
+            break
+        }
+        let slide_path = match pres_rels.lookup(rid) {
+            .Some(rel) => resolve_opc_path("ppt", rel.target),
+            .None => continue,
+        }
+        let .Some(sbytes) = read_entry_opt(archive, slide_path, zopts) else {
+            continue
+        }
+        let sdir = parent_dir(slide_path)
+        let srels: Map<str, Rel> = match read_entry_opt(archive, slide_rels_path(slide_path), zopts) {
+            .Some(rb) => parse_rels(rb.view_of()),
+            .None => Map.new(),
+        }
+
+        let sc = xml.Scanner.with_options(xml_opts())
+        sc.push(sbytes.view_of())
+        sc.finish()
+
+        let slide_text: str = ""
+        let in_t: bool = false
+        let in_p: bool = false
+        let p_text: str = ""
+        let in_tbl: bool = false
+        let in_tc: bool = false
+        let tbl_rows: Vec<Vec<str>> = []
+        let cur_row: Vec<str> = []
+        let cur_cell: str = ""
+
+        loop {
+            let step = sc.next() catch { xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => break }
+            match step {
+                .Token { token } => {
+                    let buf = sc.buffer()
+                    let tag = tok_local(token, buf)
+                    match token.kind {
+                        .StartTag => {
+                            if tag == "tbl" {
+                                in_tbl = true
+                                tbl_rows = []
+                            } else if tag == "tr" && in_tbl {
+                                cur_row = []
+                            } else if tag == "tc" && in_tbl {
+                                in_tc = true
+                                cur_cell = ""
+                            } else if tag == "p" {
+                                in_p = true
+                                p_text = ""
+                            } else if tag == "t" {
+                                in_t = true
+                            } else if tag == "blip" {
+                                if attr_by_local(token, buf, "embed")  is .Some(mrid) {
+                                    if srels.lookup(mrid)  is .Some(mrel) {
+                                        let mpath = resolve_opc_path(sdir, mrel.target)
+                                        extract_media_file(archive, mpath, zopts, .Some(slide_num), opts, mut images, mut warnings, mut seen_media)
+                                    }
+                                }
+                            }
+                        }
+                        .EmptyTag => {
+                            if tag == "br" {
+                                if in_tc { cur_cell.push(" ") }
+                                else if in_p { p_text.push("\n") }
+                            } else if tag == "blip" {
+                                if attr_by_local(token, buf, "embed")  is .Some(mrid) {
+                                    if srels.lookup(mrid)  is .Some(mrel) {
+                                        let mpath = resolve_opc_path(sdir, mrel.target)
+                                        extract_media_file(archive, mpath, zopts, .Some(slide_num), opts, mut images, mut warnings, mut seen_media)
+                                    }
+                                }
+                            }
+                        }
+                        .Text | .Cdata => {
+                            if in_t {
+                                let s = tok_text_decoded(token, buf)
+                                if in_tc { cur_cell.push(s) }
+                                else if in_p { p_text.push(s) }
+                            }
+                        }
+                        .EndTag => {
+                            if tag == "t" {
+                                in_t = false
+                            } else if tag == "p" {
+                                in_p = false
+                                if in_tc {
+                                    if !cur_cell.is_empty() && !cur_cell.ends_with(" ") {
+                                        cur_cell.push(" ")
+                                    }
+                                } else {
+                                    let tr = p_text.trim()
+                                    if !tr.is_empty() {
+                                        slide_text.push(tr)
+                                        slide_text.push("\n\n")
+                                    }
+                                }
+                                p_text = ""
+                            } else if tag == "tc" && in_tbl {
+                                in_tc = false
+                                cur_row.push(cur_cell.trim())
+                                cur_cell = ""
+                            } else if tag == "tr" && in_tbl {
+                                tbl_rows.push(cur_row)
+                                cur_row = []
+                            } else if tag == "tbl" && in_tbl {
+                                in_tbl = false
+                                let md = render_md_table(tbl_rows)
+                                if !md.is_empty() {
+                                    slide_text.push(md)
+                                    slide_text.push("\n")
+                                }
+                                tbl_rows = []
+                            }
+                        }
+                        _ => (),
+                    }
+                }
+                .NeedMore => break,
+                .Eof => break,
+            }
+        }
+
+        // Check slide rels for linked notes slide
+        for key in srels.keys_view() {
+            if srels.lookup(key)  is .Some(rel) {
+                if rel.rel_type.contains("notesSlide") {
+                    let npath = resolve_opc_path(sdir, rel.target)
+                    if read_entry_opt(archive, npath, zopts)  is .Some(nb) {
+                        let ntext = extract_a_text(nb.view_of())
+                        if !ntext.is_empty() {
+                            slide_text.push("> Notes: ")
+                            slide_text.push(ntext.replace("\n", "\n> "))
+                            slide_text.push("\n\n")
+                        }
+                    }
+                }
+            }
+        }
+
+        let trimmed = slide_text.trim()
+        pages.push(autopsy.Page {
+            number: slide_num,
+            content: trimmed.clone(),
+            needs_ocr: false,
+            width: .None,
+            height: .None,
+        })
+        if !trimmed.is_empty() {
+            full_parts.push(trimmed)
+        }
+        slide_num += 1u64
+    }
+
+    extract_remaining_media(archive, "ppt/media/", zopts, opts, mut images, mut warnings, mut seen_media)
+
+    if meta.page_count is .None {
+        meta.page_count = .Some(pages.len())
+    }
+    let content = truncate_output(std.text.join(full_parts, "\n\n---\n\n"), opts.limits.max_output_bytes, mut warnings)
+
+    autopsy.ParseOutput {
+        metadata: meta,
+        content: content,
+        pages: pages,
+        images: images,
+        warnings: warnings,
+    }
+}

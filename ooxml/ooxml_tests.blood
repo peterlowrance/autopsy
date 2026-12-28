@@ -1,0 +1,263 @@
+namespace autopsy.ooxml
+
+const DOCX_MIME: str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+const XLSX_MIME: str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+const PPTX_MIME: str = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+
+fn read_tika(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    std.sys.Fs.read(path) catch {
+        std.sys.IoError => [],
+    }
+}
+
+fn minimal_svg() -> Vec<u8> {
+    std.bytes.of_str(r#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"></svg>"#)
+}
+
+test "docx synthetic headings lists hyperlinks tables pages core props and media" {
+    let arch = zip.Archive.new()
+    let core_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"
+  xmlns:dc="http://purl.org/dc/elements/1.1/"
+  xmlns:dcterms="http://purl.org/dc/terms/">
+  <dc:title>Q4 Report</dc:title>
+  <dc:creator>Alice</dc:creator>
+  <dc:subject>Finance</dc:subject>
+  <dc:language>en-US</dc:language>
+  <cp:keywords>q4,report</cp:keywords>
+  <cp:lastModifiedBy>Bob</cp:lastModifiedBy>
+  <dcterms:created>2026-01-01T00:00:00Z</dcterms:created>
+</cp:coreProperties>"#
+    let app_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">
+  <Application>Autopsy Test</Application>
+  <Company>Acme</Company>
+  <Words>42</Words>
+</Properties>"#
+    let rels_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/logo.svg"/>
+</Relationships>"#
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+  xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Executive Summary</w:t></w:r></w:p>
+    <w:p><w:pPr><w:numPr/></w:pPr><w:r><w:t>First item</w:t></w:r></w:p>
+    <w:p><w:r><w:t>See </w:t></w:r><w:hyperlink r:id="rId1"><w:r><w:t>Docs</w:t></w:r></w:hyperlink></w:p>
+    <w:p><w:r><a:blip r:embed="rId2"/></w:r></w:p>
+    <w:tbl>
+      <w:tr><w:tc><w:p><w:r><w:t>Key</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Value</w:t></w:r></w:p></w:tc></w:tr>
+      <w:tr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>100</w:t></w:r></w:p></w:tc></w:tr>
+    </w:tbl>
+    <w:p><w:r><w:br w:type="page"/></w:r></w:p>
+    <w:p><w:r><w:t>Page Two Content</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#
+
+    arch.put("docProps/core.xml", std.bytes.of_str(core_xml).view_of(), zip.Method.Stored)?
+    arch.put("docProps/app.xml", std.bytes.of_str(app_xml).view_of(), zip.Method.Stored)?
+    arch.put("word/_rels/document.xml.rels", std.bytes.of_str(rels_xml).view_of(), zip.Method.Stored)?
+    arch.put("word/document.xml", std.bytes.of_str(doc_xml).view_of(), zip.Method.Stored)?
+    arch.put("word/media/logo.svg", minimal_svg().view_of(), zip.Method.Stored)?
+
+    let bytes = arch.to_bytes()
+    let out = extract(bytes.view_of(), DOCX_MIME, autopsy.Options.default())?
+    assert out.metadata.title == .Some("Q4 Report")
+    assert out.metadata.author == .Some("Alice")
+    assert out.metadata.producer == .Some("Autopsy Test")
+    assert out.content.contains("# Executive Summary")
+    assert out.content.contains("- First item")
+    assert out.content.contains("[Docs](https://example.com)")
+    assert out.content.contains("| Key | Value |")
+    assert out.content.contains("| A | 100 |")
+    assert out.pages.len() == 2u64
+    assert out.pages[1].content.contains("Page Two Content")
+    assert out.images.len() == 1u64
+    assert out.images[0].format == "svg"
+    assert out.images[0].page == .Some(1u64)
+
+    // extract_images: false
+    let opts_no_img = autopsy.Options {
+        limits: autopsy.Limits.default(),
+        extract_images: false,
+        filename_hint: .None,
+        mime_hint: .None,
+    }
+    let out2 = extract(bytes.view_of(), DOCX_MIME, opts_no_img)?
+    assert out2.images.is_empty()
+}
+
+test "xlsx synthetic shared strings rich text sparse columns and ordering" {
+    let arch = zip.Archive.new()
+    let wb_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Summary" sheetId="1" r:id="rId1"/>
+    <sheet name="Data" sheetId="2" r:id="rId2"/>
+  </sheets>
+</workbook>"#
+    let rels_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+</Relationships>"#
+    let ss_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <si><t>Name</t></si>
+  <si><r><t>Total </t></r><r><t>Amount</t></r></si>
+  <si><t>Widget</t></si>
+</sst>"#
+    let s1_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="s"><v>0</v></c>
+      <c r="C1" t="s"><v>1</v></c>
+    </row>
+    <row r="2">
+      <c r="A2" t="s"><v>2</v></c>
+      <c r="B2" t="b"><v>1</v></c>
+      <c r="C2"><v>42.5</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#
+    let s2_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>Note</t></is></c></row>
+  </sheetData>
+</worksheet>"#
+
+    arch.put("xl/workbook.xml", std.bytes.of_str(wb_xml).view_of(), zip.Method.Stored)?
+    arch.put("xl/_rels/workbook.xml.rels", std.bytes.of_str(rels_xml).view_of(), zip.Method.Stored)?
+    arch.put("xl/sharedStrings.xml", std.bytes.of_str(ss_xml).view_of(), zip.Method.Stored)?
+    arch.put("xl/worksheets/sheet1.xml", std.bytes.of_str(s1_xml).view_of(), zip.Method.Stored)?
+    arch.put("xl/worksheets/sheet2.xml", std.bytes.of_str(s2_xml).view_of(), zip.Method.Stored)?
+
+    let bytes = arch.to_bytes()
+    let out = extract(bytes.view_of(), XLSX_MIME, autopsy.Options.default())?
+    assert out.pages.len() == 2u64
+    assert out.pages[0].content.contains("## Summary")
+    assert out.pages[0].content.contains("| Name |  | Total Amount |")
+    assert out.pages[0].content.contains("| Widget | true | 42.5 |")
+    assert out.pages[1].content.contains("## Data")
+    assert out.pages[1].content.contains("Note")
+}
+
+test "pptx synthetic slide ordering notes table and media mapping" {
+    let arch = zip.Archive.new()
+    let pres_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:sldIdLst>
+    <p:sldId id="256" r:id="rId2"/>
+    <p:sldId id="257" r:id="rId1"/>
+  </p:sldIdLst>
+</p:presentation>"#
+    let pres_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>
+</Relationships>"#
+    let slide1 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+  xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Second Shown</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld>
+</p:sld>"#
+    let slide2 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+  xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:cSld><p:spTree>
+    <p:sp><p:txBody><a:p><a:r><a:t>First Shown</a:t></a:r></a:p></p:txBody></p:sp>
+    <a:blip r:embed="rIdImg"/>
+  </p:spTree></p:cSld>
+</p:sld>"#
+    let slide2_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdNote" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/>
+  <Relationship Id="rIdImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/pic.svg"/>
+</Relationships>"#
+    let note1 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+  xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <a:p><a:r><a:t>Speaker note here</a:t></a:r></a:p>
+</p:notes>"#
+
+    arch.put("ppt/presentation.xml", std.bytes.of_str(pres_xml).view_of(), zip.Method.Stored)?
+    arch.put("ppt/_rels/presentation.xml.rels", std.bytes.of_str(pres_rels).view_of(), zip.Method.Stored)?
+    arch.put("ppt/slides/slide1.xml", std.bytes.of_str(slide1).view_of(), zip.Method.Stored)?
+    arch.put("ppt/slides/slide2.xml", std.bytes.of_str(slide2).view_of(), zip.Method.Stored)?
+    arch.put("ppt/slides/_rels/slide2.xml.rels", std.bytes.of_str(slide2_rels).view_of(), zip.Method.Stored)?
+    arch.put("ppt/notesSlides/notesSlide1.xml", std.bytes.of_str(note1).view_of(), zip.Method.Stored)?
+    arch.put("ppt/media/pic.svg", minimal_svg().view_of(), zip.Method.Stored)?
+
+    let bytes = arch.to_bytes()
+    let out = extract(bytes.view_of(), PPTX_MIME, autopsy.Options.default())?
+    assert out.pages.len() == 2u64
+    assert out.pages[0].content.contains("First Shown")
+    assert out.pages[0].content.contains("> Notes: Speaker note here")
+    assert out.pages[1].content.contains("Second Shown")
+    assert out.images.len() == 1u64
+    assert out.images[0].page == .Some(1u64)
+}
+
+test "corrupted zip returns malformed error" {
+    let bad: Vec<u8> = [80u8, 75u8, 3u8, 4u8, 0u8, 0u8, 0u8, 0u8]
+    assert (try extract(bad.view_of(), DOCX_MIME, autopsy.Options.default())) is .Err(autopsy.Error.Malformed)
+}
+
+test "tika real docx corpus" {
+    let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/"
+    let files = [
+        "testWORD.docx",
+        "testWORD_various.docx",
+        "testWORD_features.docx",
+        "testWORD_numbered_list.docx",
+        "testWORD_multi_authors.docx",
+    ]
+    for f in files {
+        let data = provide { std.sys.Host } { read_tika("$base$f") }
+        assert !data.is_empty()
+        let out = extract(data.view_of(), DOCX_MIME, autopsy.Options.default())?
+        assert !out.pages.is_empty()
+    }
+}
+
+test "tika real xlsx corpus" {
+    let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/"
+    let files = [
+        "testEXCEL.xlsx",
+        "testEXCEL-formats.xlsx",
+        "testEXCEL_big_numbers.xlsx",
+        "testEXCEL_custom_props.xlsx",
+        "testEXCEL_headers_footers.xlsx",
+    ]
+    for f in files {
+        let data = provide { std.sys.Host } { read_tika("$base$f") }
+        assert !data.is_empty()
+        let out = extract(data.view_of(), XLSX_MIME, autopsy.Options.default())?
+        assert !out.pages.is_empty()
+    }
+}
+
+test "tika real pptx corpus" {
+    let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/"
+    let files = [
+        "testPPT.pptx",
+        "testPPT_various.pptx",
+        "testPPT_various2.pptx",
+        "testPPT_custom_props.pptx",
+        "testPPT_autodate.pptx",
+    ]
+    for f in files {
+        let data = provide { std.sys.Host } { read_tika("$base$f") }
+        assert !data.is_empty()
+        let out = extract(data.view_of(), PPTX_MIME, autopsy.Options.default())?
+        assert !out.pages.is_empty()
+    }
+}

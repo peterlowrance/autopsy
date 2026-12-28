@@ -1,0 +1,358 @@
+namespace autopsy.ooxml
+
+// DOCX (WordprocessingML) extractor.
+
+fn heading_level(style_val: str) -> u64 {
+    let low = ascii_lower(style_val)
+    if low == "title" || low == "heading1" || low == "heading 1" { return 1u64 }
+    if low == "heading2" || low == "heading 2" || low == "subtitle" { return 2u64 }
+    if low == "heading3" || low == "heading 3" { return 3u64 }
+    if low == "heading4" || low == "heading 4" { return 4u64 }
+    if low == "heading5" || low == "heading 5" { return 5u64 }
+    if low == "heading6" || low == "heading 6" { return 6u64 }
+    0u64
+}
+
+fn append_heading_prefix(mut out: str, level: u64) {
+    if level == 1u64 { out.push("# ") }
+    else if level == 2u64 { out.push("## ") }
+    else if level == 3u64 { out.push("### ") }
+    else if level == 4u64 { out.push("#### ") }
+    else if level == 5u64 { out.push("##### ") }
+    else if level == 6u64 { out.push("###### ") }
+}
+
+fn extract_plain_w_text(xml_bytes: [u8]) -> str {
+    let sc = xml.Scanner.with_options(xml_opts())
+    sc.push(xml_bytes)
+    sc.finish()
+    let out: str = ""
+    let in_t: bool = false
+    loop {
+        let step = sc.next() catch { xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => break }
+        match step {
+            .Token { token } => {
+                let buf = sc.buffer()
+                let tag = tok_local(token, buf)
+                match token.kind {
+                    .StartTag => {
+                        if tag == "t" { in_t = true }
+                    }
+                    .EndTag => {
+                        if tag == "t" { in_t = false }
+                        else if tag == "p" { out.push("\n") }
+                    }
+                    .EmptyTag => {
+                        if tag == "tab" { out.push("\t") }
+                        else if tag == "br" || tag == "cr" { out.push("\n") }
+                    }
+                    .Text | .Cdata => {
+                        if in_t {
+                            out.push(tok_text_decoded(token, buf))
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            .NeedMore => break,
+            .Eof => break,
+        }
+    }
+    out.trim()
+}
+
+pub fn extract_docx(
+    archive: zip.Archive,
+    zopts: zip.Options,
+    opts: autopsy.Options,
+    move meta: autopsy.Metadata,
+    move warnings: Vec<str>,
+) -> autopsy.ParseOutput fails { autopsy.Error } {
+    let rels: Map<str, Rel> = match read_entry_opt(archive, "word/_rels/document.xml.rels", zopts) {
+        .Some(b) => parse_rels(b.view_of()),
+        .None => Map.new(),
+    }
+
+    let doc_bytes = match read_entry_opt(archive, "word/document.xml", zopts) {
+        .Some(b) => b,
+        .None => fail autopsy.Error.Malformed,
+    }
+
+    let images: Vec<autopsy.ExtractedImage> = []
+    let seen_media: Set<str> = Set.new()
+    let pages: Vec<autopsy.Page> = []
+    let cur_page_buf: str = ""
+    let page_num: u64 = 1u64
+
+    // Optional headers (prepended to page 1)
+    for entry in archive.entries() {
+        if entry.path.starts_with("word/header") && entry.path.ends_with(".xml") {
+            if read_entry_opt(archive, entry.path, zopts)  is .Some(hb) {
+                let ht = extract_plain_w_text(hb.view_of())
+                if !ht.is_empty() {
+                    cur_page_buf.push(ht)
+                    cur_page_buf.push("\n\n")
+                }
+            }
+        }
+    }
+
+    let sc = xml.Scanner.with_options(xml_opts())
+    sc.push(doc_bytes.view_of())
+    sc.finish()
+
+    let in_t: bool = false
+    let in_p: bool = false
+    let p_heading: u64 = 0u64
+    let p_is_list: bool = false
+    let p_text: str = ""
+
+    let in_hyperlink: bool = false
+    let hlink_target: str = ""
+    let hlink_text: str = ""
+
+    let in_tbl: bool = false
+    let in_tc: bool = false
+    let tbl_rows: Vec<Vec<str>> = []
+    let cur_row: Vec<str> = []
+    let cur_cell: str = ""
+
+    loop {
+        let step = sc.next() catch { xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => break }
+        match step {
+            .Token { token } => {
+                let buf = sc.buffer()
+                let tag = tok_local(token, buf)
+                match token.kind {
+                    .StartTag => {
+                        if tag == "tbl" {
+                            in_tbl = true
+                            tbl_rows = []
+                        } else if tag == "tr" && in_tbl {
+                            cur_row = []
+                        } else if tag == "tc" && in_tbl {
+                            in_tc = true
+                            cur_cell = ""
+                        } else if tag == "p" {
+                            in_p = true
+                            p_heading = 0u64
+                            p_is_list = false
+                            p_text = ""
+                        } else if tag == "pStyle" && in_p {
+                            if attr_by_local(token, buf, "val")  is .Some(v) {
+                                p_heading = heading_level(v)
+                            }
+                        } else if tag == "numPr" && in_p {
+                            p_is_list = true
+                        } else if tag == "hyperlink" {
+                            in_hyperlink = true
+                            hlink_text = ""
+                            hlink_target = ""
+                            if attr_by_local(token, buf, "id")  is .Some(rid) {
+                                if rels.lookup(rid)  is .Some(rel) {
+                                    hlink_target = rel.target.clone()
+                                }
+                            }
+                        } else if tag == "t" {
+                            in_t = true
+                        } else if tag == "blip" {
+                            if attr_by_local(token, buf, "embed")  is .Some(rid) {
+                                if rels.lookup(rid)  is .Some(rel) {
+                                    let mpath = resolve_opc_path("word", rel.target)
+                                    extract_media_file(archive, mpath, zopts, .Some(page_num), opts, mut images, mut warnings, mut seen_media)
+                                }
+                            }
+                        }
+                    }
+                    .EmptyTag => {
+                        if tag == "pStyle" && in_p {
+                            if attr_by_local(token, buf, "val")  is .Some(v) {
+                                p_heading = heading_level(v)
+                            }
+                        } else if tag == "numPr" && in_p {
+                            p_is_list = true
+                        } else if tag == "tab" {
+                            if in_hyperlink { hlink_text.push("\t") }
+                            else if in_tc { cur_cell.push(" ") }
+                            else if in_p { p_text.push("\t") }
+                        } else if tag == "br" || tag == "cr" {
+                            let is_page_br = if attr_by_local(token, buf, "type")  is .Some(bt) {
+                                bt == "page"
+                            } else {
+                                false
+                            }
+                            if is_page_br && !in_tbl {
+                                let trimmed = p_text.trim()
+                                if !trimmed.is_empty() {
+                                    if p_heading > 0u64 {
+                                        append_heading_prefix(mut cur_page_buf, p_heading)
+                                    } else if p_is_list {
+                                        cur_page_buf.push("- ")
+                                    }
+                                    cur_page_buf.push(trimmed)
+                                    cur_page_buf.push("\n\n")
+                                    p_text = ""
+                                }
+                                if pages.len() < opts.limits.max_pages {
+                                    pages.push(autopsy.Page {
+                                        number: page_num,
+                                        content: cur_page_buf.trim(),
+                                        needs_ocr: false,
+                                        width: .None,
+                                        height: .None,
+                                    })
+                                    page_num += 1u64
+                                    cur_page_buf = ""
+                                }
+                            } else {
+                                if in_hyperlink { hlink_text.push("\n") }
+                                else if in_tc { cur_cell.push(" ") }
+                                else if in_p { p_text.push("\n") }
+                            }
+                        } else if tag == "lastRenderedPageBreak" && !in_tbl {
+                            if !cur_page_buf.trim().is_empty() && pages.len() < opts.limits.max_pages {
+                                pages.push(autopsy.Page {
+                                    number: page_num,
+                                    content: cur_page_buf.trim(),
+                                    needs_ocr: false,
+                                    width: .None,
+                                    height: .None,
+                                })
+                                page_num += 1u64
+                                cur_page_buf = ""
+                            }
+                        } else if tag == "blip" {
+                            if attr_by_local(token, buf, "embed")  is .Some(rid) {
+                                if rels.lookup(rid)  is .Some(rel) {
+                                    let mpath = resolve_opc_path("word", rel.target)
+                                    extract_media_file(archive, mpath, zopts, .Some(page_num), opts, mut images, mut warnings, mut seen_media)
+                                }
+                            }
+                        }
+                    }
+                    .Text | .Cdata => {
+                        if in_t {
+                            let s = tok_text_decoded(token, buf)
+                            if in_hyperlink { hlink_text.push(s) }
+                            else if in_tc { cur_cell.push(s) }
+                            else if in_p { p_text.push(s) }
+                        }
+                    }
+                    .EndTag => {
+                        if tag == "t" {
+                            in_t = false
+                        } else if tag == "hyperlink" && in_hyperlink {
+                            in_hyperlink = false
+                            let label = hlink_text.trim()
+                            let formatted = if !hlink_target.is_empty() && !label.is_empty() {
+                                "[$label]($hlink_target)"
+                            } else {
+                                label
+                            }
+                            if in_tc { cur_cell.push(formatted) }
+                            else if in_p { p_text.push(formatted) }
+                            hlink_text = ""
+                            hlink_target = ""
+                        } else if tag == "p" {
+                            in_p = false
+                            if in_tc {
+                                if !cur_cell.is_empty() && !cur_cell.ends_with(" ") {
+                                    cur_cell.push(" ")
+                                }
+                            } else {
+                                let trimmed = p_text.trim()
+                                if !trimmed.is_empty() {
+                                    if p_heading > 0u64 {
+                                        append_heading_prefix(mut cur_page_buf, p_heading)
+                                    } else if p_is_list {
+                                        cur_page_buf.push("- ")
+                                    }
+                                    cur_page_buf.push(trimmed)
+                                    cur_page_buf.push("\n\n")
+                                }
+                            }
+                            p_text = ""
+                            p_heading = 0u64
+                            p_is_list = false
+                        } else if tag == "tc" && in_tbl {
+                            in_tc = false
+                            cur_row.push(cur_cell.trim())
+                            cur_cell = ""
+                        } else if tag == "tr" && in_tbl {
+                            tbl_rows.push(cur_row)
+                            cur_row = []
+                        } else if tag == "tbl" && in_tbl {
+                            in_tbl = false
+                            let md = render_md_table(tbl_rows)
+                            if !md.is_empty() {
+                                cur_page_buf.push(md)
+                                cur_page_buf.push("\n")
+                            }
+                            tbl_rows = []
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            .NeedMore => break,
+            .Eof => break,
+        }
+    }
+
+    // Optional footnotes, endnotes, comments, footers
+    let extras = ["word/footnotes.xml", "word/endnotes.xml", "word/comments.xml"]
+    for ep in extras {
+        if read_entry_opt(archive, ep, zopts)  is .Some(eb) {
+            let et = extract_plain_w_text(eb.view_of())
+            if !et.is_empty() {
+                cur_page_buf.push(et)
+                cur_page_buf.push("\n\n")
+            }
+        }
+    }
+    for entry in archive.entries() {
+        if entry.path.starts_with("word/footer") && entry.path.ends_with(".xml") {
+            if read_entry_opt(archive, entry.path, zopts)  is .Some(fb) {
+                let ft = extract_plain_w_text(fb.view_of())
+                if !ft.is_empty() {
+                    cur_page_buf.push(ft)
+                    cur_page_buf.push("\n\n")
+                }
+            }
+        }
+    }
+
+    if !cur_page_buf.trim().is_empty() || pages.is_empty() {
+        if pages.len() < opts.limits.max_pages {
+            pages.push(autopsy.Page {
+                number: page_num,
+                content: cur_page_buf.trim(),
+                needs_ocr: false,
+                width: .None,
+                height: .None,
+            })
+        }
+    }
+
+    extract_remaining_media(archive, "word/media/", zopts, opts, mut images, mut warnings, mut seen_media)
+
+    let full_parts: Vec<str> = []
+    for p in pages.view_of() {
+        if !p.content.is_empty() {
+            full_parts.push(p.content.clone())
+        }
+    }
+    let content = truncate_output(std.text.join(full_parts, "\n\n---\n\n"), opts.limits.max_output_bytes, mut warnings)
+
+    if meta.page_count is .None {
+        meta.page_count = .Some(pages.len())
+    }
+
+    autopsy.ParseOutput {
+        metadata: meta,
+        content: content,
+        pages: pages,
+        images: images,
+        warnings: warnings,
+    }
+}
