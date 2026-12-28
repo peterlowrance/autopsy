@@ -1,0 +1,583 @@
+namespace autopsy.formats
+
+// ============================================================
+// RSS & Atom Feeds (application/rss+xml, application/atom+xml)
+// ============================================================
+
+fn clean_html_snippet(raw: str, opts: autopsy.Options) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    if trimmed.contains("<") && trimmed.contains(">") {
+        let parsed = try {
+            autopsy.text.extract(std.bytes.of_str(trimmed).view_of(), "text/html", opts)?
+        } catch {
+            autopsy.Error.EmptyInput
+                        | autopsy.Error.TooLarge
+                        | autopsy.Error.UnsupportedFormat
+                        | autopsy.Error.Malformed
+                        | autopsy.Error.Encrypted
+                        | autopsy.Error.LimitExceeded
+                        | autopsy.Error.Internal => return trimmed,
+        }
+        if !parsed.content.is_empty() {
+            return parsed.content
+        }
+    }
+    trimmed
+}
+
+pub fn extract_feed(data: [u8], mime: str, opts: autopsy.Options) -> autopsy.ParseOutput {
+    let meta = autopsy.Metadata.empty()
+    let images: Vec<autopsy.ExtractedImage> = []
+    let warnings: Vec<str> = []
+    let out = std.bytes.Bytes.new()
+    let max_out = opts.limits.max_output_bytes
+
+    let s = xml.Scanner.new()
+    s.push(data)
+    s.finish()
+
+    let in_item = false
+    let active_tag = ""
+    let txt_buf = std.bytes.Bytes.new()
+
+    let feed_title = ""
+    let feed_desc = ""
+    let feed_link = ""
+
+    let item_title = ""
+    let item_link = ""
+    let item_date = ""
+    let item_body = ""
+    let item_count: u64 = 0u64
+
+    loop {
+        let .Some(step) = (try { s.next()? }).ok() else { break }
+        match step {
+            xml.Step.Eof => break,
+            xml.Step.Token(tok) => {
+                let buf = s.buffer()
+                match tok.kind {
+                    xml.TokenKind.StartTag => {
+                        let name = autopsy.text.ascii_lower(autopsy.text.bytes_to_str_lossy(tok.local(buf)))
+                        if name == "item" || name == "entry" {
+                            in_item = true
+                            item_title = ""
+                            item_link = ""
+                            item_date = ""
+                            item_body = ""
+                        } else if name == "link" {
+                            // Atom uses <link href="..."/>
+                            if (tok.attr(buf, "href")) is .Some(href_attr) {
+                                let href = href_attr.value(buf).trim()
+                                if !href.is_empty() {
+                                    if in_item {
+                                        if item_link.is_empty() {
+                                            item_link = href
+                                        }
+                                    } else if feed_link.is_empty() {
+                                        feed_link = href
+                                    }
+                                }
+                            } else {
+                                active_tag = "link"
+                                txt_buf.clear()
+                            }
+                        } else if name == "title" || name == "description" || name == "subtitle" || name == "summary" || name == "content" || name == "encoded" || name == "pubdate" || name == "updated" || name == "published" || name == "language" || name == "author" || name == "name" {
+                            active_tag = name
+                            txt_buf.clear()
+                        }
+                    },
+                    xml.TokenKind.EndTag => {
+                        let name = autopsy.text.ascii_lower(autopsy.text.bytes_to_str_lossy(tok.local(buf)))
+                        if name == "item" || name == "entry" {
+                            in_item = false
+                            item_count += 1u64
+                            if !out.is_empty() {
+                                let _ = push_line_bounded(mut out, "\n\n", max_out)
+                            }
+                            let h = if item_title.is_empty() { "Item $item_count" } else { item_title.clone() }
+                            let _ = push_line_bounded(mut out, "## $h\n", max_out)
+                            if !item_date.is_empty() {
+                                let _ = push_line_bounded(mut out, "Date: $item_date\n", max_out)
+                            }
+                            if !item_link.is_empty() {
+                                let _ = push_line_bounded(mut out, "Link: $item_link\n", max_out)
+                            }
+                            if !item_body.is_empty() {
+                                let cleaned = clean_html_snippet(item_body, opts)
+                                if !cleaned.is_empty() {
+                                    let _ = push_line_bounded(mut out, "\n$cleaned", max_out)
+                                }
+                            }
+                        } else if name == active_tag && !active_tag.is_empty() {
+                            let val = autopsy.text.bytes_to_str_lossy(txt_buf.view_of()).trim()
+                            if !val.is_empty() {
+                                if in_item {
+                                    if active_tag == "title" && item_title.is_empty() {
+                                        item_title = val
+                                    } else if active_tag == "link" && item_link.is_empty() {
+                                        item_link = val
+                                    } else if (active_tag == "pubdate" || active_tag == "updated" || active_tag == "published") && item_date.is_empty() {
+                                        item_date = val
+                                    } else if active_tag == "encoded" || active_tag == "content" || (item_body.is_empty() && (active_tag == "description" || active_tag == "summary")) {
+                                        item_body = val
+                                    }
+                                } else {
+                                    if active_tag == "title" && feed_title.is_empty() {
+                                        feed_title = val.clone()
+                                        meta.title = .Some(val)
+                                    } else if (active_tag == "description" || active_tag == "subtitle") && feed_desc.is_empty() {
+                                        feed_desc = val.clone()
+                                        meta.subject = .Some(val)
+                                    } else if active_tag == "link" && feed_link.is_empty() {
+                                        feed_link = val
+                                    } else if active_tag == "language" && meta.language.is_none() {
+                                        meta.language = .Some(val)
+                                    } else if (active_tag == "name" || active_tag == "author") && meta.author.is_none() {
+                                        meta.author = .Some(val)
+                                    }
+                                }
+                            }
+                            active_tag = ""
+                            txt_buf.clear()
+                        }
+                    },
+                    xml.TokenKind.Text | xml.TokenKind.Cdata => {
+                        if !active_tag.is_empty() {
+                            let raw = tok.content(buf)
+                            let decoded = if tok.kind == xml.TokenKind.Text { xml.decode(raw) } else { autopsy.text.bytes_to_str_lossy(raw) }
+                            let _ = push_line_bounded(mut txt_buf, decoded, max_out)
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+
+    if !feed_desc.is_empty() && out.is_empty() {
+        let _ = push_line_bounded(mut out, feed_desc, max_out)
+    }
+    if !feed_link.is_empty() {
+        meta.add_extra("feed.link", feed_link)
+    }
+    meta.add_extra("feed.item_count", std.text.show(item_count))
+    let _ = mime
+    push_extracted_text_safe(move meta, out, move images, move warnings, opts)
+}
+
+// ============================================================
+// Subtitles (.srt / .vtt)
+// ============================================================
+
+fn strip_cue_tags(line: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    let in_tag = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == 60u8 {
+            // '<'
+            in_tag = true
+        } else if b == 62u8 && in_tag {
+            // '>'
+            in_tag = false
+        } else if !in_tag {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed => line.clone() }
+}
+
+fn is_all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn extract_srt(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
+    let warnings: Vec<str> = []
+    let images: Vec<autopsy.ExtractedImage> = []
+    let meta = autopsy.Metadata.empty()
+    let text = autopsy.text.bytes_to_str_with_warning(data, mut warnings, "srt")
+    let out = std.bytes.Bytes.new()
+    let max_out = opts.limits.max_output_bytes
+    let cue_count: u64 = 0u64
+    let last_end = ""
+
+    for raw_line in text.lines().view_of() {
+        let line = raw_line.trim()
+        if line.is_empty() || is_all_digits(line) {
+            continue
+        }
+        if line.contains("-->") {
+            cue_count += 1u64
+            let parts = line.split("-->")
+            if parts.len() >= 2u64 {
+                last_end = parts[1].trim()
+            }
+            continue
+        }
+        let cleaned = strip_cue_tags(line).trim()
+        if !cleaned.is_empty() {
+            if !out.is_empty() {
+                let _ = push_line_bounded(mut out, "\n", max_out)
+            }
+            if !push_line_bounded(mut out, cleaned, max_out) {
+                warnings.push("output truncated to max_output_bytes")
+                break
+            }
+        }
+    }
+
+    meta.add_extra("subtitle.cue_count", std.text.show(cue_count))
+    if !last_end.is_empty() {
+        meta.add_extra("subtitle.duration", last_end)
+    }
+    push_extracted_text_safe(move meta, out, move images, move warnings, opts)
+}
+
+pub fn extract_vtt(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
+    let warnings: Vec<str> = []
+    let images: Vec<autopsy.ExtractedImage> = []
+    let meta = autopsy.Metadata.empty()
+    let text = autopsy.text.bytes_to_str_with_warning(data, mut warnings, "vtt")
+    let out = std.bytes.Bytes.new()
+    let max_out = opts.limits.max_output_bytes
+    let cue_count: u64 = 0u64
+    let last_end = ""
+    let in_skip_block = false
+    let header_seen = false
+
+    for raw_line in text.lines().view_of() {
+        let line = raw_line.trim()
+        if !header_seen && line.starts_with("WEBVTT") {
+            header_seen = true
+            let rest = line[6..line.len()].trim()
+            if !rest.is_empty() {
+                meta.title = .Some(rest)
+            }
+            continue
+        }
+        if line.is_empty() {
+            in_skip_block = false
+            continue
+        }
+        if in_skip_block {
+            continue
+        }
+        if line.starts_with("NOTE") || line.starts_with("STYLE") || line.starts_with("REGION") {
+            in_skip_block = true
+            continue
+        }
+        if line.contains("-->") {
+            cue_count += 1u64
+            let parts = line.split("-->")
+            if parts.len() >= 2u64 {
+                let rhs = parts[1].trim()
+                let sp = rhs.split(" ")
+                if !sp.is_empty() {
+                    last_end = sp[0].clone()
+                }
+            }
+            continue
+        }
+        if is_all_digits(line) {
+            continue
+        }
+        let cleaned = strip_cue_tags(line).trim()
+        if !cleaned.is_empty() {
+            if !out.is_empty() {
+                let _ = push_line_bounded(mut out, "\n", max_out)
+            }
+            if !push_line_bounded(mut out, cleaned, max_out) {
+                warnings.push("output truncated to max_output_bytes")
+                break
+            }
+        }
+    }
+
+    meta.add_extra("subtitle.cue_count", std.text.show(cue_count))
+    if !last_end.is_empty() {
+        meta.add_extra("subtitle.duration", last_end)
+    }
+    push_extracted_text_safe(move meta, out, move images, move warnings, opts)
+}
+
+// ============================================================
+// WARC / WACZ (application/warc, application/wacz)
+// ============================================================
+
+fn warc_find_header_end(data: [u8], start: u64, limit: u64) -> Option<(u64, u64)> {
+    // Returns (header_end, body_start) for \r\n\r\n or \n\n
+    let i = start
+    while i + 1u64 < limit {
+        if i + 3u64 < limit
+            && data[i] == 13u8
+            && data[i + 1u64] == 10u8
+            && data[i + 2u64] == 13u8
+            && data[i + 3u64] == 10u8
+        {
+            return .Some((i, i + 4u64))
+        }
+        if data[i] == 10u8 && data[i + 1u64] == 10u8 {
+            return .Some((i, i + 2u64))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn warc_parse_records(
+    raw: [u8],
+    opts: autopsy.Options,
+    mut meta: autopsy.Metadata,
+    mut pages: Vec<autopsy.Page>,
+    mut combined: std.bytes.Bytes,
+    mut warnings: Vec<str>,
+) {
+    let n = raw.len()
+    let pos: u64 = 0u64
+    let max_pages = if opts.limits.max_pages == 0u64 { 10000u64 } else { opts.limits.max_pages }
+    let max_out = opts.limits.max_output_bytes
+
+    while pos < n && pages.len() < max_pages && (max_out == 0u64 || combined.len() < max_out) {
+        // Skip leading whitespace / CRLF between records
+        while pos < n && (raw[pos] == 13u8 || raw[pos] == 10u8 || raw[pos] == 32u8 || raw[pos] == 9u8) {
+            pos += 1u64
+        }
+        if pos + 7u64 >= n {
+            break
+        }
+        // Expect "WARC/1."
+        if raw[pos] != 87u8
+            || raw[pos + 1u64] != 65u8
+            || raw[pos + 2u64] != 82u8
+            || raw[pos + 3u64] != 67u8
+            || raw[pos + 4u64] != 47u8
+        {
+            break
+        }
+        let .Some((hdr_end, body_start)) = warc_find_header_end(raw, pos, n) else { break }
+        let hdr_str = autopsy.text.bytes_to_str_lossy(raw[pos..hdr_end])
+
+        let warc_type = ""
+        let target_uri = ""
+        let content_len: u64 = 0u64
+        for line in hdr_str.lines().view_of() {
+            let clean = line.trim()
+            if (try { clean.find(":")? }) is .Ok(colon) {
+                let k = autopsy.text.ascii_lower(clean[0..colon].trim())
+                let v = clean[colon + 1u64..clean.len()].trim()
+                if k == "warc-type" {
+                    warc_type = autopsy.text.ascii_lower(v)
+                } else if k == "warc-target-uri" {
+                    target_uri = v
+                } else if k == "content-length" {
+                    content_len = (try { std.num.parse_u64(v)? }).ok() ?? 0u64
+                }
+            }
+        }
+
+        if body_start + content_len > n {
+            break
+        }
+        let payload = raw[body_start..body_start + content_len]
+        pos = body_start + content_len
+
+        if warc_type != "response" || payload.is_empty() {
+            continue
+        }
+
+        // Strip HTTP response headers if payload starts with "HTTP/"
+        let http_body = payload
+        let is_html = true
+        let is_text = false
+        if payload.len() >= 5u64
+            && payload[0] == 72u8
+            && payload[1] == 84u8
+            && payload[2] == 84u8
+            && payload[3] == 80u8
+            && payload[4] == 47u8
+        {
+            if (warc_find_header_end(payload, 0u64, payload.len())) is .Some((hh_end, hb_start)) {
+                let hh_str = autopsy.text.bytes_to_str_lossy(payload[0..hh_end])
+                is_html = false
+                for line in hh_str.lines().view_of() {
+                    let clean = line.trim()
+                    if (try { clean.find(":")? }) is .Ok(colon) {
+                        let k = autopsy.text.ascii_lower(clean[0..colon].trim())
+                        if k == "content-type" {
+                            let v = autopsy.text.ascii_lower(clean[colon + 1u64..clean.len()].trim())
+                            if v.contains("html") || v.contains("xhtml") {
+                                is_html = true
+                            } else if v.starts_with("text/") || v.contains("json") || v.contains("xml") {
+                                is_text = true
+                            }
+                        }
+                    }
+                }
+                http_body = payload[hb_start..payload.len()]
+            }
+        }
+
+        if !is_html && !is_text {
+            continue
+        }
+        let body_mime = if is_html { "text/html" } else { "text/plain" }
+        let parsed = try {
+            autopsy.text.extract(http_body, body_mime, opts)?
+        } catch {
+            autopsy.Error.EmptyInput
+                        | autopsy.Error.TooLarge
+                        | autopsy.Error.UnsupportedFormat
+                        | autopsy.Error.Malformed
+                        | autopsy.Error.Encrypted
+                        | autopsy.Error.LimitExceeded
+                        | autopsy.Error.Internal => continue,
+        }
+        let trimmed = parsed.content.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+
+        let page_num = pages.len() + 1u64
+        if meta.title.is_none() && parsed.metadata.title.is_some() {
+            meta.title = parsed.metadata.title.clone()
+        }
+        let page_text = if !target_uri.is_empty() {
+            "## $target_uri\n\n$trimmed"
+        } else {
+            trimmed
+        }
+        if !combined.is_empty() {
+            if !push_line_bounded(mut combined, "\n\n---\n\n", max_out) {
+                warnings.push("output truncated to max_output_bytes")
+                break
+            }
+        }
+        let _ = push_line_bounded(mut combined, page_text, max_out)
+        pages.push(autopsy.Page {
+            number: page_num,
+            content: page_text,
+            needs_ocr: false,
+            width: .None,
+            height: .None,
+        })
+    }
+}
+
+fn decompress_if_gzip(data: [u8], max_out: u64) -> Vec<u8> {
+    if !is_gzip_magic(data) {
+        return autopsy.text.slice_to_vec(data)
+    }
+    let lim = if max_out == 0u64 { 67108864u64 } else { max_out }
+    (try {
+        std.compress.gzip.decompress(data, lim)?
+    }).ok() ?? []
+}
+
+pub fn extract_warc(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
+    let meta = autopsy.Metadata.empty()
+    let pages: Vec<autopsy.Page> = []
+    let images: Vec<autopsy.ExtractedImage> = []
+    let warnings: Vec<str> = []
+    let combined = std.bytes.Bytes.new()
+
+    let raw = decompress_if_gzip(data, opts.limits.max_output_bytes * 4u64)
+    if raw.is_empty() {
+        warnings.push("warc: failed to decompress or empty archive")
+        return autopsy.text.single_page_output(move meta, "", move images, move warnings)
+    }
+
+    warc_parse_records(raw.view_of(), opts, mut meta, mut pages, mut combined, mut warnings)
+    meta.page_count = .Some(pages.len())
+    meta.add_extra("warc.record_pages", std.text.show(pages.len()))
+    let out_str = try { combined.to_str()? } catch { std.Malformed => autopsy.text.bytes_to_str_lossy(combined.view_of()) }
+    let content = autopsy.text.enforce_output_limit(out_str, opts.limits.max_output_bytes, mut warnings)
+    if pages.is_empty() {
+        return autopsy.text.single_page_output(move meta, move content, move images, move warnings)
+    }
+    autopsy.ParseOutput {
+        metadata: meta,
+        content: content,
+        pages: pages,
+        images: images,
+        warnings: warnings,
+    }
+}
+
+pub fn extract_wacz(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    let zopt = zip.Options.default()
+    let archive = try {
+        zip.Archive.from_bytes_with(data, zopt)?
+    } catch {
+        _ => fail autopsy.Error.Malformed,
+    }
+
+    let meta = autopsy.Metadata.empty()
+    let pages: Vec<autopsy.Page> = []
+    let images: Vec<autopsy.ExtractedImage> = []
+    let warnings: Vec<str> = []
+    let combined = std.bytes.Bytes.new()
+
+    // Read datapackage.json metadata if present
+    if (try { archive.bytes("datapackage.json", zopt)? }) is .Ok(dp) {
+        let cur = std.json.Cursor.new(dp.view_of())
+        if (try { cur.opt_str("title")? } catch { std.json.Bad { .. } => .None }) is .Some(t) {
+            if !t.is_empty() {
+                meta.title = .Some(t)
+            }
+        }
+        if (try { cur.opt_str("description")? } catch { std.json.Bad { .. } => .None }) is .Some(d) {
+            if !d.is_empty() {
+                meta.subject = .Some(d)
+            }
+        }
+        if (try { cur.opt_str("software")? } catch { std.json.Bad { .. } => .None }) is .Some(sw) {
+            if !sw.is_empty() {
+                meta.producer = .Some(sw)
+            }
+        }
+    }
+
+    let entries = archive.entries()
+    for i in 0..entries.len() {
+        let name = entries[i].path.clone()
+        let low = autopsy.text.ascii_lower(name)
+        if low.starts_with("archive/") && (low.ends_with(".warc") || low.ends_with(".warc.gz")) {
+            let .Some(warc_bytes) = (try {
+                archive.bytes_at(i, zopt)?
+            }).ok() else { continue }
+            let raw = decompress_if_gzip(warc_bytes.view_of(), opts.limits.max_output_bytes * 4u64)
+            if !raw.is_empty() {
+                warc_parse_records(raw.view_of(), opts, mut meta, mut pages, mut combined, mut warnings)
+            }
+        }
+    }
+
+    meta.page_count = .Some(pages.len())
+    meta.add_extra("wacz.record_pages", std.text.show(pages.len()))
+    let out_str = try { combined.to_str()? } catch { std.Malformed => autopsy.text.bytes_to_str_lossy(combined.view_of()) }
+    let content = autopsy.text.enforce_output_limit(out_str, opts.limits.max_output_bytes, mut warnings)
+    if pages.is_empty() {
+        return autopsy.text.single_page_output(move meta, move content, move images, move warnings)
+    }
+    autopsy.ParseOutput {
+        metadata: meta,
+        content: content,
+        pages: pages,
+        images: images,
+        warnings: warnings,
+    }
+}

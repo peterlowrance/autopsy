@@ -1,0 +1,741 @@
+namespace autopsy.formats
+
+fn xml_decode_text(raw: [u8]) -> str {
+    xml.decode(raw)
+}
+
+// ============================================================
+// FictionBook (.fb2, application/x-fictionbook+xml)
+// ============================================================
+
+pub fn extract_fb2(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
+    let meta = autopsy.Metadata.empty()
+    let images: Vec<autopsy.ExtractedImage> = []
+    let warnings: Vec<str> = []
+    let out = std.bytes.Bytes.new()
+    let max_out = opts.limits.max_output_bytes
+
+    let s = xml.Scanner.new()
+    s.push(data)
+    s.finish()
+
+    let stack: Vec<str> = []
+    let in_title_info = false
+    let in_body = false
+    let in_binary = false
+    let bin_mime = ""
+    let bin_buf = std.bytes.Bytes.new()
+    let cur_meta_buf = std.bytes.Bytes.new()
+    let active_meta = ""
+    let author_parts: Vec<str> = []
+    let section_depth: u64 = 0u64
+
+    loop {
+        let .Some(step) = (try { s.next()? }).ok() else { break }
+        match step {
+            xml.Step.Eof => break,
+            xml.Step.Token(tok) => {
+                let buf = s.buffer()
+                match tok.kind {
+                    xml.TokenKind.StartTag => {
+                        let name = autopsy.text.ascii_lower(autopsy.text.bytes_to_str_lossy(tok.local(buf)))
+                        stack.push(name.clone())
+                        if name == "title-info" {
+                            in_title_info = true
+                        } else if name == "body" {
+                            in_body = true
+                        } else if name == "section" && in_body {
+                            section_depth += 1u64
+                        } else if name == "title" && in_body {
+                            if !out.is_empty() {
+                                let _ = push_line_bounded(mut out, "\n\n", max_out)
+                            }
+                            let hashes = if section_depth <= 1u64 { "# " } else if section_depth == 2u64 { "## " } else { "### " }
+                            let _ = push_line_bounded(mut out, hashes, max_out)
+                        } else if name == "p" && in_body {
+                            if !out.is_empty() {
+                                let _ = push_line_bounded(mut out, "\n\n", max_out)
+                            }
+                        } else if name == "empty-line" && in_body {
+                            let _ = push_line_bounded(mut out, "\n", max_out)
+                        } else if name == "binary" {
+                            in_binary = true
+                            bin_buf.clear()
+                            bin_mime = match tok.attr(buf, "content-type") {
+                                .Some(a) => a.value(buf),
+                                .None => "",
+                            }
+                        } else if in_title_info && (name == "book-title" || name == "lang" || name == "date" || name == "first-name" || name == "middle-name" || name == "last-name" || name == "annotation") {
+                            active_meta = name
+                            cur_meta_buf.clear()
+                        }
+                    },
+                    xml.TokenKind.EndTag => {
+                        let name = autopsy.text.ascii_lower(autopsy.text.bytes_to_str_lossy(tok.local(buf)))
+                        if name == "title-info" {
+                            in_title_info = false
+                            if !author_parts.is_empty() && meta.author.is_none() {
+                                meta.author = .Some(std.text.join(author_parts, " "))
+                            }
+                        } else if name == "body" {
+                            in_body = false
+                        } else if name == "section" && in_body && section_depth > 0u64 {
+                            section_depth -= 1u64
+                        } else if name == "binary" && in_binary {
+                            in_binary = false
+                            if opts.extract_images && !bin_buf.is_empty() {
+                                if (decode_base64_clean(bin_buf.view_of(), opts.limits.max_image_bytes)) is .Some(raw) {
+                                    let fmt = match detect_image_format_bytes(raw.view_of()) {
+                                        .Some(f) => f,
+                                        .None => image_format_from_mime(bin_mime),
+                                    }
+                                    autopsy.text.probe_and_push_image(mut images, move raw, fmt, .Some(1u64), opts, mut warnings)
+                                }
+                            }
+                            bin_buf.clear()
+                        } else if name == active_meta && !active_meta.is_empty() {
+                            let val = autopsy.text.bytes_to_str_lossy(cur_meta_buf.view_of()).trim()
+                            if !val.is_empty() {
+                                if active_meta == "book-title" && meta.title.is_none() {
+                                    meta.title = .Some(val)
+                                } else if active_meta == "lang" && meta.language.is_none() {
+                                    meta.language = .Some(val)
+                                } else if active_meta == "date" && meta.created.is_none() {
+                                    meta.created = .Some(val)
+                                } else if active_meta == "annotation" && meta.subject.is_none() {
+                                    meta.subject = .Some(val)
+                                } else if active_meta == "first-name" || active_meta == "middle-name" || active_meta == "last-name" {
+                                    author_parts.push(val)
+                                }
+                            }
+                            active_meta = ""
+                            cur_meta_buf.clear()
+                        }
+                        if !stack.is_empty() {
+                            let _ = (try { stack.pop()? }).ok()
+                        }
+                    },
+                    xml.TokenKind.Text | xml.TokenKind.Cdata => {
+                        let raw = tok.content(buf)
+                        if in_binary {
+                            if opts.extract_images && bin_buf.len() < opts.limits.max_image_bytes * 2u64 + 1024u64 {
+                                bin_buf.push_bytes(raw)
+                            }
+                        } else if !active_meta.is_empty() {
+                            let decoded = if tok.kind == xml.TokenKind.Text { xml_decode_text(raw) } else { autopsy.text.bytes_to_str_lossy(raw) }
+                            let _ = push_line_bounded(mut cur_meta_buf, decoded, 16384u64)
+                        } else if in_body {
+                            let decoded = if tok.kind == xml.TokenKind.Text { xml_decode_text(raw) } else { autopsy.text.bytes_to_str_lossy(raw) }
+                            if !decoded.is_empty() {
+                                let _ = push_line_bounded(mut out, decoded, max_out)
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+
+    push_extracted_text_safe(move meta, out, move images, move warnings, opts)
+}
+
+// ============================================================
+// Flat OpenDocument (.fodt / .fods / .fodp)
+// ============================================================
+
+pub fn extract_flat_odf(data: [u8], mime: str, opts: autopsy.Options) -> autopsy.ParseOutput {
+    let meta = autopsy.Metadata.empty()
+    let images: Vec<autopsy.ExtractedImage> = []
+    let warnings: Vec<str> = []
+    let out = std.bytes.Bytes.new()
+    let max_out = opts.limits.max_output_bytes
+
+    let s = xml.Scanner.new()
+    s.push(data)
+    s.finish()
+
+    let in_meta = false
+    let in_body = false
+    let in_bin = false
+    let bin_buf = std.bytes.Bytes.new()
+    let active_meta = ""
+    let meta_buf = std.bytes.Bytes.new()
+    let row_first_cell = true
+
+    loop {
+        let .Some(step) = (try { s.next()? }).ok() else { break }
+        match step {
+            xml.Step.Eof => break,
+            xml.Step.Token(tok) => {
+                let buf = s.buffer()
+                match tok.kind {
+                    xml.TokenKind.StartTag => {
+                        let name = autopsy.text.ascii_lower(autopsy.text.bytes_to_str_lossy(tok.local(buf)))
+                        if name == "meta" {
+                            in_meta = true
+                        } else if name == "body" {
+                            in_body = true
+                        } else if name == "binary-data" {
+                            in_bin = true
+                            bin_buf.clear()
+                        } else if in_meta && (name == "title" || name == "creator" || name == "initial-creator" || name == "subject" || name == "language" || name == "creation-date" || name == "date" || name == "generator") {
+                            active_meta = name
+                            meta_buf.clear()
+                        } else if in_body {
+                            if name == "h" {
+                                if !out.is_empty() {
+                                    let _ = push_line_bounded(mut out, "\n\n", max_out)
+                                }
+                                let _ = push_line_bounded(mut out, "## ", max_out)
+                            } else if name == "p" {
+                                if !out.is_empty() {
+                                    let _ = push_line_bounded(mut out, "\n", max_out)
+                                }
+                            } else if name == "table-row" {
+                                row_first_cell = true
+                                if !out.is_empty() {
+                                    let _ = push_line_bounded(mut out, "\n", max_out)
+                                }
+                            } else if name == "table-cell" {
+                                if !row_first_cell {
+                                    let _ = push_line_bounded(mut out, "\t", max_out)
+                                }
+                                row_first_cell = false
+                            } else if name == "page" {
+                                if !out.is_empty() {
+                                    let _ = push_line_bounded(mut out, "\n\n---\n\n", max_out)
+                                }
+                            }
+                        }
+                    },
+                    xml.TokenKind.EndTag => {
+                        let name = autopsy.text.ascii_lower(autopsy.text.bytes_to_str_lossy(tok.local(buf)))
+                        if name == "meta" {
+                            in_meta = false
+                        } else if name == "body" {
+                            in_body = false
+                        } else if name == "binary-data" && in_bin {
+                            in_bin = false
+                            if opts.extract_images && !bin_buf.is_empty() {
+                                if (decode_base64_clean(bin_buf.view_of(), opts.limits.max_image_bytes)) is .Some(raw) {
+                                    if (detect_image_format_bytes(raw.view_of())) is .Some(fmt) {
+                                        autopsy.text.probe_and_push_image(mut images, move raw, fmt, .Some(1u64), opts, mut warnings)
+                                    }
+                                }
+                            }
+                            bin_buf.clear()
+                        } else if name == active_meta && !active_meta.is_empty() {
+                            let val = autopsy.text.bytes_to_str_lossy(meta_buf.view_of()).trim()
+                            if !val.is_empty() {
+                                if active_meta == "title" && meta.title.is_none() {
+                                    meta.title = .Some(val)
+                                } else if (active_meta == "creator" || active_meta == "initial-creator") && meta.author.is_none() {
+                                    meta.author = .Some(val)
+                                } else if active_meta == "subject" && meta.subject.is_none() {
+                                    meta.subject = .Some(val)
+                                } else if active_meta == "language" && meta.language.is_none() {
+                                    meta.language = .Some(val)
+                                } else if active_meta == "creation-date" && meta.created.is_none() {
+                                    meta.created = .Some(val)
+                                } else if active_meta == "date" && meta.modified.is_none() {
+                                    meta.modified = .Some(val)
+                                } else if active_meta == "generator" && meta.producer.is_none() {
+                                    meta.producer = .Some(val)
+                                }
+                            }
+                            active_meta = ""
+                            meta_buf.clear()
+                        }
+                    },
+                    xml.TokenKind.Text | xml.TokenKind.Cdata => {
+                        let raw = tok.content(buf)
+                        if in_bin {
+                            if opts.extract_images && bin_buf.len() < opts.limits.max_image_bytes * 2u64 + 1024u64 {
+                                bin_buf.push_bytes(raw)
+                            }
+                        } else if !active_meta.is_empty() {
+                            let decoded = if tok.kind == xml.TokenKind.Text { xml_decode_text(raw) } else { autopsy.text.bytes_to_str_lossy(raw) }
+                            let _ = push_line_bounded(mut meta_buf, decoded, 16384u64)
+                        } else if in_body {
+                            let decoded = if tok.kind == xml.TokenKind.Text { xml_decode_text(raw) } else { autopsy.text.bytes_to_str_lossy(raw) }
+                            if !decoded.is_empty() {
+                                let _ = push_line_bounded(mut out, decoded, max_out)
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+
+    let _ = mime
+    push_extracted_text_safe(move meta, out, move images, move warnings, opts)
+}
+
+// ============================================================
+// Kindle MOBI / PalmDOC (.mobi, application/x-mobipocket-ebook)
+// ============================================================
+
+fn palmdoc_lz77_decompress(src: [u8], mut out: Vec<u8>, max_bytes: u64) {
+    let n = src.len()
+    let i: u64 = 0u64
+    while i < n && (max_bytes == 0u64 || out.len() < max_bytes) {
+        let b = src[i]
+        i += 1u64
+        if b == 0u8 {
+            out.push(0u8)
+        } else if b >= 1u8 && b <= 8u8 {
+            let cnt = b.to_u64()
+            let j: u64 = 0u64
+            while j < cnt && i < n && (max_bytes == 0u64 || out.len() < max_bytes) {
+                out.push(src[i])
+                i += 1u64
+                j += 1u64
+            }
+        } else if b <= 127u8 {
+            out.push(b)
+        } else if b >= 192u8 {
+            out.push(32u8) // space
+            if max_bytes == 0u64 || out.len() < max_bytes {
+                out.push(b ^ 128u8)
+            }
+        } else {
+            // 0x80..0xBF: 2-byte LZ77 distance/length pair
+            if i >= n {
+                break
+            }
+            let b2 = src[i]
+            i += 1u64
+            let pair = (b.to_u64() << 8u64) | b2.to_u64()
+            let dist = (pair >> 3u64) & 2047u64
+            let len = (pair & 7u64) + 3u64
+            if dist == 0u64 || dist > out.len() {
+                continue
+            }
+            let j: u64 = 0u64
+            while j < len && (max_bytes == 0u64 || out.len() < max_bytes) {
+                let copy_idx = out.len() - dist
+                let ch = out[copy_idx]
+                out.push(ch)
+                j += 1u64
+            }
+        }
+    }
+}
+
+pub fn extract_mobi(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    if data.len() < 78u64 {
+        fail autopsy.Error.Malformed
+    }
+    let meta = autopsy.Metadata.empty()
+    let images: Vec<autopsy.ExtractedImage> = []
+    let warnings: Vec<str> = []
+
+    // PalmDB database name (bytes 0..32)
+    let name_bytes = tnef_strip_nul(data[0..32])
+    let db_name = autopsy.text.bytes_to_str_lossy(name_bytes).trim()
+    if !db_name.is_empty() {
+        meta.title = .Some(db_name)
+    }
+
+    let num_records = (read_u16_be(data, 76u64) ?? 0u16).to_u64()
+    if num_records == 0u64 || 78u64 + num_records * 8u64 > data.len() {
+        fail autopsy.Error.Malformed
+    }
+
+    let rec_offsets: Vec<u64> = []
+    for r in 0..num_records {
+        let off = (read_u32_be(data, 78u64 + r * 8u64) ?? 0u32).to_u64()
+        rec_offsets.push(off)
+    }
+
+    let r0_start = rec_offsets[0]
+    let r0_end = if num_records > 1u64 { rec_offsets[1] } else { data.len() }
+    if r0_start >= r0_end || r0_end > data.len() || r0_end - r0_start < 16u64 {
+        fail autopsy.Error.Malformed
+    }
+    let r0 = data[r0_start..r0_end]
+    let compression = read_u16_be(r0, 0u64) ?? 1u16
+    let text_rec_count = (read_u16_be(r0, 8u64) ?? 0u16).to_u64()
+    let encryption = read_u16_be(r0, 12u64) ?? 0u16
+    if encryption != 0u16 {
+        fail autopsy.Error.Encrypted
+    }
+
+    // MOBI header starts at offset 16 inside record 0 ("MOBI")
+    let exth_flag: u32 = 0u32
+    let mobi_hdr_len: u64 = 0u64
+    let first_image_idx: u64 = num_records
+    if r0.len() >= 24u64 && r0[16] == 77u8 && r0[17] == 79u8 && r0[18] == 66u8 && r0[19] == 73u8 {
+        mobi_hdr_len = (read_u32_be(r0, 20u64) ?? 0u32).to_u64()
+        if r0.len() >= 92u64 {
+            let fn_off = (read_u32_be(r0, 84u64) ?? 0u32).to_u64()
+            let fn_len = (read_u32_be(r0, 88u64) ?? 0u32).to_u64()
+            if fn_off > 0u64 && fn_len > 0u64 && fn_off + fn_len <= r0.len() {
+                let full_name = autopsy.text.bytes_to_str_lossy(r0[fn_off..fn_off + fn_len]).trim()
+                if !full_name.is_empty() {
+                    meta.title = .Some(full_name)
+                }
+            }
+        }
+        if r0.len() >= 112u64 {
+            let img_idx = (read_u32_be(r0, 108u64) ?? 0u32).to_u64()
+            if img_idx > 0u64 && img_idx < num_records {
+                first_image_idx = img_idx
+            }
+        }
+        if r0.len() >= 132u64 {
+            exth_flag = read_u32_be(r0, 128u64) ?? 0u32
+        }
+    }
+
+    // Parse EXTH metadata block if present (bit 0x40)
+    if (exth_flag & 64u32) != 0u32 && mobi_hdr_len > 0u64 {
+        let exth_off = 16u64 + mobi_hdr_len
+        if exth_off + 12u64 <= r0.len()
+            && r0[exth_off] == 69u8
+            && r0[exth_off + 1u64] == 88u8
+            && r0[exth_off + 2u64] == 84u8
+            && r0[exth_off + 3u64] == 72u8
+        {
+            let exth_count = (read_u32_be(r0, exth_off + 8u64) ?? 0u32).to_u64()
+            let pos = exth_off + 12u64
+            let ei: u64 = 0u64
+            while ei < exth_count && ei < 256u64 && pos + 8u64 <= r0.len() {
+                let rtype = read_u32_be(r0, pos) ?? 0u32
+                let rlen = (read_u32_be(r0, pos + 4u64) ?? 0u32).to_u64()
+                if rlen < 8u64 || pos + rlen > r0.len() {
+                    break
+                }
+                let val_bytes = r0[pos + 8u64..pos + rlen]
+                let val = autopsy.text.bytes_to_str_lossy(val_bytes).trim()
+                if !val.is_empty() {
+                    if rtype == 100u32 {
+                        meta.author = .Some(val)
+                    } else if rtype == 101u32 {
+                        meta.producer = .Some(val)
+                    } else if rtype == 103u32 {
+                        meta.subject = .Some(val)
+                    } else if rtype == 503u32 {
+                        meta.title = .Some(val)
+                    } else if rtype == 106u32 {
+                        meta.created = .Some(val)
+                    } else if rtype == 524u32 {
+                        meta.language = .Some(val)
+                    }
+                }
+                pos += rlen
+                ei += 1u64
+            }
+        }
+    }
+
+    let max_out = opts.limits.max_output_bytes
+    let html_buf: Vec<u8> = []
+    let end_text = if text_rec_count + 1u64 < num_records { text_rec_count + 1u64 } else { num_records }
+
+    if compression == 1u16 {
+        for r in 1..end_text {
+            let s = rec_offsets[r]
+            let e = if r + 1u64 < num_records { rec_offsets[r + 1u64] } else { data.len() }
+            if s < e && e <= data.len() {
+                for j in s..e {
+                    if max_out > 0u64 && html_buf.len() >= max_out {
+                        break
+                    }
+                    html_buf.push(data[j])
+                }
+            }
+        }
+    } else if compression == 2u16 {
+        for r in 1..end_text {
+            let s = rec_offsets[r]
+            let e = if r + 1u64 < num_records { rec_offsets[r + 1u64] } else { data.len() }
+            if s < e && e <= data.len() {
+                palmdoc_lz77_decompress(data[s..e], mut html_buf, max_out)
+            }
+            if max_out > 0u64 && html_buf.len() >= max_out {
+                break
+            }
+        }
+    } else if compression == 17480u16 {
+        warnings.push("mobi: HUFF/CDIC compression not fully supported; metadata extracted")
+    } else {
+        warnings.push("mobi: unknown compression type $compression")
+    }
+
+    // Extract JPEG/PNG image records
+    if opts.extract_images && first_image_idx < num_records {
+        for r in first_image_idx..num_records {
+            if images.len() >= opts.limits.max_images {
+                break
+            }
+            let s = rec_offsets[r]
+            let e = if r + 1u64 < num_records { rec_offsets[r + 1u64] } else { data.len() }
+            if s < e && e <= data.len() {
+                let rec = data[s..e]
+                if (detect_image_format_bytes(rec)) is .Some(fmt) {
+                    let owned = autopsy.text.slice_to_vec(rec)
+                    autopsy.text.probe_and_push_image(mut images, move owned, fmt, .Some(1u64), opts, mut warnings)
+                }
+            }
+        }
+    }
+
+    let content = if !html_buf.is_empty() {
+        let parsed = try {
+            autopsy.text.extract(html_buf.view_of(), "text/html", opts)?
+        } catch {
+            autopsy.Error.EmptyInput
+                        | autopsy.Error.TooLarge
+                        | autopsy.Error.UnsupportedFormat
+                        | autopsy.Error.Malformed
+                        | autopsy.Error.Encrypted
+                        | autopsy.Error.LimitExceeded
+                        | autopsy.Error.Internal => autopsy.ParseOutput.empty()
+        }
+        parsed.content
+    } else {
+        ""
+    }
+    let final_content = autopsy.text.enforce_output_limit(content, max_out, mut warnings)
+    autopsy.text.single_page_output(move meta, move final_content, move images, move warnings)
+}
+
+// ============================================================
+// WordPerfect (.wpd, application/vnd.wordperfect)
+// ============================================================
+
+pub fn extract_wpd(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    if data.len() < 16u64 {
+        fail autopsy.Error.Malformed
+    }
+    // Magic: 0xFF 'W' 'P' 'C'
+    if data[0] != 255u8 || data[1] != 87u8 || data[2] != 80u8 || data[3] != 67u8 {
+        fail autopsy.Error.Malformed
+    }
+    let meta = autopsy.Metadata.empty()
+    let images: Vec<autopsy.ExtractedImage> = []
+    let warnings: Vec<str> = []
+
+    let doc_ptr = (read_u32_le(data, 4u64) ?? 16u32).to_u64()
+    let product_type = data[8]
+    let file_type = data[9]
+    let major_ver = data[10]
+    let minor_ver = data[11]
+    meta.add_extra("wpd.version", "$major_ver.$minor_ver")
+    meta.add_extra("wpd.product_type", std.text.show(product_type))
+    meta.add_extra("wpd.file_type", std.text.show(file_type))
+
+    let start = if doc_ptr < data.len() { doc_ptr } else { 16u64 }
+    let out = std.bytes.Bytes.new()
+    let max_out = opts.limits.max_output_bytes
+    let n = data.len()
+    let i = start
+
+    while i < n && (max_out == 0u64 || out.len() < max_out) {
+        let b = data[i]
+        if b >= 32u8 && b <= 126u8 {
+            out.push_byte(b)
+            i += 1u64
+        } else if b == 128u8 || b == 131u8 || b == 132u8 || b == 133u8 || b == 134u8 || b == 135u8 {
+            // Soft/hard space variants
+            out.push_byte(32u8)
+            i += 1u64
+        } else if b == 10u8 || b == 13u8 || b == 204u8 || b == 205u8 {
+            out.push_byte(10u8)
+            i += 1u64
+        } else if b == 9u8 || b == 193u8 {
+            out.push_byte(9u8)
+            i += 1u64
+        } else if b >= 208u8 && b <= 254u8 {
+            // WP6 variable-length function code: [opcode][sub][len_lo][len_hi] ...
+            if i + 4u64 <= n {
+                let flen = (read_u16_le(data, i + 2u64) ?? 0u16).to_u64()
+                if flen >= 4u64 && i + flen <= n {
+                    i += flen
+                } else {
+                    i += 1u64
+                }
+            } else {
+                break
+            }
+        } else if b >= 192u8 && b <= 207u8 {
+            // WP5/WP6 3- or 4-byte fixed function code (best effort skip)
+            i += if b == 192u8 && i + 4u64 <= n { 4u64 } else { 1u64 }
+        } else {
+            i += 1u64
+        }
+    }
+
+    push_extracted_text_safe(move meta, out, move images, move warnings, opts)
+}
+
+// ============================================================
+// Hangul HWP v5 (.hwp, application/x-hwp)
+// ============================================================
+
+fn hwp_parse_section(data: [u8], mut out: std.bytes.Bytes, max_bytes: u64) {
+    let n = data.len()
+    let pos: u64 = 0u64
+    while pos + 4u64 <= n && (max_bytes == 0u64 || out.len() < max_bytes) {
+        let hdr = read_u32_le(data, pos) ?? 0u32
+        pos += 4u64
+        let tag_id = hdr & 1023u32
+        let size_field = (hdr >> 20u32) & 4095u32
+        let size: u64 = if size_field == 4095u32 {
+            if pos + 4u64 > n {
+                break
+            }
+            let ext = (read_u32_le(data, pos) ?? 0u32).to_u64()
+            pos += 4u64
+            ext
+        } else {
+            size_field.to_u64()
+        }
+        if pos + size > n {
+            break
+        }
+        // HWPTAG_PARA_TEXT == 67
+        if tag_id == 67u32 && size >= 2u64 {
+            let end = pos + size
+            let p = pos
+            while p + 1u64 < end && (max_bytes == 0u64 || out.len() < max_bytes) {
+                let code = data[p].to_u32() | (data[p + 1u64].to_u32() << 8u32)
+                if code == 0u32 {
+                    p += 2u64
+                } else if code == 10u32 || code == 13u32 {
+                    out.push_byte(10u8)
+                    p += 2u64
+                } else if code == 9u32 {
+                    out.push_byte(9u8)
+                    p += 2u64
+                } else if code == 24u32 || code == 30u32 || code == 31u32 {
+                    // Single-char inline control
+                    if code == 30u32 || code == 31u32 {
+                        out.push_byte(32u8)
+                    }
+                    p += 2u64
+                } else if (code >= 1u32 && code <= 3u32) || (code >= 11u32 && code <= 12u32) || (code >= 14u32 && code <= 18u32) || (code >= 21u32 && code <= 23u32) {
+                    // Extended control (16 bytes total)
+                    p += 16u64
+                } else if (code >= 4u32 && code <= 8u32) || code == 19u32 || code == 20u32 {
+                    // Inline control (16 bytes total)
+                    p += 16u64
+                } else if code >= 55296u32 && code <= 56319u32 && p + 3u64 < end {
+                    let lo = data[p + 2u64].to_u32() | (data[p + 3u64].to_u32() << 8u32)
+                    if lo >= 56320u32 && lo <= 57343u32 {
+                        let cp = 65536u32 + ((code - 55296u32) << 10u32) + (lo - 56320u32)
+                        autopsy.text.push_unicode_scalar(mut out, cp)
+                        p += 4u64
+                    } else {
+                        p += 2u64
+                    }
+                } else {
+                    autopsy.text.push_unicode_scalar(mut out, code)
+                    p += 2u64
+                }
+            }
+            if !out.is_empty() {
+                out.push_byte(10u8)
+            }
+        }
+        pos += size
+    }
+}
+
+pub fn extract_hwp(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    if !autopsy.ole2.is_cfb_magic(data) {
+        fail autopsy.Error.Malformed
+    }
+    let meta = autopsy.Metadata.empty()
+    let images: Vec<autopsy.ExtractedImage> = []
+    let warnings: Vec<str> = []
+    let out = std.bytes.Bytes.new()
+    let max_out = opts.limits.max_output_bytes
+
+    let cfb = autopsy.ole2.cfb_open(data, opts.limits.max_input_bytes)?
+    let compressed = false
+    if (autopsy.ole2.cfb_read_root_stream(cfb, "FileHeader", 4096u64)) is .Some(fh) {
+        if fh.len() >= 40u64 {
+            let flags = read_u32_le(fh.view_of(), 36u64) ?? 0u32
+            if (flags & 2u32) != 0u32 {
+                fail autopsy.Error.Encrypted
+            }
+            compressed = (flags & 1u32) != 0u32
+            let v_maj = fh[35]
+            let v_min = fh[34]
+            meta.add_extra("hwp.version", "$v_maj.$v_min")
+        }
+    }
+
+    // Parse BodyText/Section* streams
+    if (autopsy.ole2.cfb_find_child(cfb, 0i64, "BodyText")) is .Some(bt_dir) {
+        let children = autopsy.ole2.cfb_children(cfb, bt_dir.id.to_i64())
+        for ch in children.view_of() {
+            if ch.obj_type != 2u8 {
+                continue
+            }
+            let raw = autopsy.ole2.cfb_read_entry(cfb, ch, max_out)
+            if raw.is_empty() {
+                continue
+            }
+            let sec_bytes = if compressed {
+                let dopt = std.compress.deflate.Options.default()
+                (try {
+                    std.compress.deflate.inflate(raw.view_of(), dopt)?
+                }).ok() ?? raw
+            } else {
+                raw
+            }
+            hwp_parse_section(sec_bytes.view_of(), mut out, max_out)
+            if max_out > 0u64 && out.len() >= max_out {
+                break
+            }
+        }
+    }
+
+    // Fallback to PrvText preview stream if BodyText yielded nothing
+    if out.is_empty() {
+        if (autopsy.ole2.cfb_read_root_stream(cfb, "PrvText", max_out)) is .Some(prv) {
+            let ptxt = utf16le_to_utf8(prv.view_of())
+            let _ = push_line_bounded(mut out, ptxt, max_out)
+        }
+    }
+
+    // Extract BinData/* embedded images
+    if opts.extract_images {
+        if (autopsy.ole2.cfb_find_child(cfb, 0i64, "BinData")) is .Some(bd_dir) {
+            let children = autopsy.ole2.cfb_children(cfb, bd_dir.id.to_i64())
+            for ch in children.view_of() {
+                if images.len() >= opts.limits.max_images {
+                    break
+                }
+                if ch.obj_type != 2u8 {
+                    continue
+                }
+                let raw = autopsy.ole2.cfb_read_entry(cfb, ch, opts.limits.max_image_bytes)
+                if raw.is_empty() {
+                    continue
+                }
+                let img_bytes = if compressed && detect_image_format_bytes(raw.view_of()).is_none() {
+                    let dopt = std.compress.deflate.Options.default()
+                    (try {
+                        std.compress.deflate.inflate(raw.view_of(), dopt)?
+                    }).ok() ?? raw
+                } else {
+                    raw
+                }
+                if (detect_image_format_bytes(img_bytes.view_of())) is .Some(fmt) {
+                    autopsy.text.probe_and_push_image(mut images, move img_bytes, fmt, .Some(1u64), opts, mut warnings)
+                }
+            }
+        }
+    }
+
+    push_extracted_text_safe(move meta, out, move images, move warnings, opts)
+}

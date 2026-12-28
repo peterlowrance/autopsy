@@ -1,0 +1,229 @@
+namespace autopsy.formats
+
+fn json_text_or_lines(c: std.json.Cursor, max_bytes: u64) -> str {
+    let kind = (try { c.kind()? }).ok() ?? return ""
+    match kind {
+        std.json.Kind.Str => {
+            (try { c.as_str()? }).ok() ?? ""
+        },
+        std.json.Kind.Array => {
+            let out = std.bytes.Bytes.new()
+            let cur = c
+            loop {
+                let elem_opt = try { cur.next_elem()? } catch { std.json.Bad { .. } => break }
+                let .Some(elem) = elem_opt else { break }
+                let .Some(line) = (try { elem.as_str()? }).ok() else { continue }
+                if !push_line_bounded(mut out, line, max_bytes) {
+                    break
+                }
+            }
+            (try { out.to_str()? }).ok() ?? ""
+        },
+        _ => "",
+    }
+}
+
+fn push_ipynb_image(
+    c: std.json.Cursor,
+    format: str,
+    page: u64,
+    opts: autopsy.Options,
+    mut images: Vec<autopsy.ExtractedImage>,
+    mut warnings: Vec<str>,
+) {
+    if !opts.extract_images {
+        return
+    }
+    let b64 = json_text_or_lines(c, opts.limits.max_image_bytes * 2u64 + 1024u64)
+    if b64.is_empty() {
+        return
+    }
+    if format == "svg" {
+        let trimmed = b64.trim()
+        let raw_bytes = if trimmed.starts_with("<") {
+            autopsy.text.slice_to_vec(std.bytes.of_str(trimmed).view_of())
+        } else {
+            let .Some(dec) = decode_base64_clean(std.bytes.of_str(b64).view_of(), opts.limits.max_image_bytes) else {
+                warnings.push("ipynb: invalid base64 in image/svg+xml output")
+                return
+            }
+            dec
+        }
+        autopsy.text.probe_and_push_image(mut images, move raw_bytes, "svg", .Some(page), opts, mut warnings)
+        return
+    }
+    let .Some(decoded) = decode_base64_clean(std.bytes.of_str(b64).view_of(), opts.limits.max_image_bytes) else {
+        warnings.push("ipynb: invalid or oversized base64 image output")
+        return
+    }
+    autopsy.text.probe_and_push_image(mut images, move decoded, format, .Some(page), opts, mut warnings)
+}
+
+pub fn extract_ipynb(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    let clean = autopsy.text.strip_utf8_bom(data)
+    let root = std.json.Cursor.new(clean)
+    let root_kind = try { root.kind()? } catch { std.json.Bad { .. } => fail autopsy.Error.Malformed }
+    if root_kind != std.json.Kind.Object {
+        fail autopsy.Error.Malformed
+    }
+
+    let meta = autopsy.Metadata.empty()
+    let lang = "python"
+    let warnings: Vec<str> = []
+    let images: Vec<autopsy.ExtractedImage> = []
+
+    if (try { root.opt_field("metadata")? } catch { std.json.Bad { .. } => .None }) is .Some(mc) {
+        if (try { mc.opt_str("title")? } catch { std.json.Bad { .. } => .None }) is .Some(t) {
+            if !t.is_empty() {
+                meta.title = .Some(t)
+            }
+        }
+        if (try { mc.opt_field("kernelspec")? } catch { std.json.Bad { .. } => .None }) is .Some(ks) {
+            if (try { ks.opt_str("language")? } catch { std.json.Bad { .. } => .None }) is .Some(kl) {
+                if !kl.is_empty() {
+                    lang = kl.clone()
+                    meta.language = .Some(kl.clone())
+                    meta.add_extra("kernelspec.language", kl)
+                }
+            }
+            if (try { ks.opt_str("display_name")? } catch { std.json.Bad { .. } => .None }) is .Some(dn) {
+                if !dn.is_empty() {
+                    meta.add_extra("kernelspec.display_name", dn)
+                }
+            }
+        }
+        if (try { mc.opt_field("language_info")? } catch { std.json.Bad { .. } => .None }) is .Some(li) {
+            if (try { li.opt_str("name")? } catch { std.json.Bad { .. } => .None }) is .Some(ln) {
+                if !ln.is_empty() && meta.language.is_none() {
+                    lang = ln.clone()
+                    meta.language = .Some(ln.clone())
+                }
+            }
+            if (try { li.opt_str("version")? } catch { std.json.Bad { .. } => .None }) is .Some(lv) {
+                if !lv.is_empty() {
+                    meta.add_extra("language_info.version", lv)
+                }
+            }
+        }
+        if (try { mc.opt_field("authors")? } catch { std.json.Bad { .. } => .None }) is .Some(ac) {
+            let ak = try { ac.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+            if ak == std.json.Kind.Array {
+                let author_buf: Vec<str> = []
+                let cur = ac
+                loop {
+                    let eo = try { cur.next_elem()? } catch { std.json.Bad { .. } => break }
+                    let .Some(el) = eo else { break }
+                    let ek = try { el.kind()? } catch { std.json.Bad { .. } => continue }
+                    if ek == std.json.Kind.Str {
+                        if (try { el.as_str()? }) is .Ok(s) {
+                            if !s.is_empty() {
+                                author_buf.push(s)
+                            }
+                        }
+                    } else if ek == std.json.Kind.Object {
+                        if (try { el.opt_str("name")? } catch { std.json.Bad { .. } => .None }) is .Some(nm) {
+                            if !nm.is_empty() {
+                                author_buf.push(nm)
+                            }
+                        }
+                    }
+                }
+                if !author_buf.is_empty() {
+                    meta.author = .Some(std.text.join(author_buf, ", "))
+                }
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    let cell_count: u64 = 0u64
+    let max_out = opts.limits.max_output_bytes
+
+    if (try { root.opt_field("cells")? } catch { std.json.Bad { .. } => .None }) is .Some(cells_c) {
+        let cur = cells_c
+        loop {
+            let eo = try { cur.next_elem()? } catch { std.json.Bad { .. } => break }
+            let .Some(cell) = eo else { break }
+            cell_count += 1u64
+            let ctype = (try { cell.str_or("cell_type", "")? }).ok() ?? ""
+            let src_opt = try { cell.opt_field("source")? } catch { std.json.Bad { .. } => .None }
+            let src = match src_opt {
+                .Some(sc) => json_text_or_lines(sc, max_out),
+                .None => "",
+            }
+
+            if !out.is_empty() {
+                if !push_line_bounded(mut out, "\n\n", max_out) {
+                    warnings.push("output truncated to max_output_bytes")
+                    break
+                }
+            }
+
+            if ctype == "markdown" || ctype == "raw" {
+                if !push_line_bounded(mut out, src, max_out) {
+                    warnings.push("output truncated to max_output_bytes")
+                    break
+                }
+            } else if ctype == "code" {
+                let header = "```$lang\n"
+                let _ = push_line_bounded(mut out, header, max_out)
+                let _ = push_line_bounded(mut out, src, max_out)
+                if !src.ends_with("\n") {
+                    let _ = push_line_bounded(mut out, "\n", max_out)
+                }
+                let _ = push_line_bounded(mut out, "```", max_out)
+
+                if (try { cell.opt_field("outputs")? } catch { std.json.Bad { .. } => .None }) is .Some(outs_c) {
+                    let ocur = outs_c
+                    loop {
+                        let oeo = try { ocur.next_elem()? } catch { std.json.Bad { .. } => break }
+                        let .Some(item) = oeo else { break }
+                        let otype = (try { item.str_or("output_type", "")? }).ok() ?? ""
+                        if otype == "stream" {
+                            if (try { item.opt_field("text")? } catch { std.json.Bad { .. } => .None }) is .Some(tc) {
+                                let txt = json_text_or_lines(tc, max_out)
+                                if !txt.is_empty() {
+                                    let _ = push_line_bounded(mut out, "\n", max_out)
+                                    let _ = push_line_bounded(mut out, txt, max_out)
+                                }
+                            }
+                        } else if otype == "execute_result" || otype == "display_data" {
+                            if (try { item.opt_field("data")? } catch { std.json.Bad { .. } => .None }) is .Some(dc) {
+                                if (try { dc.opt_field("text/plain")? } catch { std.json.Bad { .. } => .None }) is .Some(tp) {
+                                    let txt = json_text_or_lines(tp, max_out)
+                                    if !txt.is_empty() {
+                                        let _ = push_line_bounded(mut out, "\n", max_out)
+                                        let _ = push_line_bounded(mut out, txt, max_out)
+                                    }
+                                }
+                                if (try { dc.opt_field("image/png")? } catch { std.json.Bad { .. } => .None }) is .Some(png_c) {
+                                    push_ipynb_image(png_c, "png", 1u64, opts, mut images, mut warnings)
+                                }
+                                if (try { dc.opt_field("image/jpeg")? } catch { std.json.Bad { .. } => .None }) is .Some(jpg_c) {
+                                    push_ipynb_image(jpg_c, "jpeg", 1u64, opts, mut images, mut warnings)
+                                }
+                                if (try { dc.opt_field("image/svg+xml")? } catch { std.json.Bad { .. } => .None }) is .Some(svg_c) {
+                                    push_ipynb_image(svg_c, "svg", 1u64, opts, mut images, mut warnings)
+                                }
+                            }
+                        } else if otype == "error" {
+                            let ename = try { item.str_or("ename", "Error")? } catch { std.json.Bad { .. } => "Error" }
+                            let evalue = (try { item.str_or("evalue", "")? }).ok() ?? ""
+                            let _ = push_line_bounded(mut out, "\n$ename: $evalue", max_out)
+                        }
+                    }
+                }
+            } else if !src.is_empty() {
+                let _ = push_line_bounded(mut out, src, max_out)
+            }
+
+            if max_out > 0u64 && out.len() >= max_out {
+                warnings.push("output truncated to max_output_bytes")
+                break
+            }
+        }
+    }
+
+    meta.add_extra("cell_count", std.text.show(cell_count))
+    push_extracted_text_safe(move meta, out, move images, move warnings, opts)
+}
