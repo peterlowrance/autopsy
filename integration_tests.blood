@@ -1,0 +1,106 @@
+namespace autopsy
+
+priv fn check_e2e(path: str, expect_mime_prefix: str) needs { std.sys.Fs } fails { std.sys.IoError, Error, std.json.Bad } {
+    let raw = std.sys.Fs.read(path)?
+    let doc = extract(raw.view_of())?
+    assert doc.mime_type.starts_with(expect_mime_prefix)
+    let j = to_json(doc)
+    let decoded = std.json.decode<JsonDocument>(j)?
+    assert decoded.mime_type == doc.mime_type
+    assert decoded.pages.len() == doc.pages.len()
+    assert decoded.images.len() == doc.images.len()
+}
+
+test "integration e2e all 6 format families with json roundtrip" {
+    let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/"
+    provide { std.sys.Host } {
+        // 1. PDF
+        check_e2e("${base}tika-parser-pdf-module/src/test/resources/test-documents/testPDF.pdf", "application/pdf")?
+
+        // 2. OOXML
+        check_e2e("${base}tika-parser-microsoft-module/src/test/resources/test-documents/testWORD.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml")?
+        check_e2e("${base}tika-parser-microsoft-module/src/test/resources/test-documents/testEXCEL.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml")?
+        check_e2e("${base}tika-parser-microsoft-module/src/test/resources/test-documents/testPPT.pptx", "application/vnd.openxmlformats-officedocument.presentationml")?
+
+        // 3. ODF & EPUB
+        check_e2e("${base}tika-parser-miscoffice-module/src/test/resources/test-documents/testStyles.odt", "application/vnd.oasis.opendocument.text")?
+        check_e2e("${base}tika-parser-miscoffice-module/src/test/resources/test-documents/testFooter.ods", "application/vnd.oasis.opendocument.spreadsheet")?
+        check_e2e("${base}tika-parser-miscoffice-module/src/test/resources/test-documents/testMasterFooter.odp", "application/vnd.oasis.opendocument.presentation")?
+        check_e2e("${base}tika-parser-miscoffice-module/src/test/resources/test-documents/testEPUB.epub", "application/epub+zip")?
+
+        // 4. OLE2 / CFB
+        check_e2e("${base}tika-parser-microsoft-module/src/test/resources/test-documents/testWORD_1img.doc", "application/msword")?
+        check_e2e("${base}tika-parser-microsoft-module/src/test/resources/test-documents/testEXCEL.xls", "application/vnd.ms-excel")?
+        check_e2e("${base}tika-parser-microsoft-module/src/test/resources/test-documents/testPPT_2imgs.ppt", "application/vnd.ms-powerpoint")?
+        check_e2e("${base}tika-parser-microsoft-module/src/test/resources/test-documents/test-outlook.msg", "application/vnd.ms-outlook")?
+
+        // 5. Web / Email / Text
+        check_e2e("${base}tika-parser-html-module/src/test/resources/test-documents/testHTML.html", "text/")?
+        check_e2e("${base}tika-parser-mail-module/src/test/resources/test-documents/testRFC822", "message/rfc822")?
+        check_e2e("${base}tika-parser-microsoft-module/src/test/resources/test-documents/testRTF.rtf", "application/rtf")?
+        check_e2e("${base}tika-parser-xml-module/src/test/resources/test-documents/testXML.xml", "application/xml")?
+
+        // 6. Standalone Images
+        check_e2e("${base}tika-parser-image-module/src/test/resources/test-documents/testJPEG.jpg", "image/jpeg")?
+        check_e2e("${base}tika-parser-image-module/src/test/resources/test-documents/testPNG.png", "image/png")?
+        check_e2e("${base}tika-parser-image-module/src/test/resources/test-documents/testWEBP.webp", "image/webp")?
+        check_e2e("${base}tika-parser-image-module/src/test/resources/test-documents/testGIF.gif", "image/gif")?
+        check_e2e("${base}tika-parser-image-module/src/test/resources/test-documents/testTIFF.tif", "image/tiff")?
+        check_e2e("${base}tika-parser-image-module/src/test/resources/test-documents/testBMP.bmp", "image/bmp")?
+        check_e2e("${base}tika-parser-pkg-module/src/test/resources/test-documents/testSVG.svg", "image/svg+xml")?
+    }
+}
+
+test "integration extract_images flag and multimedia extraction" {
+    let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/"
+    provide { std.sys.Host } {
+        let ppt_raw = std.sys.Fs.read("${base}testPPT_2imgs.ppt")?
+        let ppt_opts = Options {
+            extract_images: true,
+            mime_hint: .Some("application/vnd.ms-powerpoint"),
+            filename_hint: .None,
+            limits: Limits.default(),
+        }
+        let ppt_doc = extract_with(ppt_raw.view_of(), ppt_opts)?
+        assert ppt_doc.images.len() >= 1u64
+        for img in ppt_doc.images.view_of() {
+            assert !img.data.is_empty()
+        }
+
+        let no_img_opts = Options {
+            extract_images: false,
+            mime_hint: .Some("application/vnd.ms-powerpoint"),
+            filename_hint: .None,
+            limits: Limits.default(),
+        }
+        let ppt_no_img = extract_with(ppt_raw.view_of(), no_img_opts)?
+        assert ppt_no_img.images.is_empty()
+
+        let doc_raw = std.sys.Fs.read("${base}testWORD_1img.doc")?
+        let doc_opts = Options {
+            extract_images: true,
+            mime_hint: .Some("application/msword"),
+            filename_hint: .None,
+            limits: Limits.default(),
+        }
+        let doc_out = extract_with(doc_raw.view_of(), doc_opts)?
+        assert doc_out.pages.len() >= 1u64
+        for img in doc_out.images.view_of() {
+            assert !img.data.is_empty()
+        }
+    }
+}
+
+test "integration generic zip returns UnsupportedFormat" {
+    // Minimal valid empty ZIP archive (End of Central Directory record only).
+    let empty_zip: Vec<u8> = [
+        0x50u8, 0x4Bu8, 0x05u8, 0x06u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8,
+    ]
+    let res = try extract(empty_zip.view_of())
+    assert res is .Err(Error.UnsupportedFormat)
+}
