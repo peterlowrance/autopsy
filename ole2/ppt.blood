@@ -1,0 +1,167 @@
+namespace autopsy.ole2
+
+priv const RT_SLIDE: u16 = 0x03EEu16
+priv const RT_NOTES: u16 = 0x03F0u16
+priv const RT_TEXT_CHARS_ATOM: u16 = 0x0FA0u16
+priv const RT_TEXT_BYTES_ATOM: u16 = 0x0FA8u16
+priv const RT_CSTRING: u16 = 0x0FBAu16
+priv const PPT_MAX_DEPTH: u64 = 64u64
+
+pub fn extract_ppt(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    let meta = read_ole_metadata(cfb, opts.limits.max_output_bytes)
+    let warnings: Vec<str> = []
+    let doc_opt = cfb_read_root_stream(cfb, "PowerPoint Document", opts.limits.max_input_bytes)
+    let .Some(doc_vec) = doc_opt else {
+        fail autopsy.Error.Malformed
+    }
+    let data = doc_vec.view_of()
+
+    let slide_texts: Vec<str> = []
+    let cur_texts: Vec<str> = []
+    let loose_texts: Vec<str> = []
+    let in_slide = false
+
+    walk_ppt_records(
+        data,
+        0u64,
+        data.len(),
+        0u64,
+        mut in_slide,
+        mut cur_texts,
+        mut slide_texts,
+        mut loose_texts,
+    )
+
+    if !cur_texts.is_empty() {
+        let joined = std.text.join(cur_texts, "\n").trim()
+        if !joined.is_empty() {
+            slide_texts.push(joined)
+        }
+    }
+
+    let pages: Vec<autopsy.Page> = []
+    let source_list = if !slide_texts.is_empty() {
+        slide_texts
+    } else if !loose_texts.is_empty() {
+        let single: Vec<str> = []
+        single.push(std.text.join(loose_texts, "\n").trim())
+        single
+    } else {
+        []
+    }
+
+    for i in 0..source_list.len() {
+        if pages.len() >= opts.limits.max_pages {
+            warnings.push("Slide count exceeded max_pages limit")
+            break
+        }
+        let body = source_list[i].clone()
+        if !body.is_empty() {
+            pages.push(autopsy.Page {
+                number: pages.len() + 1u64,
+                content: body,
+                needs_ocr: false,
+                width: .None,
+                height: .None,
+            })
+        }
+    }
+
+    let content_parts: Vec<str> = []
+    for p in pages.view_of() {
+        content_parts.push(p.content.clone())
+    }
+    if meta.page_count is .None && !pages.is_empty() {
+        meta.page_count = .Some(pages.len())
+    }
+
+    let images: Vec<autopsy.ExtractedImage> = []
+    if opts.extract_images && opts.limits.max_images > 0u64 {
+        if cfb_read_root_stream(cfb, "Pictures", opts.limits.max_input_bytes) is .Some(pic_vec) {
+            extract_blip_images(pic_vec.view_of(), opts, mut images, .None)
+        }
+    }
+
+    autopsy.ParseOutput {
+        metadata: meta,
+        content: std.text.join(content_parts, "\n\n---\n\n"),
+        pages: pages,
+        images: images,
+        warnings: warnings,
+    }
+}
+
+priv fn walk_ppt_records(
+    data: [u8],
+    start: u64,
+    end: u64,
+    depth: u64,
+    mut in_slide: bool,
+    mut cur_texts: Vec<str>,
+    mut slide_texts: Vec<str>,
+    mut loose_texts: Vec<str>,
+) {
+    if depth > PPT_MAX_DEPTH || end > data.len() {
+        return
+    }
+    let pos = start
+    while pos + 8u64 <= end {
+        let ver_inst = read_u16_le(data, pos) ?? break
+        let rec_type = read_u16_le(data, pos + 2u64) ?? break
+        let rec_len = (read_u32_le(data, pos + 4u64) ?? break).to_u64()
+        let body_start = pos + 8u64
+        if body_start > end || rec_len > end - body_start {
+            break
+        }
+        let body_end = body_start + rec_len
+        let is_container = (ver_inst & 0x000Fu16) == 0x000Fu16
+
+        if rec_type == RT_SLIDE || rec_type == RT_NOTES {
+            if !cur_texts.is_empty() {
+                let joined = std.text.join(cur_texts, "\n").trim()
+                if !joined.is_empty() {
+                    slide_texts.push(joined)
+                }
+                cur_texts.clear()
+            }
+            let prev = in_slide
+            in_slide = true
+            if is_container {
+                walk_ppt_records(data, body_start, body_end, depth + 1u64, mut in_slide, mut cur_texts, mut slide_texts, mut loose_texts)
+            }
+            if !cur_texts.is_empty() {
+                let joined = std.text.join(cur_texts, "\n").trim()
+                if !joined.is_empty() {
+                    slide_texts.push(joined)
+                }
+                cur_texts.clear()
+            }
+            in_slide = prev
+        } else if rec_type == RT_TEXT_CHARS_ATOM || rec_type == RT_CSTRING {
+            let text = clean_ppt_text(decode_utf16le(data[body_start..body_end]))
+            if !text.is_empty() {
+                if in_slide {
+                    cur_texts.push(text)
+                } else {
+                    loose_texts.push(text)
+                }
+            }
+        } else if rec_type == RT_TEXT_BYTES_ATOM {
+            let text = clean_ppt_text(decode_cp1252(data[body_start..body_end]))
+            if !text.is_empty() {
+                if in_slide {
+                    cur_texts.push(text)
+                } else {
+                    loose_texts.push(text)
+                }
+            }
+        } else if is_container {
+            walk_ppt_records(data, body_start, body_end, depth + 1u64, mut in_slide, mut cur_texts, mut slide_texts, mut loose_texts)
+        }
+        pos = body_end
+    }
+}
+
+priv fn clean_ppt_text(raw: str) -> str {
+    raw.replace("\r", "\n").replace("\x0B", "\n").trim()
+}

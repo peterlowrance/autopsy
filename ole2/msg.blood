@@ -1,0 +1,252 @@
+namespace autopsy.ole2
+
+pub fn extract_msg(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput {
+    let meta = read_ole_metadata(cfb, opts.limits.max_output_bytes)
+    let warnings: Vec<str> = []
+    let prop_cap = if opts.limits.max_output_bytes < 16777216u64 { opts.limits.max_output_bytes } else { 16777216u64 }
+
+    let subject = read_mapi_string(cfb, 0i64, "0037", prop_cap)
+    let sender_name = read_mapi_string(cfb, 0i64, "0C1A", prop_cap)
+    let sender_email = read_mapi_string(cfb, 0i64, "0C1F", prop_cap)
+    let display_to = read_mapi_string(cfb, 0i64, "0E04", prop_cap)
+    let display_cc = read_mapi_string(cfb, 0i64, "0E03", prop_cap)
+
+    if subject is .Some(s) {
+        meta.title = .Some(s.clone())
+    }
+    if sender_name is .Some(name) {
+        meta.author = .Some(name.clone())
+    } else if sender_email is .Some(email) {
+        meta.author = .Some(email.clone())
+    }
+    if display_to is .Some(to_val) {
+        meta.add_extra("to", to_val)
+    }
+    if display_cc is .Some(cc_val) {
+        meta.add_extra("cc", cc_val)
+    }
+
+    // Body preference: plain text (1000) -> HTML (1013) -> Compressed RTF (1009).
+    let body = if read_mapi_string(cfb, 0i64, "1000", prop_cap) is .Some(plain) {
+        plain
+    } else if read_mapi_html(cfb, 0i64, prop_cap) is .Some(html_raw) {
+        strip_html_tags(html_raw)
+    } else if read_mapi_binary(cfb, 0i64, "1009", opts.limits.max_input_bytes) is .Some(rtf_comp) {
+        let decomp = try { decompress_rtf(rtf_comp.view_of(), opts.limits.max_output_bytes)? } catch {
+            autopsy.Error.Malformed => {
+                warnings.push("Failed to decompress MS-OXRTFCP compressed RTF body")
+                []
+            },
+            autopsy.Error.EmptyInput
+            | autopsy.Error.TooLarge
+            | autopsy.Error.UnsupportedFormat
+            | autopsy.Error.Encrypted
+            | autopsy.Error.LimitExceeded
+            | autopsy.Error.Internal => {
+                warnings.push("Failed to decompress MS-OXRTFCP compressed RTF body")
+                []
+            },
+        }
+        if !decomp.is_empty() {
+            extract_rtf_text(decomp.view_of())
+        } else {
+            ""
+        }
+    } else {
+        ""
+    }
+
+    let content_lines: Vec<str> = []
+    if subject is .Some(s) {
+        content_lines.push("Subject: $s")
+    }
+    if meta.author is .Some(f) {
+        content_lines.push("From: $f")
+    }
+    if display_to is .Some(t) {
+        content_lines.push("To: $t")
+    }
+    if display_cc is .Some(c) {
+        content_lines.push("Cc: $c")
+    }
+    if !content_lines.is_empty() && !body.is_empty() {
+        content_lines.push("")
+    }
+    if !body.is_empty() {
+        content_lines.push(body)
+    }
+    let content = std.text.join(content_lines, "\n")
+
+    // Extract image attachments from __attach_version1.0_* storages.
+    let images: Vec<autopsy.ExtractedImage> = []
+    if opts.extract_images && opts.limits.max_images > 0u64 {
+        for entry in cfb_children(cfb, 0i64).view_of() {
+            if images.len() >= opts.limits.max_images {
+                break
+            }
+            if entry.obj_type == 1u8 && entry.name.starts_with("__attach_version1.0_") {
+                let attach_id = entry.id.to_i64()
+                let att_mime = read_mapi_string(cfb, attach_id, "370E", 4096u64) ?? ""
+                let att_name = read_mapi_string(cfb, attach_id, "3707", 4096u64) ??
+                               read_mapi_string(cfb, attach_id, "3704", 4096u64) ?? ""
+                let lower_mime = std.text.lower(att_mime)
+                let lower_name = std.text.lower(att_name)
+                let is_img = lower_mime.starts_with("image/") ||
+                             lower_name.ends_with(".png") ||
+                             lower_name.ends_with(".jpg") ||
+                             lower_name.ends_with(".jpeg") ||
+                             lower_name.ends_with(".gif") ||
+                             lower_name.ends_with(".bmp") ||
+                             lower_name.ends_with(".webp") ||
+                             lower_name.ends_with(".tif") ||
+                             lower_name.ends_with(".tiff")
+                if is_img {
+                    if read_mapi_binary(cfb, attach_id, "3701", opts.limits.max_image_bytes) is .Some(payload) {
+                        if !payload.is_empty() {
+                            let hint = image_hint_from_mime_or_name(lower_mime, lower_name)
+                            images.push(make_extracted_image(images.len(), .None, hint, payload.view_of()))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let pages: Vec<autopsy.Page> = []
+    if !content.is_empty() {
+        pages.push(autopsy.Page {
+            number: 1u64,
+            content: content.clone(),
+            needs_ocr: false,
+            width: .None,
+            height: .None,
+        })
+    }
+
+    autopsy.ParseOutput {
+        metadata: meta,
+        content: content,
+        pages: pages,
+        images: images,
+        warnings: warnings,
+    }
+}
+
+priv fn read_mapi_string(cfb: Cfb, parent_id: i64, prop_id_hex: str, max_bytes: u64) -> Option<str> {
+    let name_u = "__substg1.0_${prop_id_hex}001F"
+    if cfb_read_child_stream(cfb, parent_id, name_u, max_bytes) is .Some(raw) {
+        let s = trim_nulls_and_space(decode_utf16le(raw.view_of()))
+        if !s.is_empty() {
+            return .Some(s)
+        }
+    }
+    let name_a = "__substg1.0_${prop_id_hex}001E"
+    if cfb_read_child_stream(cfb, parent_id, name_a, max_bytes) is .Some(raw) {
+        let s = trim_nulls_and_space(decode_cp1252(raw.view_of()))
+        if !s.is_empty() {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+priv fn read_mapi_html(cfb: Cfb, parent_id: i64, max_bytes: u64) -> Option<str> {
+    if read_mapi_string(cfb, parent_id, "1013", max_bytes) is .Some(s) {
+        return .Some(s)
+    }
+    if read_mapi_binary(cfb, parent_id, "1013", max_bytes) is .Some(raw) {
+        let s = trim_nulls_and_space(std.text.from_utf8_lossy(raw.view_of()))
+        if !s.is_empty() {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+priv fn read_mapi_binary(cfb: Cfb, parent_id: i64, prop_id_hex: str, max_bytes: u64) -> Option<Vec<u8>> {
+    let name_b = "__substg1.0_${prop_id_hex}0102"
+    cfb_read_child_stream(cfb, parent_id, name_b, max_bytes)
+}
+
+priv fn image_hint_from_mime_or_name(mime: str, name: str) -> str {
+    if mime == "image/png" || name.ends_with(".png") { "png" }
+    else if mime == "image/jpeg" || name.ends_with(".jpg") || name.ends_with(".jpeg") { "jpeg" }
+    else if mime == "image/gif" || name.ends_with(".gif") { "gif" }
+    else if mime == "image/bmp" || name.ends_with(".bmp") { "bmp" }
+    else if mime == "image/webp" || name.ends_with(".webp") { "webp" }
+    else if mime == "image/tiff" || name.ends_with(".tif") || name.ends_with(".tiff") { "tiff" }
+    else { "bin" }
+}
+
+/// Lightweight HTML tag stripper for Outlook `PidTagHtml` (0x1013) bodies.
+pub fn strip_html_tags(html: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let in_tag = false
+    let pos: u64 = 0u64
+    let lower = std.text.lower(html)
+
+    while pos < html.len() {
+        let b = html.byte(pos)
+        if b == 60u8 { // '<'
+            if lower[pos..lower.len()].starts_with("<script") {
+                if (try lower.find_from("</script>", pos)) is .Ok(end_idx) {
+                    pos = end_idx + 9u64
+                    continue
+                }
+            }
+            if lower[pos..lower.len()].starts_with("<style") {
+                if (try lower.find_from("</style>", pos)) is .Ok(end_idx) {
+                    pos = end_idx + 8u64
+                    continue
+                }
+            }
+            if lower[pos..lower.len()].starts_with("<br") ||
+               lower[pos..lower.len()].starts_with("</p>") ||
+               lower[pos..lower.len()].starts_with("</div>") ||
+               lower[pos..lower.len()].starts_with("</tr>") ||
+               lower[pos..lower.len()].starts_with("</li>") {
+                out.push_byte(10u8)
+            }
+            in_tag = true
+            pos += 1u64
+            continue
+        }
+        if b == 62u8 && in_tag { // '>'
+            in_tag = false
+            pos += 1u64
+            continue
+        }
+        if !in_tag {
+            if b == 38u8 { // '&' basic HTML entities
+                if html[pos..html.len()].starts_with("&amp;") {
+                    out.push_byte(38u8)
+                    pos += 5u64
+                    continue
+                }
+                if html[pos..html.len()].starts_with("&lt;") {
+                    out.push_byte(60u8)
+                    pos += 4u64
+                    continue
+                }
+                if html[pos..html.len()].starts_with("&gt;") {
+                    out.push_byte(62u8)
+                    pos += 4u64
+                    continue
+                }
+                if html[pos..html.len()].starts_with("&quot;") {
+                    out.push_byte(34u8)
+                    pos += 6u64
+                    continue
+                }
+                if html[pos..html.len()].starts_with("&nbsp;") {
+                    out.push_byte(32u8)
+                    pos += 6u64
+                    continue
+                }
+            }
+            out.push_byte(b)
+        }
+        pos += 1u64
+    }
+    out.into_str_lossy().trim()
+}
