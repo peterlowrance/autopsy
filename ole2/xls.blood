@@ -79,7 +79,7 @@ pub fn extract_xls(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails
     if sheets.is_empty() {
         // Fallback: parse whole stream as a single sheet if BOUNDSHEETs are absent.
         let cells = parse_sheet_cells(data, 0u64, sst.view_of(), is_biff5)
-        let md = render_sheet_markdown("Sheet1", cells.view_of())
+        let md = render_sheet_markdown("Sheet1", mut cells)
         if !md.is_empty() {
             pages.push(autopsy.Page {
                 number: 1u64,
@@ -98,7 +98,7 @@ pub fn extract_xls(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails
             }
             let bs = sheets[si].clone()
             let cells = parse_sheet_cells(data, bs.bof_offset, sst.view_of(), is_biff5)
-            let md = render_sheet_markdown(bs.name, cells.view_of())
+            let md = render_sheet_markdown(bs.name, mut cells)
             pages.push(autopsy.Page {
                 number: (si + 1u64),
                 content: md.clone(),
@@ -124,11 +124,9 @@ pub fn extract_xls(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails
 }
 
 priv fn copy_slice(s: [u8]) -> Vec<u8> {
-    let v: Vec<u8> = []
-    for b in s {
-        v.push(b)
-    }
-    v
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_bytes(s)
+    b.into_vec()
 }
 
 priv fn parse_boundsheet(payload: [u8], is_biff5: bool) -> Option<BoundSheet> {
@@ -400,6 +398,7 @@ priv fn parse_sheet_cells(data: [u8], start_off: u64, sst: [str], is_biff5: bool
                 let row = (read_u16_le(payload, 0u64) ?? 0u16).to_u64()
                 let col_first = (read_u16_le(payload, 2u64) ?? 0u16).to_u64()
                 let count = (payload.len() - 6u64) / 6u64
+                cells.reserve(count)
                 for k in 0..count {
                     let off = 4u64 + k * 6u64
                     if off + 6u64 <= payload.len() {
@@ -467,57 +466,107 @@ priv fn parse_sheet_cells(data: [u8], start_off: u64, sst: [str], is_biff5: bool
     cells
 }
 
-priv fn render_sheet_markdown(name: str, cells: [CellValue]) -> str {
-    let out = "## ${name}\n\n"
-    if cells.is_empty() {
-        return out.trim()
+priv fn push_escaped_md_cell(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    let n = b.len()
+    let run_start: u64 = 0u64
+    for i in 0..n {
+        let ch = b[i]
+        if ch == 0x7Cu8 { // '|'
+            if i > run_start {
+                out.push_bytes(b[run_start..i])
+            }
+            out.push_byte(0x5Cu8) // '\\'
+            out.push_byte(0x7Cu8) // '|'
+            run_start = i + 1u64
+        } else if ch == 0x0Au8 || ch == 0x0Du8 { // '\n' or '\r'
+            if i > run_start {
+                out.push_bytes(b[run_start..i])
+            }
+            out.push_byte(0x20u8) // ' '
+            run_start = i + 1u64
+        }
     }
-    let rows: Map<u64, Vec<(u64, str)>> = Map.new()
-    let row_order: Vec<u64> = []
-    let max_col: u64 = 0u64
+    if n > run_start {
+        out.push_bytes(b[run_start..n])
+    }
+}
 
-    for c in cells {
+priv fn render_sheet_markdown(name: str, mut cells: Vec<CellValue>) -> str {
+    if cells.is_empty() {
+        return "## ${name}".trim()
+    }
+    let max_col: u64 = 0u64
+    for c in cells.view_of() {
         if c.col > max_col {
             max_col = c.col
         }
-        if !rows.contains(c.row) {
-            row_order.push(c.row)
-            rows.insert(c.row, [])
-        }
-        if rows.lookup(c.row) is .Some(v) {
-            v.push((c.col, c.text.clone()))
-            rows.insert(c.row, v)
-        }
     }
-    row_order.sort()
     let cols = if max_col >= 256u64 { 256u64 } else { max_col + 1u64 }
 
-    let is_first = true
-    for r in row_order.view_of() {
-        let cell_map: Map<u64, str> = Map.new()
-        if rows.lookup(r) is .Some(list) {
-            for pair in list.view_of() {
-                let (ci, txt) = pair
-                cell_map.insert(ci, txt.replace("|", "\\|").replace("\n", " ").replace("\r", " "))
-            }
-        }
-        let line_parts: Vec<str> = []
-        for ci in 0..cols {
-            line_parts.push(cell_map.lookup(ci) ?? "")
-        }
-        out.push("| ")
-        out.push(std.text.join(line_parts, " | "))
-        out.push(" |\n")
-        if is_first {
-            let sep_parts: Vec<str> = []
-            for _ci in 0..cols {
-                sep_parts.push("---")
-            }
-            out.push("| ")
-            out.push(std.text.join(sep_parts, " | "))
-            out.push(" |\n")
-            is_first = false
+    cells.sort_by { a, b =>
+        if a.row < b.row {
+            Ordering.Less
+        } else if a.row > b.row {
+            Ordering.Greater
+        } else if a.col < b.col {
+            Ordering.Less
+        } else if a.col > b.col {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
         }
     }
-    out.trim()
+
+    let est = name.len() + 16u64 + cells.len() * 8u64
+    let out = std.bytes.Bytes.with_capacity(est)
+    out.push_str("## ")
+    out.push_str(name)
+    out.push_str("\n\n")
+
+    let n = cells.len()
+    let idx: u64 = 0u64
+    let is_first = true
+    while idx < n {
+        let cur_row = cells[idx].row
+        let row_end = idx + 1u64
+        while row_end < n && cells[row_end].row == cur_row {
+            row_end += 1u64
+        }
+
+        out.push_str("| ")
+        let p = idx
+        for ci in 0..cols {
+            if ci > 0u64 {
+                out.push_str(" | ")
+            }
+            while p < row_end && cells[p].col < ci {
+                p += 1u64
+            }
+            if p < row_end && cells[p].col == ci {
+                // If duplicate (row, col) records exist, emit the last one.
+                let last_p = p
+                while last_p + 1u64 < row_end && cells[last_p + 1u64].col == ci {
+                    last_p += 1u64
+                }
+                push_escaped_md_cell(mut out, cells[last_p].text)
+                p = last_p + 1u64
+            }
+        }
+        out.push_str(" |\n")
+
+        if is_first {
+            out.push_str("| ")
+            for ci in 0..cols {
+                if ci > 0u64 {
+                    out.push_str(" | ")
+                }
+                out.push_str("---")
+            }
+            out.push_str(" |\n")
+            is_first = false
+        }
+        idx = row_end
+    }
+    out.into_str_lossy().trim()
 }

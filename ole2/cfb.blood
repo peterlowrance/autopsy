@@ -79,13 +79,12 @@ pub fn cfb_open(data: [u8], max_bytes: u64) -> Cfb fails { autopsy.Error } {
     let first_difat_sector = read_u32_le(data, 68u64) ?? ENDOFCHAIN
     let num_difat_sectors = read_u32_le(data, 72u64) ?? 0u32
 
-    let raw_copy: Vec<u8> = []
-    for b in data {
-        raw_copy.push(b)
-    }
+    let raw_b = std.bytes.Bytes.with_capacity(data.len())
+    raw_b.push_bytes(data)
+    let raw_copy = raw_b.into_vec()
 
     // 1. Collect FAT sector IDs from DIFAT (109 header slots + chained DIFAT sectors).
-    let fat_sector_ids: Vec<u32> = []
+    let fat_sector_ids: Vec<u32> = Vec.with_capacity(109u64)
     for i in 0..109u64 {
         let off = 76u64 + i * 4u64
         if read_u32_le(data, off) is .Some(sid) {
@@ -123,13 +122,13 @@ pub fn cfb_open(data: [u8], max_bytes: u64) -> Cfb fails { autopsy.Error } {
     }
 
     // 2. Build FAT table.
-    let fat: Vec<u32> = []
     let max_fat_sectors = if num_fat_sectors > 0u32 && num_fat_sectors.to_u64() < fat_sector_ids.len() {
         num_fat_sectors.to_u64()
     } else {
         fat_sector_ids.len()
     }
     let fat_limit = if max_fat_sectors > 65536u64 { 65536u64 } else { max_fat_sectors }
+    let fat: Vec<u32> = Vec.with_capacity(fat_limit * entries_per_sector)
     for fi in 0..fat_limit {
         let sid = fat_sector_ids[fi]
         let off = sector_offset(sid, sector_size)
@@ -145,8 +144,8 @@ pub fn cfb_open(data: [u8], max_bytes: u64) -> Cfb fails { autopsy.Error } {
     // 3. Read directory stream.
     let dir_limit = if max_bytes < 16777216u64 { max_bytes } else { 16777216u64 }
     let dir_bytes = read_fat_chain(data, fat.view_of(), first_dir_sector, sector_size, dir_limit)
-    let raw_entries: Vec<CfbEntry> = []
     let num_dir_entries = dir_bytes.len() / 128u64
+    let raw_entries: Vec<CfbEntry> = Vec.with_capacity(num_dir_entries)
     for di in 0..num_dir_entries {
         let base = di * 128u64
         let name_len_bytes = read_u16_le(dir_bytes.view_of(), base + 64u64) ?? 0u16
@@ -240,24 +239,24 @@ pub fn cfb_open(data: [u8], max_bytes: u64) -> Cfb fails { autopsy.Error } {
         let mf_limit = if max_bytes < 16777216u64 { max_bytes } else { 16777216u64 }
         let mf_bytes = read_fat_chain(data, fat.view_of(), first_minifat_sector, sector_size, mf_limit)
         let count = mf_bytes.len() / 4u64
+        minifat.reserve(count)
         for mi in 0..count {
             let entry = read_u32_le(mf_bytes.view_of(), mi * 4u64) ?? FREESECT
             minifat.push(entry)
         }
     }
 
-    let ministream: Vec<u8> = []
-    if !raw_entries.is_empty() && raw_entries[0].obj_type == 5u8 {
+    let ministream: Vec<u8> = if !raw_entries.is_empty() && raw_entries[0].obj_type == 5u8 {
         let root_start = raw_entries[0].start_sector
         let root_size = raw_entries[0].size
         let ms_cap = if root_size < max_bytes { root_size } else { max_bytes }
         if root_start != ENDOFCHAIN && root_start != FREESECT && ms_cap > 0u64 {
-            let ms_all = read_fat_chain(data, fat.view_of(), root_start, sector_size, ms_cap)
-            let take = if ms_all.len() < ms_cap { ms_all.len() } else { ms_cap }
-            for i in 0..take {
-                ministream.push(ms_all[i])
-            }
+            read_fat_chain(data, fat.view_of(), root_start, sector_size, ms_cap)
+        } else {
+            []
         }
+    } else {
+        []
     }
 
     Cfb {
