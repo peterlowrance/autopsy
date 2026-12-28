@@ -1,0 +1,457 @@
+namespace autopsy.text
+
+struct MimeHeader {
+    name: str
+    value: str
+}
+
+fn find_header(headers: [MimeHeader], target: str) -> Option<str> {
+    let t = ascii_lower(target)
+    for h in headers {
+        if h.name == t {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+fn split_header_body(data: [u8]) -> ([u8], [u8]) {
+    let n = data.len()
+    let i: u64 = 0u64
+    while i < n {
+        if data[i] == 13u8 && i + 3u64 < n && data[i + 1u64] == 10u8 && data[i + 2u64] == 13u8 && data[i + 3u64] == 10u8 {
+            return (data[0..i], data[i + 4u64..n])
+        }
+        if data[i] == 10u8 && i + 1u64 < n && data[i + 1u64] == 10u8 {
+            return (data[0..i], data[i + 2u64..n])
+        }
+        i += 1u64
+    }
+    (data, [])
+}
+
+fn parse_mime_headers(raw: [u8]) -> Vec<MimeHeader> {
+    let headers: Vec<MimeHeader> = []
+    let text = bytes_to_str_lossy(raw)
+    let lines = text.lines()
+    let cur_name = ""
+    let cur_val = std.bytes.Bytes.new()
+
+    for line in lines.view_of() {
+        let trimmed_end = line
+        if trimmed_end.is_empty() {
+            continue
+        }
+        let first = trimmed_end.byte(0u64)
+        if (first == 32u8 || first == 9u8) && !cur_name.is_empty() {
+            // Continuation line (unfolding)
+            cur_val.push_byte(32u8)
+            cur_val.push_str(trimmed_end.trim())
+            continue
+        }
+        // Flush previous header
+        if !cur_name.is_empty() {
+            let v = bytes_to_str_lossy(cur_val.view_of()).trim()
+            headers.push(MimeHeader { name: cur_name.clone(), value: v })
+            cur_name = ""
+            cur_val.clear()
+        }
+        let colon = try {
+            trimmed_end.find(":")?
+        } catch {
+            NotFound => continue,
+        }
+        if colon == 0u64 {
+            continue
+        }
+        cur_name = ascii_lower(trimmed_end[0..colon].trim())
+        cur_val.push_str(trimmed_end[colon + 1u64..trimmed_end.len()].trim())
+    }
+    if !cur_name.is_empty() {
+        let v = bytes_to_str_lossy(cur_val.view_of()).trim()
+        headers.push(MimeHeader { name: cur_name, value: v })
+    }
+    headers
+}
+
+fn decode_base64_loose(data: [u8]) -> Vec<u8> {
+    // Strip ASCII whitespace/newlines before calling std.enc.base64_decode
+    let stripped = std.bytes.Bytes.with_capacity(data.len())
+    for i in 0..data.len() {
+        let b = data[i]
+        if !is_space_byte(b) {
+            stripped.push_byte(b)
+        }
+    }
+    let clean = stripped.view_of()
+    if clean.is_empty() {
+        return []
+    }
+    let out = Vec.with_capacity<u8>((clean.len() * 3u64) / 4u64 + 4u64)
+    let _written = try {
+        std.enc.base64_decode(clean, std.enc.Base64.Standard, mut out.items)?
+    } catch {
+        std.Malformed => {
+            out.clear()
+            // Try without padding
+            try {
+                std.enc.base64_decode(clean, std.enc.Base64.StandardNoPad, mut out.items)?
+            } catch {
+                std.Malformed => return [],
+            }
+        },
+    }
+    out
+}
+
+fn decode_quoted_printable(data: [u8], is_header_q: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let n = data.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = data[i]
+        if is_header_q && b == 95u8 {
+            out.push_byte(32u8)
+            i += 1u64
+            continue
+        }
+        if b == 61u8 {
+            if i + 1u64 < n && data[i + 1u64] == 10u8 {
+                // Soft line break =\n
+                i += 2u64
+                continue
+            }
+            if i + 2u64 < n && data[i + 1u64] == 13u8 && data[i + 2u64] == 10u8 {
+                // Soft line break =\r\n
+                i += 3u64
+                continue
+            }
+            if i + 2u64 < n {
+                let hi = hex_digit_value(data[i + 1u64])
+                let lo = hex_digit_value(data[i + 2u64])
+                if hi >= 0i64 && lo >= 0i64 {
+                    out.push_byte((hi * 16i64 + lo).to_u8())
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn decode_rfc2047(s: str) -> str {
+    if !s.contains("=?") {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i + 2u64 < n && s.byte(i) == 61u8 && s.byte(i + 1u64) == 63u8 {
+            // Find charset?encoding?text?=
+            let q1 = try {
+                s.find_from("?", i + 2u64)?
+            } catch {
+                NotFound => {
+                    out.push_byte(s.byte(i))
+                    i += 1u64
+                    continue
+                },
+            }
+            let q2 = try {
+                s.find_from("?", q1 + 1u64)?
+            } catch {
+                NotFound => {
+                    out.push_byte(s.byte(i))
+                    i += 1u64
+                    continue
+                },
+            }
+            let end_pos = try {
+                s.find_from("?=", q2 + 1u64)?
+            } catch {
+                NotFound => {
+                    out.push_byte(s.byte(i))
+                    i += 1u64
+                    continue
+                },
+            }
+            let enc = ascii_lower(s[q1 + 1u64..q2].clone())
+            let payload = std.bytes.of_str(s[q2 + 1u64..end_pos])
+            let decoded_bytes = if enc == "b" {
+                decode_base64_loose(payload.view_of())
+            } else if enc == "q" {
+                decode_quoted_printable(payload.view_of(), true)
+            } else {
+                payload
+            }
+            out.push_str(bytes_to_str_lossy(decoded_bytes.view_of()))
+            i = end_pos + 2u64
+        } else {
+            out.push_byte(s.byte(i))
+            i += 1u64
+        }
+    }
+    bytes_to_str_lossy(out.view_of())
+}
+
+fn parse_content_type(ct_raw: str) -> (str, Option<str>) {
+    let parts = ct_raw.split(";")
+    let media = if parts.is_empty() {
+        "text/plain"
+    } else {
+        ascii_lower(parts[0].trim())
+    }
+    let boundary: Option<str> = .None
+    for idx in 1..parts.len() {
+        let p = parts[idx].trim()
+        let pl = ascii_lower(p)
+        if pl.starts_with("boundary=") {
+            let bval = p[9u64..p.len()].trim()
+            if bval.len() >= 2u64 && bval.byte(0u64) == 34u8 && bval.byte(bval.len() - 1u64) == 34u8 {
+                boundary = .Some(bval[1u64..bval.len() - 1u64].clone())
+            } else if !bval.is_empty() {
+                boundary = .Some(bval)
+            }
+        }
+    }
+    (media, boundary)
+}
+
+fn decode_transfer_body(body: [u8], cte: str) -> Vec<u8> {
+    let enc = ascii_lower(cte.trim())
+    if enc == "base64" {
+        decode_base64_loose(body)
+    } else if enc == "quoted-printable" {
+        decode_quoted_printable(body, false)
+    } else {
+        slice_to_vec(body)
+    }
+}
+
+fn split_multipart_parts(body: [u8], boundary: str) -> Vec<Vec<u8>> {
+    let parts: Vec<Vec<u8>> = []
+    if boundary.is_empty() {
+        return parts
+    }
+    let delim = std.bytes.of_str("--$boundary")
+    let dbytes = delim.view_of()
+    let dlen = dbytes.len()
+    let n = body.len()
+    let positions: Vec<u64> = []
+    let i: u64 = 0u64
+    while i + dlen <= n {
+        if match_bytes_at(body, i, dbytes) {
+            positions.push(i)
+            i += dlen
+        } else {
+            i += 1u64
+        }
+    }
+    if positions.len() < 2u64 {
+        return parts
+    }
+    for k in 0..(positions.len() - 1u64) {
+        let start = positions[k] + dlen
+        // Skip closing boundary "--"
+        if start + 1u64 < n && body[start] == 45u8 && body[start + 1u64] == 45u8 {
+            break
+        }
+        // Skip CRLF or LF after boundary
+        let pstart = start
+        if pstart < n && body[pstart] == 13u8 {
+            pstart += 1u64
+        }
+        if pstart < n && body[pstart] == 10u8 {
+            pstart += 1u64
+        }
+        let pend = positions[k + 1u64]
+        // Trim trailing CRLF/LF before next boundary
+        if pend > pstart && body[pend - 1u64] == 10u8 {
+            pend -= 1u64
+        }
+        if pend > pstart && body[pend - 1u64] == 13u8 {
+            pend -= 1u64
+        }
+        if pend > pstart {
+            parts.push(slice_to_vec(body[pstart..pend]))
+        }
+    }
+    parts
+}
+
+fn image_format_from_mime(mime: str) -> str {
+    match mime {
+        "image/jpeg" | "image/jpg" => "jpeg",
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/tiff" => "tiff",
+        "image/bmp" => "bmp",
+        _ => "bin",
+    }
+}
+
+fn collect_eml_part(
+    data: [u8],
+    depth: u64,
+    opts: autopsy.Options,
+    mut plain_parts: Vec<str>,
+    mut html_parts: Vec<str>,
+    mut images: Vec<autopsy.ExtractedImage>,
+    mut warnings: Vec<str>,
+) {
+    if depth > 16u64 {
+        warnings.push("eml: multipart depth limit reached")
+        return
+    }
+    let (hdr_raw, body_raw) = split_header_body(data)
+    let headers = parse_mime_headers(hdr_raw)
+    let ct_raw = find_header(headers.view_of(), "content-type") ?? "text/plain"
+    let cte = find_header(headers.view_of(), "content-transfer-encoding") ?? "7bit"
+    let (media, boundary_opt) = parse_content_type(ct_raw)
+
+    if media.starts_with("multipart/") {
+        if boundary_opt is .Some(boundary) {
+            let parts = split_multipart_parts(body_raw, boundary)
+            for p in parts.view_of() {
+                collect_eml_part(p.view_of(), depth + 1u64, opts, mut plain_parts, mut html_parts, mut images, mut warnings)
+            }
+        }
+        return
+    }
+
+    let decoded = decode_transfer_body(body_raw, cte)
+    if media == "text/plain" {
+        let s = bytes_to_str_lossy(decoded.view_of()).trim()
+        if !s.is_empty() {
+            plain_parts.push(s)
+        }
+    } else if media == "text/html" || media == "application/xhtml+xml" {
+        let html_out = extract_html(decoded.view_of(), opts)
+        let s = html_out.content.trim()
+        if !s.is_empty() {
+            html_parts.push(s)
+        }
+    } else if media.starts_with("image/") {
+        let fmt = image_format_from_mime(media)
+        probe_and_push_image(mut images, move decoded, fmt, .Some(1u64), opts, mut warnings)
+    }
+}
+
+pub fn extract_eml(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
+    let warnings: Vec<str> = []
+    let (hdr_raw, body_raw) = split_header_body(strip_utf8_bom(data))
+    let headers = parse_mime_headers(hdr_raw)
+    let meta = autopsy.Metadata.empty()
+
+    let summary = std.bytes.Bytes.new()
+    if find_header(headers.view_of(), "subject") is .Some(subj_raw) {
+        let subj = decode_rfc2047(subj_raw)
+        if !subj.is_empty() {
+            meta.title = .Some(subj.clone())
+            summary.push_str("Subject: $subj\n")
+        }
+    }
+    if find_header(headers.view_of(), "from") is .Some(from_raw) {
+        let from_v = decode_rfc2047(from_raw)
+        if !from_v.is_empty() {
+            meta.author = .Some(from_v.clone())
+            summary.push_str("From: $from_v\n")
+        }
+    }
+    if find_header(headers.view_of(), "to") is .Some(to_raw) {
+        let to_v = decode_rfc2047(to_raw)
+        if !to_v.is_empty() {
+            meta.add_extra("to", to_v)
+            summary.push_str("To: $to_v\n")
+        }
+    }
+    if find_header(headers.view_of(), "cc") is .Some(cc_raw) {
+        let cc_v = decode_rfc2047(cc_raw)
+        if !cc_v.is_empty() {
+            meta.add_extra("cc", cc_v)
+            summary.push_str("Cc: $cc_v\n")
+        }
+    }
+    if find_header(headers.view_of(), "date") is .Some(date_raw) {
+        let date_v = date_raw.trim()
+        if !date_v.is_empty() {
+            meta.created = .Some(date_v.clone())
+            summary.push_str("Date: $date_v\n")
+        }
+    }
+    if find_header(headers.view_of(), "message-id") is .Some(mid) {
+        if !mid.is_empty() {
+            meta.add_extra("message-id", mid)
+        }
+    }
+    if find_header(headers.view_of(), "content-type") is .Some(ct) {
+        if !ct.is_empty() {
+            meta.add_extra("content-type", ct)
+        }
+    }
+
+    let plain_parts: Vec<str> = []
+    let html_parts: Vec<str> = []
+    let images: Vec<autopsy.ExtractedImage> = []
+
+    let ct_raw = find_header(headers.view_of(), "content-type") ?? "text/plain"
+    let cte = find_header(headers.view_of(), "content-transfer-encoding") ?? "7bit"
+    let (media, boundary_opt) = parse_content_type(ct_raw)
+
+    if media.starts_with("multipart/") {
+        if boundary_opt is .Some(boundary) {
+            let parts = split_multipart_parts(body_raw, boundary)
+            for p in parts.view_of() {
+                collect_eml_part(p.view_of(), 1u64, opts, mut plain_parts, mut html_parts, mut images, mut warnings)
+            }
+        }
+    } else {
+        let decoded = decode_transfer_body(body_raw, cte)
+        if media == "text/html" || media == "application/xhtml+xml" {
+            let html_out = extract_html(decoded.view_of(), opts)
+            if !html_out.content.trim().is_empty() {
+                html_parts.push(html_out.content.trim())
+            }
+        } else if media.starts_with("image/") {
+            let fmt = image_format_from_mime(media)
+            probe_and_push_image(mut images, move decoded, fmt, .Some(1u64), opts, mut warnings)
+        } else {
+            let s = bytes_to_str_lossy(decoded.view_of()).trim()
+            if !s.is_empty() {
+                plain_parts.push(s)
+            }
+        }
+    }
+
+    let body_out = std.bytes.Bytes.new()
+    if !plain_parts.is_empty() {
+        for i in 0..plain_parts.len() {
+            if i > 0u64 {
+                body_out.push_str("\n\n")
+            }
+            body_out.push_str(plain_parts[i])
+        }
+    } else if !html_parts.is_empty() {
+        for i in 0..html_parts.len() {
+            if i > 0u64 {
+                body_out.push_str("\n\n")
+            }
+            body_out.push_str(html_parts[i])
+        }
+    }
+
+    if summary.len() > 0u64 && body_out.len() > 0u64 {
+        summary.push_byte(10u8)
+        summary.push_str(bytes_to_str_lossy(body_out.view_of()))
+    } else if body_out.len() > 0u64 {
+        summary.push_str(bytes_to_str_lossy(body_out.view_of()))
+    }
+
+    let final_text = enforce_output_limit(bytes_to_str_lossy(summary.view_of()).trim(), opts.limits.max_output_bytes, mut warnings)
+    single_page_output(move meta, move final_text, move images, move warnings)
+}

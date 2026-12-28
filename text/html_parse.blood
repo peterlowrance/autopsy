@@ -1,0 +1,627 @@
+namespace autopsy.text
+
+struct HtmlAttr {
+    name: str
+    value: str
+}
+
+struct HtmlTag {
+    name: str
+    is_end: bool
+    is_self_close: bool
+    attrs: Vec<HtmlAttr>
+}
+
+fn find_attr(attrs: [HtmlAttr], target: str) -> Option<str> {
+    for a in attrs {
+        if a.name == target {
+            return .Some(a.value.clone())
+        }
+    }
+    .None
+}
+
+fn is_skip_tag(name: str) -> bool {
+    name == "script" || name == "style" || name == "noscript" || name == "template"
+}
+
+fn is_name_char(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 45u8
+        || b == 95u8
+        || b == 58u8
+}
+
+fn parse_html_tag(src: [u8], start: u64) -> (HtmlTag, u64) {
+    let n = src.len()
+    let i = start + 1u64
+    let is_end = false
+    if i < n && src[i] == 47u8 {
+        is_end = true
+        i += 1u64
+    }
+    let name_buf = std.bytes.Bytes.new()
+    while i < n && is_name_char(src[i]) {
+        name_buf.push_byte(ascii_lower_byte(src[i]))
+        i += 1u64
+    }
+    let name = bytes_to_str_lossy(name_buf.view_of())
+    let attrs: Vec<HtmlAttr> = []
+    let is_self_close = false
+
+    while i < n {
+        while i < n && is_space_byte(src[i]) {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        if src[i] == 62u8 {
+            i += 1u64
+            break
+        }
+        if src[i] == 47u8 {
+            is_self_close = true
+            i += 1u64
+            if i < n && src[i] == 62u8 {
+                i += 1u64
+                break
+            }
+            continue
+        }
+        // Parse attribute name
+        let an_buf = std.bytes.Bytes.new()
+        while i < n && !is_space_byte(src[i]) && src[i] != 61u8 && src[i] != 62u8 && src[i] != 47u8 {
+            an_buf.push_byte(ascii_lower_byte(src[i]))
+            i += 1u64
+        }
+        if an_buf.len() == 0u64 {
+            i += 1u64
+            continue
+        }
+        let aname = bytes_to_str_lossy(an_buf.view_of())
+        while i < n && is_space_byte(src[i]) {
+            i += 1u64
+        }
+        let aval = ""
+        if i < n && src[i] == 61u8 {
+            i += 1u64
+            while i < n && is_space_byte(src[i]) {
+                i += 1u64
+            }
+            if i < n && (src[i] == 34u8 || src[i] == 39u8) {
+                let q = src[i]
+                i += 1u64
+                let av_buf = std.bytes.Bytes.new()
+                while i < n && src[i] != q {
+                    av_buf.push_byte(src[i])
+                    i += 1u64
+                }
+                if i < n && src[i] == q {
+                    i += 1u64
+                }
+                aval = html.decode_entities(bytes_to_str_lossy(av_buf.view_of()))
+            } else {
+                let av_buf = std.bytes.Bytes.new()
+                while i < n && !is_space_byte(src[i]) && src[i] != 62u8 {
+                    av_buf.push_byte(src[i])
+                    i += 1u64
+                }
+                aval = html.decode_entities(bytes_to_str_lossy(av_buf.view_of()))
+            }
+        }
+        if attrs.len() < 64u64 {
+            attrs.push(HtmlAttr { name: aname, value: aval })
+        }
+    }
+
+    (HtmlTag { name: name, is_end: is_end, is_self_close: is_self_close, attrs: attrs }, i)
+}
+
+fn match_bytes_at(src: [u8], pos: u64, pat: [u8]) -> bool {
+    if pos + pat.len() > src.len() {
+        return false
+    }
+    for j in 0..pat.len() {
+        if src[pos + j] != pat[j] {
+            return false
+        }
+    }
+    true
+}
+
+fn find_bytes_from(src: [u8], start: u64, pat: [u8]) -> Option<u64> {
+    if pat.is_empty() || start + pat.len() > src.len() {
+        return .None
+    }
+    let limit = src.len() - pat.len()
+    let i = start
+    while i <= limit {
+        if match_bytes_at(src, i, pat) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn append_newline(mut out: std.bytes.Bytes, count: u64) {
+    if out.len() == 0u64 {
+        return
+    }
+    let trailing: u64 = 0u64
+    let raw = out.view_of()
+    let j = raw.len()
+    while j > 0u64 && trailing < count {
+        if raw[j - 1u64] == 10u8 {
+            trailing += 1u64
+            j -= 1u64
+        } else {
+            break
+        }
+    }
+    while trailing < count {
+        out.push_byte(10u8)
+        trailing += 1u64
+    }
+}
+
+fn push_collapsed_text(mut out: std.bytes.Bytes, raw: str, in_pre: bool, max_bytes: u64) {
+    if raw.is_empty() {
+        return
+    }
+    if max_bytes > 0u64 && out.len() >= max_bytes {
+        return
+    }
+    let decoded = html.decode_entities(raw)
+    if in_pre {
+        out.push_str(decoded)
+        return
+    }
+    let prev_space = if out.len() == 0u64 {
+        true
+    } else {
+        let v = out.view_of()
+        let last = v[v.len() - 1u64]
+        last == 32u8 || last == 10u8 || last == 9u8
+    }
+    for i in 0..decoded.len() {
+        let b = decoded.byte(i)
+        if is_space_byte(b) {
+            if !prev_space {
+                out.push_byte(32u8)
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+        if max_bytes > 0u64 && out.len() > max_bytes {
+            break
+        }
+    }
+}
+
+fn flush_table_row(mut out: std.bytes.Bytes, mut row: Vec<str>, is_header: bool) {
+    if row.is_empty() {
+        return
+    }
+    append_newline(mut out, 1u64)
+    out.push_str("| ")
+    for i in 0..row.len() {
+        if i > 0u64 {
+            out.push_str(" | ")
+        }
+        out.push_str(row[i].trim())
+    }
+    out.push_str(" |\n")
+    if is_header {
+        out.push_str("| ")
+        for i in 0..row.len() {
+            if i > 0u64 {
+                out.push_str(" | ")
+            }
+            out.push_str("---")
+        }
+        out.push_str(" |\n")
+    }
+    row.clear()
+}
+
+pub fn extract_html(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
+    let warnings: Vec<str> = []
+    let clean = strip_utf8_bom(data)
+    let src = clean
+    let n = src.len()
+    let max_bytes = opts.limits.max_output_bytes
+
+    let meta = autopsy.Metadata.empty()
+    let out = std.bytes.Bytes.new()
+    let title_buf = std.bytes.Bytes.new()
+
+    let i: u64 = 0u64
+    let skip_tag = ""
+    let in_title = false
+    let in_pre = false
+    let in_code = false
+    let in_a = false
+    let a_href = ""
+    let a_text_start: u64 = 0u64
+    let in_table = false
+    let in_cell = false
+    let cell_buf = std.bytes.Bytes.new()
+    let table_row: Vec<str> = []
+    let row_is_header = false
+    let header_emitted = false
+    let list_depth: u64 = 0u64
+    let in_blockquote = false
+
+    let comment_start = std.bytes.of_str("<!--")
+    let comment_end = std.bytes.of_str("-->")
+    let cdata_start = std.bytes.of_str("<![CDATA[")
+    let cdata_end = std.bytes.of_str("]]>")
+
+    while i < n {
+        if max_bytes > 0u64 && out.len() > max_bytes && skip_tag.is_empty() && !in_title {
+            break
+        }
+        if src[i] == 60u8 {
+            // Comment <!-- ... -->
+            if match_bytes_at(src, i, comment_start.view_of()) {
+                match find_bytes_from(src, i + 4u64, comment_end.view_of()) {
+                    .Some(end_pos) => { i = end_pos + 3u64 },
+                    .None => { i = n },
+                }
+                continue
+            }
+            // CDATA <![CDATA[ ... ]]>
+            if match_bytes_at(src, i, cdata_start.view_of()) {
+                match find_bytes_from(src, i + 9u64, cdata_end.view_of()) {
+                    .Some(end_pos) => {
+                        if skip_tag.is_empty() && !in_title {
+                            let cdata = bytes_to_str_lossy(src[i + 9u64..end_pos])
+                            if in_cell {
+                                cell_buf.push_str(cdata)
+                            } else {
+                                out.push_str(cdata)
+                            }
+                        }
+                        i = end_pos + 3u64
+                    },
+                    .None => { i = n },
+                }
+                continue
+            }
+            // Doctype / PI <!...> or <?...>
+            if i + 1u64 < n && (src[i + 1u64] == 33u8 || src[i + 1u64] == 63u8) {
+                let j = i + 2u64
+                while j < n && src[j] != 62u8 {
+                    j += 1u64
+                }
+                i = if j < n { j + 1u64 } else { n }
+                continue
+            }
+
+            let (tag, next_i) = parse_html_tag(src, i)
+            i = next_i
+            if tag.name.is_empty() {
+                continue
+            }
+
+            // If inside a skipped tag (<script>, <style>, <noscript>, <template>)
+            if !skip_tag.is_empty() {
+                if tag.is_end && tag.name == skip_tag {
+                    skip_tag = ""
+                }
+                continue
+            }
+
+            if !tag.is_end && is_skip_tag(tag.name) {
+                if !tag.is_self_close {
+                    skip_tag = tag.name.clone()
+                }
+                continue
+            }
+
+            // Metadata tags
+            if tag.name == "html" && !tag.is_end {
+                if find_attr(tag.attrs.view_of(), "lang") is .Some(lang) {
+                    if !lang.is_empty() {
+                        meta.language = .Some(lang)
+                    }
+                }
+                continue
+            }
+            if tag.name == "title" {
+                if !tag.is_end && !tag.is_self_close {
+                    in_title = true
+                } else if tag.is_end {
+                    in_title = false
+                    let t = html.decode_entities(bytes_to_str_lossy(title_buf.view_of())).trim()
+                    if !t.is_empty() {
+                        meta.title = .Some(t)
+                    }
+                    title_buf.clear()
+                }
+                continue
+            }
+            if tag.name == "meta" && !tag.is_end {
+                let content_opt = find_attr(tag.attrs.view_of(), "content")
+                if content_opt is .Some(mval) {
+                    let mv = mval.trim()
+                    if !mv.is_empty() {
+                        if find_attr(tag.attrs.view_of(), "name") is .Some(mname) {
+                            let mn = ascii_lower(mname)
+                            if mn == "author" && meta.author.is_none() {
+                                meta.author = .Some(mv)
+                            } else if mn == "description" && meta.subject.is_none() {
+                                meta.subject = .Some(mv)
+                            } else if mn == "keywords" {
+                                meta.add_extra("keywords", mv)
+                            } else if mn == "generator" {
+                                meta.creator = .Some(mv)
+                            }
+                        } else if find_attr(tag.attrs.view_of(), "property") is .Some(prop) {
+                            let p = ascii_lower(prop)
+                            if p == "og:title" {
+                                meta.add_extra("og:title", mv)
+                                if meta.title.is_none() {
+                                    meta.title = .Some(mv)
+                                }
+                            } else if p == "og:description" && meta.subject.is_none() {
+                                meta.subject = .Some(mv)
+                            }
+                        }
+                    }
+                }
+                continue
+            }
+
+            // Structure -> Markdown
+            match tag.name {
+                "h1" => {
+                    if !tag.is_end {
+                        append_newline(mut out, 2u64)
+                        out.push_str("# ")
+                    } else {
+                        append_newline(mut out, 2u64)
+                    }
+                },
+                "h2" => {
+                    if !tag.is_end {
+                        append_newline(mut out, 2u64)
+                        out.push_str("## ")
+                    } else {
+                        append_newline(mut out, 2u64)
+                    }
+                },
+                "h3" => {
+                    if !tag.is_end {
+                        append_newline(mut out, 2u64)
+                        out.push_str("### ")
+                    } else {
+                        append_newline(mut out, 2u64)
+                    }
+                },
+                "h4" => {
+                    if !tag.is_end {
+                        append_newline(mut out, 2u64)
+                        out.push_str("#### ")
+                    } else {
+                        append_newline(mut out, 2u64)
+                    }
+                },
+                "h5" => {
+                    if !tag.is_end {
+                        append_newline(mut out, 2u64)
+                        out.push_str("##### ")
+                    } else {
+                        append_newline(mut out, 2u64)
+                    }
+                },
+                "h6" => {
+                    if !tag.is_end {
+                        append_newline(mut out, 2u64)
+                        out.push_str("###### ")
+                    } else {
+                        append_newline(mut out, 2u64)
+                    }
+                },
+                "p" | "section" | "article" | "header" | "footer" | "main" => {
+                    append_newline(mut out, 2u64)
+                },
+                "div" => {
+                    append_newline(mut out, 1u64)
+                },
+                "br" => {
+                    if in_cell {
+                        cell_buf.push_byte(32u8)
+                    } else {
+                        out.push_byte(10u8)
+                    }
+                },
+                "hr" => {
+                    append_newline(mut out, 2u64)
+                    out.push_str("---\n")
+                },
+                "ul" | "ol" => {
+                    if !tag.is_end {
+                        list_depth += 1u64
+                        append_newline(mut out, 1u64)
+                    } else if list_depth > 0u64 {
+                        list_depth -= 1u64
+                        if list_depth == 0u64 {
+                            append_newline(mut out, 2u64)
+                        }
+                    }
+                },
+                "li" => {
+                    if !tag.is_end {
+                        append_newline(mut out, 1u64)
+                        out.push_str("- ")
+                    }
+                },
+                "blockquote" => {
+                    if !tag.is_end {
+                        in_blockquote = true
+                        append_newline(mut out, 2u64)
+                        out.push_str("> ")
+                    } else {
+                        in_blockquote = false
+                        append_newline(mut out, 2u64)
+                    }
+                },
+                "pre" => {
+                    if !tag.is_end {
+                        in_pre = true
+                        append_newline(mut out, 2u64)
+                        out.push_str("```\n")
+                    } else {
+                        in_pre = false
+                        append_newline(mut out, 1u64)
+                        out.push_str("```\n\n")
+                    }
+                },
+                "code" => {
+                    if !in_pre {
+                        if !tag.is_end {
+                            in_code = true
+                            out.push_byte(96u8)
+                        } else if in_code {
+                            in_code = false
+                            out.push_byte(96u8)
+                        }
+                    }
+                },
+                "table" => {
+                    if !tag.is_end {
+                        in_table = true
+                        header_emitted = false
+                        append_newline(mut out, 2u64)
+                    } else {
+                        if in_cell {
+                            table_row.push(bytes_to_str_lossy(cell_buf.view_of()))
+                            cell_buf.clear()
+                            in_cell = false
+                        }
+                        if !table_row.is_empty() {
+                            flush_table_row(mut out, mut table_row, row_is_header && !header_emitted)
+                        }
+                        in_table = false
+                        append_newline(mut out, 2u64)
+                    }
+                },
+                "tr" => {
+                    if !tag.is_end {
+                        table_row.clear()
+                        row_is_header = false
+                    } else if in_table {
+                        if in_cell {
+                            table_row.push(bytes_to_str_lossy(cell_buf.view_of()))
+                            cell_buf.clear()
+                            in_cell = false
+                        }
+                        let emit_sep = row_is_header && !header_emitted
+                        flush_table_row(mut out, mut table_row, emit_sep)
+                        if emit_sep {
+                            header_emitted = true
+                        }
+                    }
+                },
+                "th" | "td" => {
+                    if !tag.is_end {
+                        in_cell = true
+                        cell_buf.clear()
+                        if tag.name == "th" {
+                            row_is_header = true
+                        }
+                    } else if in_cell {
+                        table_row.push(bytes_to_str_lossy(cell_buf.view_of()))
+                        cell_buf.clear()
+                        in_cell = false
+                    }
+                },
+                "a" => {
+                    if !tag.is_end {
+                        if find_attr(tag.attrs.view_of(), "href") is .Some(href) {
+                            let h = href.trim()
+                            if !h.is_empty() && h != "#" && !ascii_lower(h).starts_with("javascript:") {
+                                in_a = true
+                                a_href = h
+                                if !in_cell {
+                                    out.push_byte(91u8)
+                                    a_text_start = out.len()
+                                }
+                            }
+                        }
+                    } else if in_a {
+                        in_a = false
+                        if !in_cell {
+                            if out.len() > a_text_start {
+                                out.push_str("](")
+                                out.push_str(a_href)
+                                out.push_byte(41u8)
+                            } else {
+                                // Empty link text: drop opening '['
+                                let v = out.view_of()
+                                if v.len() > 0u64 && v[v.len() - 1u64] == 91u8 {
+                                    let _ = out
+                                }
+                            }
+                        }
+                        a_href = ""
+                    }
+                },
+                "img" => {
+                    if !tag.is_end {
+                        if find_attr(tag.attrs.view_of(), "alt") is .Some(alt) {
+                            let a = alt.trim()
+                            if !a.is_empty() {
+                                if in_cell {
+                                    cell_buf.push_str(a)
+                                } else {
+                                    out.push_str("[$a]")
+                                }
+                            }
+                        }
+                    }
+                },
+                _ => {
+                    if in_blockquote && tag.is_end {
+                        ()
+                    }
+                },
+            }
+        } else {
+            // Text run up to next '<'
+            let start = i
+            while i < n && src[i] != 60u8 {
+                i += 1u64
+            }
+            if !skip_tag.is_empty() {
+                continue
+            }
+            let chunk = bytes_to_str_lossy(src[start..i])
+            if in_title {
+                title_buf.push_str(chunk)
+            } else if in_cell {
+                let decoded = html.decode_entities(chunk)
+                let cleaned = decoded.replace("\r\n", " ").replace("\n", " ").replace("|", "\\|")
+                cell_buf.push_str(cleaned)
+            } else {
+                push_collapsed_text(mut out, chunk, in_pre, max_bytes)
+            }
+        }
+    }
+
+    let text = try {
+        out.to_str()?
+    } catch {
+        std.Malformed => bytes_to_str_lossy(out.view_of()),
+    }
+    let trimmed = text.trim()
+    let final_text = enforce_output_limit(trimmed, max_bytes, mut warnings)
+    single_page_output(move meta, move final_text, [], move warnings)
+}
