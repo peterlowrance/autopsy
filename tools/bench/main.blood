@@ -1,0 +1,246 @@
+namespace autopsy_bench
+
+struct CorpusItem {
+    path: str
+    ext: str
+    bytes: Vec<u8>
+}
+
+struct FormatStats {
+    ext: str
+    files: u64
+    total_bytes: u64
+    ns: u64
+    allocs: u64
+    heap_bytes: u64
+    copies: u64
+}
+
+fn file_ext(path: str) -> str {
+    let b: [u8] = path
+    let n = b.len()
+    let dot: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < n {
+        if b[i] == '.' {
+            dot = .Some(i)
+        } else if b[i] == '/' {
+            dot = .None
+        }
+        i += 1u64
+    }
+    if dot is .Some(d) {
+        if d + 1u64 < n {
+            return path[d + 1u64..n].clone()
+        }
+    }
+    "unknown"
+}
+
+fn parse_u64_arg(s: str, fallback: u64) -> u64 {
+    try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed => fallback,
+        std.Overflow => fallback,
+    }
+}
+
+fn format_dec_2(val_x100: u64) -> str {
+    let whole = val_x100 / 100u64
+    let frac = val_x100 % 100u64
+    if frac < 10u64 {
+        "$whole.0$frac"
+    } else {
+        "$whole.$frac"
+    }
+}
+
+fn find_or_add_stats(mut stats: Vec<FormatStats>, ext: str) -> u64 {
+    let i: u64 = 0u64
+    while i < stats.len() {
+        if stats[i].ext == ext {
+            return i
+        }
+        i += 1u64
+    }
+    let idx = stats.len()
+    stats.push(FormatStats {
+        ext: ext.clone(),
+        files: 0u64,
+        total_bytes: 0u64,
+        ns: 0u64,
+        allocs: 0u64,
+        heap_bytes: 0u64,
+        copies: 0u64,
+    })
+    idx
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let iters: u64 = 5u64
+    let filter_fmt = "all"
+    let corpus_path = "/home/antigravity/autopsy/tools/bench/corpus.txt"
+
+    let ai: u64 = 0u64
+    while ai < args.len() {
+        let a = args[ai]
+        if a == "--iters" && ai + 1u64 < args.len() {
+            iters = parse_u64_arg(args[ai + 1u64], 5u64)
+            if iters == 0u64 { iters = 1u64 }
+            ai += 2u64
+        } else if a == "--format" && ai + 1u64 < args.len() {
+            filter_fmt = args[ai + 1u64].clone()
+            ai += 2u64
+        } else if a == "--corpus" && ai + 1u64 < args.len() {
+            corpus_path = args[ai + 1u64].clone()
+            ai += 2u64
+        } else {
+            ai += 1u64
+        }
+    }
+
+    let manifest = std.sys.Fs.read_text(corpus_path) catch {
+        std.sys.IoError => {
+            std.sys.Stdio.eprintln("failed to read corpus: $corpus_path")
+            return 1u8
+        },
+        std.Malformed => {
+            std.sys.Stdio.eprintln("invalid utf8 in corpus: $corpus_path")
+            return 1u8
+        },
+    }
+
+    let items: Vec<CorpusItem> = []
+    let skipped: u64 = 0u64
+    for raw_line in manifest.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let ext = file_ext(line)
+        if filter_fmt != "all" && ext != filter_fmt {
+            continue
+        }
+        let data = std.sys.Fs.read(line) catch {
+            std.sys.IoError => {
+                std.sys.Stdio.eprintln("warn: could not read $line")
+                skipped += 1u64
+                continue
+            },
+        }
+        items.push(CorpusItem {
+            path: line.clone(),
+            ext: ext,
+            bytes: data,
+        })
+    }
+
+    if items.is_empty() {
+        std.sys.Stdio.eprintln("no corpus files loaded")
+        return 1u8
+    }
+
+    // Warmup 1 pass
+    let ok_count: u64 = 0u64
+    let fail_count: u64 = 0u64
+    for it in items.view_of() {
+        let res = try { autopsy.extract(it.bytes.view_of())? }
+        if res is .Ok(doc) {
+            let _ = doc.content.len().black_box()
+            ok_count += 1u64
+        } else {
+            std.sys.Stdio.eprintln("FAIL: ${it.path}")
+            fail_count += 1u64
+        }
+    }
+
+    if fail_count > 0u64 {
+        std.sys.Stdio.eprintln("warmup had $fail_count failures ($ok_count ok, $skipped skipped)")
+    }
+
+    let stats: Vec<FormatStats> = []
+    for it in items.view_of() {
+        let idx = find_or_add_stats(mut stats, it.ext)
+        stats[idx].files += 1u64
+        stats[idx].total_bytes += it.bytes.len()
+    }
+
+    let total_ns: u64 = 0u64
+    let total_allocs: u64 = 0u64
+    let total_heap_bytes: u64 = 0u64
+    let total_copies: u64 = 0u64
+    let total_bytes_once: u64 = 0u64
+    for it in items.view_of() {
+        total_bytes_once += it.bytes.len()
+    }
+
+    let pass: u64 = 0u64
+    while pass < iters {
+        for it in items.view_of() {
+            let idx = find_or_add_stats(mut stats, it.ext)
+            let a0 = std.perf.heap_allocs()
+            let hb0 = std.perf.heap_bytes()
+            let c0 = std.perf.buffer_copies()
+            let t0 = std.perf.now_ns()
+
+            let res = try { autopsy.extract(it.bytes.view_of())? }
+            let sink: u64 = match res {
+                .Ok(doc) => doc.content.len() + doc.images.len(),
+                .Err(_) => 0u64,
+            }
+            let _ = sink.black_box()
+
+            let dt = std.perf.now_ns() - t0
+            let da = std.perf.heap_allocs() - a0
+            let dhb = std.perf.heap_bytes() - hb0
+            let dc = std.perf.buffer_copies() - c0
+
+            stats[idx].ns += dt
+            stats[idx].allocs += da
+            stats[idx].heap_bytes += dhb
+            stats[idx].copies += dc
+
+            total_ns += dt
+            total_allocs += da
+            total_heap_bytes += dhb
+            total_copies += dc
+        }
+        pass += 1u64
+    }
+
+    let out = "| format | files | total_bytes | ms/pass | MB/s | allocs/pass | heap_KB/pass | buf_copies/pass |\n"
+    out.push("|---|---:|---:|---:|---:|---:|---:|---:|\n")
+
+    for st in stats.view_of() {
+        let ms_x100 = (st.ns / iters) / 10000u64
+        let avg_ns = st.ns / iters
+        let mbs_x100: u64 = if avg_ns > 0u64 {
+            (st.total_bytes * 100000u64) / avg_ns
+        } else {
+            0u64
+        }
+        let allocs_p = st.allocs / iters
+        let heap_kb_p = (st.heap_bytes / iters) / 1024u64
+        let copies_p = st.copies / iters
+        out.push("| ${st.ext} | ${st.files} | ${st.total_bytes} | ${format_dec_2(ms_x100)} | ${format_dec_2(mbs_x100)} | $allocs_p | $heap_kb_p | $copies_p |\n")
+    }
+
+    let tot_ms_x100 = (total_ns / iters) / 10000u64
+    let tot_avg_ns = total_ns / iters
+    let tot_mbs_x100: u64 = if tot_avg_ns > 0u64 {
+        (total_bytes_once * 100000u64) / tot_avg_ns
+    } else {
+        0u64
+    }
+    let tot_allocs_p = total_allocs / iters
+    let tot_heap_kb_p = (total_heap_bytes / iters) / 1024u64
+    let tot_copies_p = total_copies / iters
+    out.push("| **TOTAL** | **${items.len()}** | **$total_bytes_once** | **${format_dec_2(tot_ms_x100)}** | **${format_dec_2(tot_mbs_x100)}** | **$tot_allocs_p** | **$tot_heap_kb_p** | **$tot_copies_p** |\n")
+
+    std.sys.Stdio.write_out(out) catch {
+        std.sys.IoError => std.sys.Stdio.eprintln("warn: stdout write failed"),
+    }
+    if fail_count > 0u64 { 2u8 } else { 0u8 }
+}

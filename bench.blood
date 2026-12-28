@@ -1,0 +1,396 @@
+namespace autopsy
+
+priv fn bench_build_zip(entries: Vec<(str, str)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(65536u64)
+    let cd = std.bytes.Bytes.with_capacity(4096u64)
+    for e in entries.view_of() {
+        let name_b: [u8] = e.0
+        let data_b: [u8] = e.1
+        let off = out.len().to_u32()
+        let crc: u32 = 0u32
+        let sz = data_b.len().to_u32()
+        let nlen = name_b.len().to_u16()
+        // Local file header
+        out.push_u32_le(0x04034B50u32)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crc)
+        out.push_u32_le(sz)
+        out.push_u32_le(sz)
+        out.push_u16_le(nlen)
+        out.push_u16_le(0u16)
+        out.push_bytes(name_b)
+        out.push_bytes(data_b)
+        // Central directory header
+        cd.push_u32_le(0x02014B50u32)
+        cd.push_u16_le(20u16)
+        cd.push_u16_le(20u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u32_le(crc)
+        cd.push_u32_le(sz)
+        cd.push_u32_le(sz)
+        cd.push_u16_le(nlen)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u16_le(0u16)
+        cd.push_u32_le(0u32)
+        cd.push_u32_le(off)
+        cd.push_bytes(name_b)
+    }
+    let cd_off = out.len().to_u32()
+    let cd_sz = cd.len().to_u32()
+    out.push_bytes(cd.view_of())
+    let count = entries.len().to_u16()
+    // End of central directory
+    out.push_u32_le(0x06054B50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(count)
+    out.push_u16_le(count)
+    out.push_u32_le(cd_sz)
+    out.push_u32_le(cd_off)
+    out.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bench_make_html() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(40960u64)
+    b.push_str("<!DOCTYPE html><html><head><title>Benchmark Report &amp; Analysis</title>")
+    b.push_str("<meta name=\"author\" content=\"Bench Author\">")
+    b.push_str("<style>body { font-family: sans-serif; }</style>")
+    b.push_str("<script>var x = 1; console.log('ignored');</script></head><body>")
+    b.push_str("<h1>Quarterly Financial Summary</h1>")
+    let i: u64 = 0u64
+    while i < 80u64 {
+        b.push_str("<section><h2>Section $i &mdash; Overview</h2>")
+        b.push_str("<p>Revenue grew by 12.5% &amp; operating margin improved across all regions. &copy; 2026 Acme Corp &lt;internal&gt;.</p>")
+        b.push_str("<table><tr><th>Metric</th><th>Q1</th><th>Q2</th><th>Q3</th><th>Q4</th></tr>")
+        b.push_str("<tr><td>Revenue</td><td>100</td><td>112</td><td>125</td><td>140</td></tr>")
+        b.push_str("<tr><td>EBITDA</td><td>22</td><td>25</td><td>29</td><td>34</td></tr></table></section>")
+        i += 1u64
+    }
+    b.push_str("</body></html>")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn bench_make_eml() -> Vec<u8> {
+    let body_raw = std.bytes.Bytes.with_capacity(12288u64)
+    let i: u64 = 0u64
+    while i < 160u64 {
+        body_raw.push_str("This is line $i of the benchmark email message body with structured text.\r\n")
+        i += 1u64
+    }
+    let body_b64 = std.enc.base64_str(body_raw.view_of(), std.enc.Base64.Standard)
+    let png_bytes: Vec<u8> = [
+        0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+        0x00u8, 0x00u8, 0x00u8, 0x0Du8, 0x49u8, 0x48u8, 0x44u8, 0x52u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x08u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x90u8, 0x77u8, 0x53u8, 0xDEu8,
+        0x00u8, 0x00u8, 0x00u8, 0x0Cu8, 0x49u8, 0x44u8, 0x41u8, 0x54u8,
+        0x08u8, 0xD7u8, 0x63u8, 0xF8u8, 0xCFu8, 0xC0u8, 0x00u8, 0x00u8,
+        0x03u8, 0x01u8, 0x01u8, 0x00u8, 0x18u8, 0xDDu8, 0x8Du8, 0xB0u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x49u8, 0x45u8, 0x4Eu8, 0x44u8,
+        0xAEu8, 0x42u8, 0x60u8, 0x82u8,
+    ]
+    let png_b64 = std.enc.base64_str(png_bytes.view_of(), std.enc.Base64.Standard)
+
+    let b = std.bytes.Bytes.with_capacity(24576u64)
+    b.push_str("From: Alice <alice@example.com>\r\n")
+    b.push_str("To: Bob <bob@example.com>\r\n")
+    b.push_str("Subject: Benchmark Multipart Message\r\n")
+    b.push_str("Date: Mon, 28 Dec 2026 12:00:00 +0000\r\n")
+    b.push_str("MIME-Version: 1.0\r\n")
+    b.push_str("Content-Type: multipart/mixed; boundary=\"BOUNDARY_BENCH\"\r\n\r\n")
+    b.push_str("--BOUNDARY_BENCH\r\n")
+    b.push_str("Content-Type: text/plain; charset=utf-8\r\n")
+    b.push_str("Content-Transfer-Encoding: base64\r\n\r\n")
+    b.push_str(body_b64)
+    b.push_str("\r\n--BOUNDARY_BENCH\r\n")
+    b.push_str("Content-Type: image/png; name=\"dot.png\"\r\n")
+    b.push_str("Content-Transfer-Encoding: base64\r\n")
+    b.push_str("Content-Disposition: attachment; filename=\"dot.png\"\r\n\r\n")
+    b.push_str(png_b64)
+    b.push_str("\r\n--BOUNDARY_BENCH--\r\n")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn bench_make_rtf() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(24576u64)
+    b.push_str("{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Arial;}}{\\info{\\title RTF Bench}{\\author Tester}}")
+    let i: u64 = 0u64
+    while i < 220u64 {
+        b.push_str("\\pard Paragraph $i: Hello \\u233? World \\'e9 with {\\b bold} and {\\i italic} text.\\par\n")
+        i += 1u64
+    }
+    b.push_str("{\\pict\\pngblip\\picw1\\pich1 89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c4944415408d763f8cfc000000301010018dd8db00000000049454e44ae426082}")
+    b.push_str("}")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn bench_make_docx() -> Vec<u8> {
+    let xml = std.bytes.Bytes.with_capacity(32768u64)
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
+    xml.push_str("<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>")
+    let i: u64 = 0u64
+    while i < 120u64 {
+        xml.push_str("<w:p><w:r><w:t>Paragraph $i of the synthetic DOCX benchmark document with words and numbers 12345.</w:t></w:r></w:p>")
+        i += 1u64
+    }
+    xml.push_str("<w:tbl>")
+    let r: u64 = 0u64
+    while r < 20u64 {
+        xml.push_str("<w:tr><w:tc><w:p><w:r><w:t>Row $r Col A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Val $r</w:t></w:r></w:p></w:tc></w:tr>")
+        r += 1u64
+    }
+    xml.push_str("</w:tbl></w:body></w:document>")
+    let core = "<?xml version=\"1.0\"?><cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>DOCX Bench</dc:title><dc:creator>Bench</dc:creator></cp:coreProperties>"
+    let entries: Vec<(str, str)> = [
+        ("[Content_Types].xml", "<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"></Types>"),
+        ("word/document.xml", xml.to_str() catch { std.Malformed => "malformed" }),
+        ("docProps/core.xml", core),
+    ]
+    bench_build_zip(entries)
+}
+
+priv fn bench_make_xlsx() -> Vec<u8> {
+    let ss = std.bytes.Bytes.with_capacity(8192u64)
+    ss.push_str("<?xml version=\"1.0\"?><sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">")
+    let si: u64 = 0u64
+    while si < 40u64 {
+        ss.push_str("<si><t>Category_$si</t></si>")
+        si += 1u64
+    }
+    ss.push_str("</sst>")
+
+    let sheet = std.bytes.Bytes.with_capacity(32768u64)
+    sheet.push_str("<?xml version=\"1.0\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>")
+    let r: u64 = 1u64
+    while r <= 200u64 {
+        let cat = r % 40u64
+        sheet.push_str("<row r=\"$r\"><c r=\"A$r\" t=\"s\"><v>$cat</v></c><c r=\"B$r\"><v>$r</v></c><c r=\"C$r\"><v>${r * 10u64}</v></c><c r=\"D$r\" t=\"inlineStr\"><is><t>Item $r</t></is></c></row>")
+        r += 1u64
+    }
+    sheet.push_str("</sheetData></worksheet>")
+    let entries: Vec<(str, str)> = [
+        ("[Content_Types].xml", "<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"></Types>"),
+        ("xl/workbook.xml", "<?xml version=\"1.0\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheets><sheet name=\"Data\" sheetId=\"1\"/></sheets></workbook>"),
+        ("xl/sharedStrings.xml", ss.to_str() catch { std.Malformed => "malformed" }),
+        ("xl/worksheets/sheet1.xml", sheet.to_str() catch { std.Malformed => "malformed" }),
+    ]
+    bench_build_zip(entries)
+}
+
+priv fn bench_make_pptx() -> Vec<u8> {
+    let entries: Vec<(str, str)> = [
+        ("[Content_Types].xml", "<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"></Types>"),
+        ("ppt/presentation.xml", "<?xml version=\"1.0\"?><p:presentation xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"></p:presentation>"),
+    ]
+    let i: u64 = 1u64
+    while i <= 10u64 {
+        let slide = "<?xml version=\"1.0\"?><p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Slide $i Title</a:t></a:r></a:p><a:p><a:r><a:t>Bullet point content for slide number $i in benchmark deck.</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+        entries.push(("ppt/slides/slide$i.xml", slide))
+        i += 1u64
+    }
+    bench_build_zip(entries)
+}
+
+priv fn bench_make_odt() -> Vec<u8> {
+    let content = std.bytes.Bytes.with_capacity(16384u64)
+    content.push_str("<?xml version=\"1.0\"?><office:document-content xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\"><office:body><office:text>")
+    let i: u64 = 0u64
+    while i < 100u64 {
+        content.push_str("<text:p>ODT benchmark paragraph $i with representative document text and numbers.</text:p>")
+        i += 1u64
+    }
+    content.push_str("</office:text></office:body></office:document-content>")
+    let entries: Vec<(str, str)> = [
+        ("mimetype", "application/vnd.oasis.opendocument.text"),
+        ("content.xml", content.to_str() catch { std.Malformed => "malformed" }),
+        ("meta.xml", "<?xml version=\"1.0\"?><office:document-meta xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><office:meta><dc:title>ODT Bench</dc:title></office:meta></office:document-meta>"),
+    ]
+    bench_build_zip(entries)
+}
+
+priv fn bench_make_pdf() -> Vec<u8> {
+    let content = "BT /F1 12 Tf 72 720 Td (Benchmark PDF Page Content Line 1) Tj 0 -18 Td (Second line of text with numbers 1234567890.) Tj ET"
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    b.push_str("%PDF-1.4\n")
+    let o1 = b.len()
+    b.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    let o2 = b.len()
+    b.push_str("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+    let o3 = b.len()
+    b.push_str("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n")
+    let o4 = b.len()
+    b.push_str("4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
+    let o5 = b.len()
+    b.push_str("5 0 obj\n<< /Length ${content.len()} >>\nstream\n$content\nendstream\nendobj\n")
+    let xref = b.len()
+    b.push_str("xref\n0 6\n0000000000 65535 f \n")
+    let offs: Vec<u64> = [o1, o2, o3, o4, o5]
+    for off in offs.view_of() {
+        let s = "$off"
+        let pad = 10u64 - s.len()
+        let p: u64 = 0u64
+        while p < pad {
+            b.push_byte('0')
+            p += 1u64
+        }
+        b.push_str("$s 00000 n \n")
+    }
+    b.push_str("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn bench_detect_all(mut b: std.perf.Bencher) -> u64 {
+    let html = bench_make_html()
+    let eml = bench_make_eml()
+    let rtf = bench_make_rtf()
+    let docx = bench_make_docx()
+    let xlsx = bench_make_xlsx()
+    let pptx = bench_make_pptx()
+    let odt = bench_make_odt()
+    let pdf = bench_make_pdf()
+    let acc: u64 = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(detect(html.view_of(), .None).mime_type.len())
+        acc = acc.wrapping_add(detect(eml.view_of(), .None).mime_type.len())
+        acc = acc.wrapping_add(detect(rtf.view_of(), .None).mime_type.len())
+        acc = acc.wrapping_add(detect(docx.view_of(), .None).mime_type.len())
+        acc = acc.wrapping_add(detect(xlsx.view_of(), .None).mime_type.len())
+        acc = acc.wrapping_add(detect(pptx.view_of(), .None).mime_type.len())
+        acc = acc.wrapping_add(detect(odt.view_of(), .None).mime_type.len())
+        acc = acc.wrapping_add(detect(pdf.view_of(), .None).mime_type.len())
+    }
+    acc.black_box()
+}
+
+pub fn bench_html(mut b: std.perf.Bencher) -> u64 {
+    let data = bench_make_html()
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try extract(data.view_of())) is .Ok(doc) {
+            acc = acc.wrapping_add(doc.content.len())
+        }
+    }
+    acc.black_box()
+}
+
+pub fn bench_eml(mut b: std.perf.Bencher) -> u64 {
+    let data = bench_make_eml()
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try extract(data.view_of())) is .Ok(doc) {
+            acc = acc.wrapping_add(doc.content.len())
+        }
+    }
+    acc.black_box()
+}
+
+pub fn bench_rtf(mut b: std.perf.Bencher) -> u64 {
+    let data = bench_make_rtf()
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try extract(data.view_of())) is .Ok(doc) {
+            acc = acc.wrapping_add(doc.content.len())
+        }
+    }
+    acc.black_box()
+}
+
+pub fn bench_docx(mut b: std.perf.Bencher) -> u64 {
+    let data = bench_make_docx()
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try extract(data.view_of())) is .Ok(doc) {
+            acc = acc.wrapping_add(doc.content.len())
+        }
+    }
+    acc.black_box()
+}
+
+pub fn bench_xlsx(mut b: std.perf.Bencher) -> u64 {
+    let data = bench_make_xlsx()
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try extract(data.view_of())) is .Ok(doc) {
+            acc = acc.wrapping_add(doc.content.len())
+        }
+    }
+    acc.black_box()
+}
+
+pub fn bench_pptx(mut b: std.perf.Bencher) -> u64 {
+    let data = bench_make_pptx()
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try extract(data.view_of())) is .Ok(doc) {
+            acc = acc.wrapping_add(doc.content.len())
+        }
+    }
+    acc.black_box()
+}
+
+pub fn bench_odt(mut b: std.perf.Bencher) -> u64 {
+    let data = bench_make_odt()
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try extract(data.view_of())) is .Ok(doc) {
+            acc = acc.wrapping_add(doc.content.len())
+        }
+    }
+    acc.black_box()
+}
+
+pub fn bench_pdf(mut b: std.perf.Bencher) -> u64 {
+    let data = bench_make_pdf()
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try extract(data.view_of())) is .Ok(doc) {
+            acc = acc.wrapping_add(doc.content.len())
+        }
+    }
+    acc.black_box()
+}
+
+pub fn bench_to_json(mut b: std.perf.Bencher) -> u64 {
+    let img_bytes = Vec.filled<u8>(4096u64, 0xABu8)
+    let img = ExtractedImage {
+        index: 0u64,
+        page: .Some(1u64),
+        format: "png",
+        width: .Some(64u32),
+        height: .Some(64u32),
+        colorspace: .Some("rgb"),
+        bits_per_component: .Some(8u8),
+        is_mask: false,
+        bbox: .Some(BBox { x0: 0.0, y0: 0.0, x1: 64.0, y1: 64.0 }),
+        data: img_bytes,
+    }
+    let meta = Metadata.empty()
+    meta.add_extra("generator", "autopsy-bench")
+    let doc = Document {
+        mime_type: "application/pdf",
+        detection_confidence: 1.0,
+        metadata: meta,
+        content: "Sample extracted document content for JSON serialization benchmark.",
+        pages: [
+            Page { number: 1u64, content: "Page 1 content", needs_ocr: false, width: .Some(612.0), height: .Some(792.0) },
+            Page { number: 2u64, content: "Page 2 content", needs_ocr: false, width: .Some(612.0), height: .Some(792.0) },
+        ],
+        images: [img],
+        warnings: ["sample warning"],
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(to_json(doc).len())
+    }
+    acc.black_box()
+}

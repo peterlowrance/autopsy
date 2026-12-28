@@ -1,0 +1,8 @@
+Package {
+    name: "autopsy_bench"
+    version: "0.1.0"
+    caps: [.Fs, .Stdio, .Env]
+    deps: [
+        Dep { name: "autopsy" }
+    ]
+}
