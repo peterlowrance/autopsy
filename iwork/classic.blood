@@ -1,0 +1,303 @@
+namespace autopsy.iwork
+
+// Classic iWork '09 XML extractor (index.xml, index.apxl, index.xml.gz, index.apxl.gz).
+
+priv fn local_name(bytes: [u8]) -> str {
+    let n = bytes.len()
+    let i: u64 = 0u64
+    let colon: Option<u64> = .None
+    while i < n {
+        if bytes[i] == 58u8 {
+            colon = .Some(i)
+        }
+        i += 1u64
+    }
+    let start = if colon is .Some(c) { c + 1u64 } else { 0u64 }
+    (try std.text.from_utf8_slice(bytes[start..n])).ok() ?? ""
+}
+
+priv fn tag_eq(bytes: [u8], target: str) -> bool {
+    local_name(bytes) == target
+}
+
+priv fn push_trimmed_line(mut lines: Vec<str>, mut buf: std.bytes.Bytes) {
+    if (try buf.to_str()) is .Ok(s) {
+        let t = s.trim()
+        if !t.is_empty() {
+            lines.push(t)
+        }
+    }
+    buf.clear()
+}
+
+/// Parses classic iWork '09 XML bytes (`index.xml` / `index.apxl`) into metadata and pages.
+pub fn extract_classic_xml(
+    raw_xml: [u8],
+    is_gzip: bool,
+    mime: str,
+    opts: autopsy.Options,
+    mut meta: autopsy.Metadata,
+    mut warnings: Vec<str>,
+) -> Vec<autopsy.Page> fails { autopsy.Error } {
+    let xml_bytes: Vec<u8> = if is_gzip {
+        let max_out = if opts.limits.max_output_bytes > 0u64 {
+            opts.limits.max_output_bytes
+        } else {
+            67108864u64
+        }
+        std.compress.gzip.decompress(raw_xml, max_out) catch {
+            _e => fail autopsy.Error.Malformed,
+        }
+    } else {
+        let copy: Vec<u8> = Vec.with_capacity(raw_xml.len())
+        for b in raw_xml {
+            copy.push(b)
+        }
+        copy
+    }
+
+    let scanner = xml.Scanner.new()
+    scanner.push(xml_bytes.view_of())
+    scanner.finish()
+
+    let pages: Vec<autopsy.Page> = []
+    let lines: Vec<str> = []
+    let current = std.bytes.Bytes.new()
+
+    let in_text_depth: u64 = 0u64
+    let in_meta_depth: u64 = 0u64
+    let meta_key = ""
+    let meta_val = std.bytes.Bytes.new()
+
+    let in_slide = false
+    let slide_num: u64 = 1u64
+    let is_keynote = mime == "application/vnd.apple.keynote"
+    let is_numbers = mime == "application/vnd.apple.numbers"
+    let in_row = false
+    let row_cells: Vec<str> = []
+    let cell_buf = std.bytes.Bytes.new()
+    let in_cell_depth: u64 = 0u64
+
+    let pages_truncated = false
+
+    loop {
+        let step = scanner.next() catch {
+            _e => {
+                warnings.push("Classic iWork XML parse stopped early on malformed token")
+                break
+            }
+        }
+        match step {
+            xml.Step.NeedMore => break,
+            xml.Step.Eof => break,
+            xml.Step.Token { token } => {
+                let buf = scanner.buffer()
+                let kind = token.kind
+                if kind == xml.TokenKind.StartTag {
+                    let qname = token.qualified(buf)
+                    let lname = local_name(qname)
+                    if lname == "metadata" {
+                        in_meta_depth += 1u64
+                    } else if in_meta_depth > 0u64 {
+                        if lname == "title"
+                            || lname == "authors"
+                            || lname == "author"
+                            || lname == "comment"
+                            || lname == "keywords"
+                            || lname == "subject"
+                            || lname == "creator"
+                        {
+                            meta_key = lname.clone()
+                            meta_val.clear()
+                        }
+                    }
+
+                    if is_keynote && lname == "slide" {
+                        if in_slide {
+                            push_trimmed_line(mut lines, mut current)
+                            if slide_num <= opts.limits.max_pages {
+                                pages.push(autopsy.Page {
+                                    number: slide_num,
+                                    content: std.text.join(lines, "\n"),
+                                    needs_ocr: false,
+                                    width: .None,
+                                    height: .None,
+                                })
+                                slide_num += 1u64
+                            } else {
+                                pages_truncated = true
+                            }
+                            lines.clear()
+                        }
+                        in_slide = true
+                    }
+
+                    if lname == "p" || lname == "text-body" || lname == "span" || lname == "t" || lname == "notes" {
+                        in_text_depth += 1u64
+                    }
+                    if is_numbers && (lname == "cell" || lname == "c" || lname == "ct" || lname == "n" || lname == "b") {
+                        in_cell_depth += 1u64
+                    }
+                    if is_numbers && (lname == "r" || lname == "tr" || lname == "row") {
+                        in_row = true
+                        row_cells.clear()
+                    }
+                    if is_numbers && (lname == "t" || lname == "cell" || lname == "ct") {
+                        if token.attr(buf, "v") is .Some(va) {
+                            let val = va.value(buf)
+                            if !val.is_empty() {
+                                row_cells.push(val)
+                            }
+                        } else if token.attr(buf, "s") is .Some(sa) {
+                            let val = sa.value(buf)
+                            if !val.is_empty() {
+                                row_cells.push(val)
+                            }
+                        }
+                    }
+                } else if kind == xml.TokenKind.EmptyTag {
+                    let qname = token.qualified(buf)
+                    let lname = local_name(qname)
+                    if is_numbers && (lname == "t" || lname == "cell" || lname == "ct" || lname == "n" || lname == "c") {
+                        if token.attr(buf, "v") is .Some(va) {
+                            let val = va.value(buf)
+                            if !val.is_empty() {
+                                row_cells.push(val)
+                            }
+                        } else if token.attr(buf, "s") is .Some(sa) {
+                            let val = sa.value(buf)
+                            if !val.is_empty() {
+                                row_cells.push(val)
+                            }
+                        }
+                    }
+                    if lname == "br" || lname == "lnbr" {
+                        push_trimmed_line(mut lines, mut current)
+                    }
+                } else if kind == xml.TokenKind.EndTag {
+                    let qname = token.qualified(buf)
+                    let lname = local_name(qname)
+                    if in_meta_depth > 0u64 {
+                        if lname == "metadata" {
+                            in_meta_depth -= 1u64
+                        } else if lname == meta_key {
+                            if (try meta_val.to_str()) is .Ok(v) {
+                                let tv = v.trim()
+                                if !tv.is_empty() {
+                                    if meta_key == "title" && meta.title.is_none() {
+                                        meta.title = .Some(tv)
+                                    } else if (meta_key == "authors" || meta_key == "author" || meta_key == "creator")
+                                        && meta.author.is_none()
+                                    {
+                                        meta.author = .Some(tv)
+                                    } else if meta_key == "subject" && meta.subject.is_none() {
+                                        meta.subject = .Some(tv)
+                                    } else if meta_key == "keywords" {
+                                        meta.add_extra("keywords", tv)
+                                    } else if meta_key == "comment" {
+                                        meta.add_extra("comment", tv)
+                                    }
+                                }
+                            }
+                            meta_key = ""
+                            meta_val.clear()
+                        }
+                    }
+                    if lname == "p" || lname == "text-body" || lname == "notes" {
+                        if in_text_depth > 0u64 {
+                            in_text_depth -= 1u64
+                        }
+                        if in_cell_depth == 0u64 {
+                            push_trimmed_line(mut lines, mut current)
+                        }
+                    } else if lname == "span" || lname == "t" {
+                        if in_text_depth > 0u64 {
+                            in_text_depth -= 1u64
+                        }
+                    }
+                    if is_numbers && (lname == "cell" || lname == "c" || lname == "ct" || lname == "n" || lname == "b") {
+                        if in_cell_depth > 0u64 {
+                            in_cell_depth -= 1u64
+                        }
+                        if in_cell_depth == 0u64 {
+                            if (try cell_buf.to_str()) is .Ok(s) {
+                                let t = s.trim()
+                                if !t.is_empty() {
+                                    if in_row {
+                                        row_cells.push(t)
+                                    } else {
+                                        lines.push(t)
+                                    }
+                                }
+                            }
+                            cell_buf.clear()
+                        }
+                    }
+                    if is_numbers && (lname == "r" || lname == "tr" || lname == "row") {
+                        if !row_cells.is_empty() {
+                            lines.push(std.text.join(row_cells, "\t"))
+                            row_cells.clear()
+                        }
+                        in_row = false
+                    }
+                    if is_keynote && lname == "slide" && in_slide {
+                        push_trimmed_line(mut lines, mut current)
+                        if slide_num <= opts.limits.max_pages {
+                            pages.push(autopsy.Page {
+                                number: slide_num,
+                                content: std.text.join(lines, "\n"),
+                                needs_ocr: false,
+                                width: .None,
+                                height: .None,
+                            })
+                            slide_num += 1u64
+                        } else {
+                            pages_truncated = true
+                        }
+                        lines.clear()
+                        in_slide = false
+                    }
+                    let _ = tag_eq(qname, "")
+                } else if kind == xml.TokenKind.Text || kind == xml.TokenKind.Cdata {
+                    let raw = token.content(buf)
+                    let decoded = xml.decode(raw)
+                    if in_meta_depth > 0u64 && !meta_key.is_empty() {
+                        meta_val.push_str(decoded)
+                    } else if in_cell_depth > 0u64 {
+                        cell_buf.push_str(decoded)
+                    } else if in_text_depth > 0u64 {
+                        current.push_str(decoded)
+                    }
+                }
+            }
+        }
+    }
+
+    if pages_truncated {
+        warnings.push("Classic iWork slide count exceeded max_pages limit")
+    }
+
+    push_trimmed_line(mut lines, mut current)
+    if !row_cells.is_empty() {
+        lines.push(std.text.join(row_cells, "\t"))
+    }
+    if in_slide && slide_num <= opts.limits.max_pages {
+        pages.push(autopsy.Page {
+            number: slide_num,
+            content: std.text.join(lines, "\n"),
+            needs_ocr: false,
+            width: .None,
+            height: .None,
+        })
+    } else if pages.is_empty() && !lines.is_empty() {
+        pages.push(autopsy.Page {
+            number: 1u64,
+            content: std.text.join(lines, "\n"),
+            needs_ocr: false,
+            width: .None,
+            height: .None,
+        })
+    }
+
+    pages
+}
