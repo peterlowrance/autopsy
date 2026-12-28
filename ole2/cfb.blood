@@ -128,7 +128,9 @@ pub fn cfb_open(data: [u8], max_bytes: u64) -> Cfb fails { autopsy.Error } {
         fat_sector_ids.len()
     }
     let fat_limit = if max_fat_sectors > 65536u64 { 65536u64 } else { max_fat_sectors }
-    let fat: Vec<u32> = Vec.with_capacity(fat_limit * entries_per_sector)
+    let max_sectors_in_file = data.len() / sector_size
+    let fat_cap_sectors = if fat_limit < max_sectors_in_file { fat_limit } else { max_sectors_in_file }
+    let fat: Vec<u32> = Vec.with_capacity(fat_cap_sectors * entries_per_sector)
     for fi in 0..fat_limit {
         let sid = fat_sector_ids[fi]
         let off = sector_offset(sid, sector_size)
