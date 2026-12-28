@@ -399,7 +399,7 @@ priv fn apply_predictor_if_needed(
     let colors = parm_int_or(data, doc, parms_opt, "Colors", 1u64)
     let bpc = parm_int_or(data, doc, parms_opt, "BitsPerComponent", 8u64)
     let cols = parm_int_or(data, doc, parms_opt, "Columns", 1u64)
-    if colors == 0u64 || colors > 16u64 || cols == 0u64 || cols > 1_000_000u64 {
+    if colors == 0u64 || colors > 16u64 || bpc == 0u64 || bpc > 16u64 || cols == 0u64 || cols > 1_000_000u64 {
         fail autopsy.Error.Malformed
     }
     let bpp = (colors * bpc + 7u64) / 8u64

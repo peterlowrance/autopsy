@@ -404,14 +404,28 @@ pub fn glyph_name_to_utf8(name: str) -> Option<str> {
         "integral" => return .Some("\u{222B}"),
         _ => {},
     }
-    // uniXXXX (multiple of 4 hex digits)
+    // uniXXXX (multiple of 4 hex digits; parsed byte-by-byte to avoid UTF-8 boundary traps)
     if name.starts_with("uni") && name.len() >= 7u64 && (name.len() - 3u64) % 4u64 == 0u64 {
         let out = std.bytes.Bytes.with_capacity(8u64)
         let i: u64 = 3u64
         let ok = true
         while i + 4u64 <= name.len() {
-            if parse_hex_u32(name[i..i + 4u64]) is .Some(cp) {
-                push_unicode_scalar(mut out, cp)
+            let val: u32 = 0u32
+            let valid_quad = true
+            for j in 0u64..4u64 {
+                let b = name.byte(i + j)
+                let d: u32 = if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u32() }
+                    else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u32() }
+                    else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u32() }
+                    else {
+                        valid_quad = false
+                        0u32
+                    }
+                if !valid_quad { break }
+                val = val * 16u32 + d
+            }
+            if valid_quad {
+                push_unicode_scalar(mut out, val)
             } else {
                 ok = false
                 break

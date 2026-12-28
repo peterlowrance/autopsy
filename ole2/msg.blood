@@ -178,33 +178,62 @@ priv fn image_hint_from_mime_or_name(mime: str, name: str) -> str {
     else { "bin" }
 }
 
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn ascii_starts_with_ci(s: str, pos: u64, pat_lower: str) -> bool {
+    let plen = pat_lower.len()
+    if pos > s.len() || plen > s.len() - pos { return false }
+    for i in 0u64..plen {
+        if ascii_lower_byte(s.byte(pos + i)) != pat_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_find_ci(s: str, pat_lower: str, from: u64) -> Option<u64> {
+    let plen = pat_lower.len()
+    if plen == 0u64 { return .Some(from) }
+    if from > s.len() || plen > s.len() - from { return .None }
+    let last = s.len() - plen
+    let i = from
+    while i <= last {
+        if ascii_starts_with_ci(s, i, pat_lower) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
 /// Lightweight HTML tag stripper for Outlook `PidTagHtml` (0x1013) bodies.
 pub fn strip_html_tags(html: str) -> str {
     let out = std.bytes.Bytes.new()
     let in_tag = false
     let pos: u64 = 0u64
-    let lower = std.text.lower(html)
 
     while pos < html.len() {
         let b = html.byte(pos)
         if b == 60u8 { // '<'
-            if lower[pos..lower.len()].starts_with("<script") {
-                if (try lower.find_from("</script>", pos)) is .Ok(end_idx) {
+            if ascii_starts_with_ci(html, pos, "<script") {
+                if ascii_find_ci(html, "</script>", pos) is .Some(end_idx) {
                     pos = end_idx + 9u64
                     continue
                 }
             }
-            if lower[pos..lower.len()].starts_with("<style") {
-                if (try lower.find_from("</style>", pos)) is .Ok(end_idx) {
+            if ascii_starts_with_ci(html, pos, "<style") {
+                if ascii_find_ci(html, "</style>", pos) is .Some(end_idx) {
                     pos = end_idx + 8u64
                     continue
                 }
             }
-            if lower[pos..lower.len()].starts_with("<br") ||
-               lower[pos..lower.len()].starts_with("</p>") ||
-               lower[pos..lower.len()].starts_with("</div>") ||
-               lower[pos..lower.len()].starts_with("</tr>") ||
-               lower[pos..lower.len()].starts_with("</li>") {
+            if ascii_starts_with_ci(html, pos, "<br") ||
+               ascii_starts_with_ci(html, pos, "</p>") ||
+               ascii_starts_with_ci(html, pos, "</div>") ||
+               ascii_starts_with_ci(html, pos, "</tr>") ||
+               ascii_starts_with_ci(html, pos, "</li>") {
                 out.push_byte(10u8)
             }
             in_tag = true

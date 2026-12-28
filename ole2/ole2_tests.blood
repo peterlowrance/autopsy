@@ -310,3 +310,14 @@ test "tika generic x-ole-storage auto dispatch" {
         assert msg_out.content.len() > 0u64
     }
 }
+
+test "strip_html_tags handles unicode case-length changes" {
+    let a = strip_html_tags("İ<a>hi</a>")
+    assert a.contains("hi")
+    let b = strip_html_tags("K<br>there")
+    assert b.contains("there")
+    assert b.contains("\n")
+    let c = strip_html_tags("<SCRIPT>bad()</script>ok")
+    assert !c.contains("bad")
+    assert c.contains("ok")
+}

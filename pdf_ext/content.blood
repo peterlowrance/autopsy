@@ -798,19 +798,66 @@ priv fn handle_do_xobject(
 pub fn assemble_reading_order(mut frags: Vec<TextFragment>, max_bytes: u64) -> str {
     if frags.is_empty() { return "" }
 
-    // Sort descending by `y`, then ascending by `x`.
+    // Sanitize any NaN / non-finite coordinates before sorting so comparators
+    // always satisfy strict weak ordering.
+    for f in mut frags {
+        if !(f.x == f.x && f.x - f.x == 0.0) { f.x = 0.0 }
+        if !(f.y == f.y && f.y - f.y == 0.0) { f.y = 0.0 }
+        if !(f.font_size == f.font_size && f.font_size - f.font_size == 0.0) { f.font_size = 0.0 }
+    }
+
+    // Strict weak ordering: descending by `y`, tie-break ascending by `x`.
     frags.sort_by { a, b =>
-        let tol = std.num.min<f64>(a.font_size, b.font_size) * 0.35
-        let tol_clamped = if tol > 2.0 { tol } else { 2.0 }
-        let dy = a.y - b.y
-        if abs_f64(dy) > tol_clamped {
-            if dy > 0.0 { .Less } else { .Greater }
+        if a.y > b.y { .Less }
+        else if a.y < b.y { .Greater }
+        else if a.x < b.x { .Less }
+        else if a.x > b.x { .Greater }
+        else { .Equal }
+    }
+
+    // Group consecutive fragments within `y_tol` of the line anchor into lines
+    // and sort each line strictly by `x` ascending.
+    let ordered: Vec<TextFragment> = Vec.with_capacity(frags.len())
+    let line_buf: Vec<TextFragment> = []
+    let line_anchor_y: f64 = frags[0u64].y
+    let line_anchor_fs: f64 = frags[0u64].font_size
+    for f in frags {
+        if line_buf.is_empty() {
+            line_anchor_y = f.y
+            line_anchor_fs = f.font_size
+            line_buf.push(f.clone())
         } else {
+            let tol = std.num.min<f64>(line_anchor_fs, f.font_size) * 0.35
+            let tol_clamped = if tol > 2.0 { tol } else { 2.0 }
+            if abs_f64(line_anchor_y - f.y) <= tol_clamped {
+                line_buf.push(f.clone())
+            } else {
+                line_buf.sort_by { a, b =>
+                    if a.x < b.x { .Less }
+                    else if a.x > b.x { .Greater }
+                    else { .Equal }
+                }
+                for lf in line_buf {
+                    ordered.push(lf.clone())
+                }
+                line_buf = []
+                line_anchor_y = f.y
+                line_anchor_fs = f.font_size
+                line_buf.push(f.clone())
+            }
+        }
+    }
+    if !line_buf.is_empty() {
+        line_buf.sort_by { a, b =>
             if a.x < b.x { .Less }
             else if a.x > b.x { .Greater }
             else { .Equal }
         }
+        for lf in line_buf {
+            ordered.push(lf.clone())
+        }
     }
+    frags = ordered
 
     let out = std.bytes.Bytes.new()
     let prev_y = frags[0u64].y

@@ -408,19 +408,27 @@ pub fn render_md_table(rows: Vec<Vec<str>>) -> str {
 }
 
 pub fn col_letters_to_index(cell_ref: str) -> u64 {
+    let max_col: u64 = 16383u64
     let col: u64 = 0u64
     let any: bool = false
     for i in 0..cell_ref.len() {
         let ch = cell_ref.byte(i)
-        if ch >= 65u8 && ch <= 90u8 {
-            col = col * 26u64 + (ch - 64u8).to_u64()
-            any = true
+        let digit: u64 = if ch >= 65u8 && ch <= 90u8 {
+            (ch - 64u8).to_u64()
         } else if ch >= 97u8 && ch <= 122u8 {
-            col = col * 26u64 + (ch - 96u8).to_u64()
-            any = true
+            (ch - 96u8).to_u64()
         } else {
             break
         }
+        any = true
+        if col > (max_col + 1u64) / 26u64 {
+            return max_col
+        }
+        let next = col * 26u64 + digit
+        if next > max_col + 1u64 {
+            return max_col
+        }
+        col = next
     }
     if any && col > 0u64 { col - 1u64 } else { 0u64 }
 }

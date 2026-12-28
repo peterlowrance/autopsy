@@ -275,13 +275,14 @@ pub fn parse_to_unicode(src: [u8]) -> ToUnicodeMap {
                                     let el = next_cmap_tok(src, mut pos)
                                     match el {
                                         .Hex(dst_bytes) => {
-                                            let code = start_c + idx
-                                            if code <= end_c {
-                                                let s = decode_cmap_dst(dst_bytes.view_of())
-                                                if clen == 1u8 { cm.bfchar_1.insert(code, s) }
-                                                else if clen == 2u8 { cm.bfchar_2.insert(code, s) }
-                                                else { cm.bfchar_other.insert(code, s) }
+                                            if idx >= 65536u32 || start_c > end_c || idx > end_c - start_c {
+                                                break
                                             }
+                                            let code = start_c + idx
+                                            let s = decode_cmap_dst(dst_bytes.view_of())
+                                            if clen == 1u8 { cm.bfchar_1.insert(code, s) }
+                                            else if clen == 2u8 { cm.bfchar_2.insert(code, s) }
+                                            else { cm.bfchar_other.insert(code, s) }
                                             idx += 1u32
                                         },
                                         .ArrEnd | .Eof => break,

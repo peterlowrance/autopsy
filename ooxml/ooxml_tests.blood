@@ -261,3 +261,13 @@ test "tika real pptx corpus" {
         assert !out.pages.is_empty()
     }
 }
+
+test "col_letters_to_index caps and avoids overflow" {
+    assert col_letters_to_index("A1") == 0u64
+    assert col_letters_to_index("Z1") == 25u64
+    assert col_letters_to_index("AA1") == 26u64
+    assert col_letters_to_index("XFD1") == 16383u64
+    assert col_letters_to_index("XFE1") == 16383u64
+    assert col_letters_to_index("ZZZZZZ1") == 16383u64
+    assert col_letters_to_index("AAAAAAAAAAAAAAA1") == 16383u64
+}

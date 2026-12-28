@@ -280,3 +280,41 @@ test "pdf_ext real Tika PDF corpus" {
         }
     }
 }
+
+test "glyph_name_to_utf8 non-ascii uni prefix" {
+    // Non-ASCII bytes at 4-byte offsets after "uni" must never trap utf8_boundary.
+    let res = glyph_name_to_utf8("uni\u{00e9}a\u{00e9}\u{00e9}a")
+    assert res is .None
+}
+
+test "cmap beginbfrange overflow guard" {
+    let src = "begincmap\n1 beginbfrange\n<FFFFFFFF> <FFFFFFFF> [<0041> <0042>]\nendbfrange\nendcmap"
+    let cm = parse_to_unicode(std.bytes.of_str(src).view_of())
+    assert cm.bfchar_other.lookup(0xFFFFFFFFu32) is .Some("A")
+}
+
+test "assemble_reading_order handles NaN and overlapping y" {
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    let frags: Vec<TextFragment> = [
+        TextFragment { text: "bad", x: nan, end_x: nan, y: inf, font_size: nan },
+        TextFragment { text: "b", x: 20.0, end_x: 28.0, y: 100.0, font_size: 12.0 },
+        TextFragment { text: "a", x: 10.0, end_x: 18.0, y: 101.0, font_size: 12.0 },
+        TextFragment { text: "c", x: 30.0, end_x: 38.0, y: 99.0, font_size: 12.0 },
+    ]
+    let out = assemble_reading_order(mut frags, 4096u64)
+    assert out.contains("a")
+    assert out.contains("b")
+    assert out.contains("c")
+}
+
+test "image_bbox_from_ctm sanitizes non-finite coords" {
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    let ctm = Matrix { a: nan, b: inf, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+    let bb = image_bbox_from_ctm(ctm)
+    assert bb.x0 == 0.0
+    assert bb.x1 == 0.0
+    assert bb.y0 == 0.0
+    assert bb.y1 == 0.0
+}

@@ -142,14 +142,15 @@ fn parse_worksheet(xml_bytes: [u8], shared: [str]) -> Vec<Vec<str>> {
                             } else {
                                 cell_val.trim()
                             }
-                            if cur_row.len() < cell_col {
-                                cur_row.reserve(cell_col - cur_row.len())
-                                while cur_row.len() < cell_col {
+                            let safe_col = if cell_col > 16383u64 { 16383u64 } else { cell_col }
+                            if cur_row.len() < safe_col {
+                                cur_row.reserve(safe_col - cur_row.len())
+                                while cur_row.len() < safe_col {
                                     cur_row.push("")
                                 }
                             }
-                            if cell_col < cur_row.len() {
-                                cur_row[cell_col] = resolved
+                            if safe_col < cur_row.len() {
+                                cur_row[safe_col] = resolved
                             } else {
                                 cur_row.push(resolved)
                             }

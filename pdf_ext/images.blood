@@ -38,11 +38,15 @@ pub fn image_bbox_from_ctm(ctm: Matrix) -> autopsy.BBox {
     let (x1, y1) = Matrix.apply(ctm, 1.0, 0.0)
     let (x2, y2) = Matrix.apply(ctm, 0.0, 1.0)
     let (x3, y3) = Matrix.apply(ctm, 1.0, 1.0)
-    let min_x = min_f64(min_f64(x0, x1), min_f64(x2, x3))
-    let max_x = max_f64(max_f64(x0, x1), max_f64(x2, x3))
-    let min_y = min_f64(min_f64(y0, y1), min_f64(y2, y3))
-    let max_y = max_f64(max_f64(y0, y1), max_f64(y2, y3))
+    let min_x = sanitize_f64(min_f64(min_f64(x0, x1), min_f64(x2, x3)))
+    let max_x = sanitize_f64(max_f64(max_f64(x0, x1), max_f64(x2, x3)))
+    let min_y = sanitize_f64(min_f64(min_f64(y0, y1), min_f64(y2, y3)))
+    let max_y = sanitize_f64(max_f64(max_f64(y0, y1), max_f64(y2, y3)))
     autopsy.BBox { x0: min_x, y0: min_y, x1: max_x, y1: max_y }
+}
+
+priv fn sanitize_f64(v: f64) -> f64 {
+    if v == v && v - v == 0.0 { v } else { 0.0 }
 }
 
 priv fn min_f64(a: f64, b: f64) -> f64 {
@@ -110,9 +114,12 @@ priv fn resolve_colorspace(data: [u8], mut doc: pdf.Doc, cs_opt: Option<pdf.ObjI
             if head == "ICCBased" && len >= 2u32 {
                 let icc_id = match try pdf.resolve_obj(data, mut doc, items[1u64]) { .Ok(v) => v, .Err(_) => return .Rgb }
                 let n = match pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), icc_id, "N") {
-                    .Some(nid) => match pdf.arena_get(doc.arena, nid) {
-                        .Int(v) => v,
-                        _ => 3i64,
+                    .Some(nid) => {
+                        let resolved_nid = match try pdf.resolve_obj(data, mut doc, nid) { .Ok(v) => v, .Err(_) => nid }
+                        match pdf.arena_get(doc.arena, resolved_nid) {
+                            .Int(v) => v,
+                            _ => 3i64,
+                        }
                     },
                     .None => 3i64,
                 }
