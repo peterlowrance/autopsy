@@ -1,8 +1,289 @@
 namespace autopsy.formats
 
 pub fn extract(data: [u8], mime: str, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
-    let _ = data
-    let _ = mime
-    let _ = opts
-    fail autopsy.Error.UnsupportedFormat
+    if data.is_empty() {
+        fail autopsy.Error.EmptyInput
+    }
+    match mime {
+        "application/x-ipynb+json" => extract_ipynb(data, opts)?,
+        "application/mbox" => extract_mbox(data, opts),
+        "application/vnd.ms-tnef" => extract_tnef(data, opts)?,
+        "text/calendar" => extract_ical(data, opts),
+        "text/vcard" => extract_vcard(data, opts),
+        "application/x-fictionbook+xml" => extract_fb2(data, opts),
+        "application/vnd.oasis.opendocument.text-flat-xml"
+        | "application/vnd.oasis.opendocument.spreadsheet-flat-xml"
+        | "application/vnd.oasis.opendocument.presentation-flat-xml" =>
+            extract_flat_odf(data, mime, opts),
+        "application/x-mobipocket-ebook" => extract_mobi(data, opts)?,
+        "application/vnd.wordperfect" => extract_wpd(data, opts)?,
+        "application/x-hwp" => extract_hwp(data, opts)?,
+        "application/vnd.ms-htmlhelp" => extract_chm(data, opts)?,
+        "application/rss+xml" | "application/atom+xml" => extract_feed(data, mime, opts),
+        "application/x-subrip" => extract_srt(data, opts),
+        "text/vtt" => extract_vtt(data, opts),
+        "application/warc" => extract_warc(data, opts),
+        "application/wacz" => extract_wacz(data, opts)?,
+        _ => fail autopsy.Error.UnsupportedFormat,
+    }
+}
+
+pub fn read_u16_le(data: [u8], off: u64) -> Option<u16> {
+    if off + 2u64 > data.len() {
+        return .None
+    }
+    .Some(data[off].to_u16() | (data[off + 1u64].to_u16() << 8u16))
+}
+
+pub fn read_u32_le(data: [u8], off: u64) -> Option<u32> {
+    if off + 4u64 > data.len() {
+        return .None
+    }
+    let b0 = data[off].to_u32()
+    let b1 = data[off + 1u64].to_u32() << 8u32
+    let b2 = data[off + 2u64].to_u32() << 16u32
+    let b3 = data[off + 3u64].to_u32() << 24u32
+    .Some(b0 | b1 | b2 | b3)
+}
+
+pub fn read_u64_le(data: [u8], off: u64) -> Option<u64> {
+    if off + 8u64 > data.len() {
+        return .None
+    }
+    let lo = (read_u32_le(data, off) ?? 0u32).to_u64()
+    let hi = (read_u32_le(data, off + 4u64) ?? 0u32).to_u64()
+    .Some(lo | (hi << 32u64))
+}
+
+pub fn read_u16_be(data: [u8], off: u64) -> Option<u16> {
+    if off + 2u64 > data.len() {
+        return .None
+    }
+    .Some((data[off].to_u16() << 8u16) | data[off + 1u64].to_u16())
+}
+
+pub fn read_u32_be(data: [u8], off: u64) -> Option<u32> {
+    if off + 4u64 > data.len() {
+        return .None
+    }
+    let b0 = data[off].to_u32() << 24u32
+    let b1 = data[off + 1u64].to_u32() << 16u32
+    let b2 = data[off + 2u64].to_u32() << 8u32
+    let b3 = data[off + 3u64].to_u32()
+    .Some(b0 | b1 | b2 | b3)
+}
+
+pub fn read_u64_be(data: [u8], off: u64) -> Option<u64> {
+    if off + 8u64 > data.len() {
+        return .None
+    }
+    let hi = (read_u32_be(data, off) ?? 0u32).to_u64()
+    let lo = (read_u32_be(data, off + 4u64) ?? 0u32).to_u64()
+    .Some((hi << 32u64) | lo)
+}
+
+pub fn is_gzip_magic(data: [u8]) -> bool {
+    data.len() >= 2u64 && data[0] == 31u8 && data[1] == 139u8
+}
+
+pub fn decode_base64_clean(raw: [u8], max_bytes: u64) -> Option<Vec<u8>> {
+    // Strip ASCII whitespace (newlines/spaces/tabs) before strict base64 decoding.
+    let cap = if raw.len() > max_bytes * 2u64 + 16u64 {
+        return .None
+    } else {
+        raw.len()
+    }
+    let clean = std.bytes.Bytes.with_capacity(cap)
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            clean.push_byte(b)
+        }
+    }
+    if clean.is_empty() {
+        return .None
+    }
+    let decoded = try {
+        std.enc.base64_decode_vec(clean.view_of(), std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed => return .None,
+    }
+    if max_bytes > 0u64 && decoded.len() > max_bytes {
+        return .None
+    }
+    .Some(decoded)
+}
+
+pub fn utf16le_to_utf8(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let n = data.len()
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        let u = (data[i].to_u32()) | (data[i + 1u64].to_u32() << 8u32)
+        i += 2u64
+        if u >= 55296u32 && u <= 56319u32 && i + 1u64 < n {
+            let lo = (data[i].to_u32()) | (data[i + 1u64].to_u32() << 8u32)
+            if lo >= 56320u32 && lo <= 57343u32 {
+                i += 2u64
+                let cp = 65536u32 + ((u - 55296u32) << 10u32) + (lo - 56320u32)
+                autopsy.text.push_unicode_scalar(mut out, cp)
+            } else {
+                autopsy.text.push_unicode_scalar(mut out, 65533u32)
+            }
+        } else {
+            autopsy.text.push_unicode_scalar(mut out, u)
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed => "\u{FFFD}",
+    }
+}
+
+pub fn detect_image_format_bytes(data: [u8]) -> Option<str> {
+    if data.len() >= 8u64
+        && data[0] == 137u8
+        && data[1] == 80u8
+        && data[2] == 78u8
+        && data[3] == 71u8
+    {
+        return .Some("png")
+    }
+    if data.len() >= 3u64 && data[0] == 255u8 && data[1] == 216u8 && data[2] == 255u8 {
+        return .Some("jpeg")
+    }
+    if data.len() >= 6u64
+        && data[0] == 71u8
+        && data[1] == 73u8
+        && data[2] == 70u8
+        && data[3] == 56u8
+    {
+        return .Some("gif")
+    }
+    if data.len() >= 2u64 && data[0] == 66u8 && data[1] == 77u8 {
+        return .Some("bmp")
+    }
+    if data.len() >= 12u64
+        && data[0] == 82u8
+        && data[1] == 73u8
+        && data[2] == 70u8
+        && data[3] == 70u8
+        && data[8] == 87u8
+        && data[9] == 69u8
+        && data[10] == 66u8
+        && data[11] == 80u8
+    {
+        return .Some("webp")
+    }
+    .None
+}
+
+pub fn image_format_from_mime(mime: str) -> str {
+    let low = autopsy.text.ascii_lower(mime)
+    if low.contains("png") {
+        "png"
+    } else if low.contains("jpeg") || low.contains("jpg") {
+        "jpeg"
+    } else if low.contains("gif") {
+        "gif"
+    } else if low.contains("svg") {
+        "svg"
+    } else if low.contains("webp") {
+        "webp"
+    } else if low.contains("bmp") {
+        "bmp"
+    } else if low.contains("tiff") || low.contains("tif") {
+        "tiff"
+    } else {
+        "unknown"
+    }
+}
+
+pub fn image_format_from_ext(name: str) -> Option<str> {
+    let low = autopsy.text.ascii_lower(name)
+    if low.ends_with(".png") {
+        .Some("png")
+    } else if low.ends_with(".jpg") || low.ends_with(".jpeg") {
+        .Some("jpeg")
+    } else if low.ends_with(".gif") {
+        .Some("gif")
+    } else if low.ends_with(".bmp") {
+        .Some("bmp")
+    } else if low.ends_with(".webp") {
+        .Some("webp")
+    } else if low.ends_with(".svg") {
+        .Some("svg")
+    } else {
+        .None
+    }
+}
+
+pub fn push_line_bounded(mut out: std.bytes.Bytes, s: str, max_bytes: u64) -> bool {
+    if max_bytes > 0u64 && out.len() >= max_bytes {
+        return false
+    }
+    if max_bytes > 0u64 && out.len() + s.len() > max_bytes {
+        let rem = max_bytes - out.len()
+        let cut = s.floor_char_boundary(rem)
+        out.push_str(s[0..cut])
+        return false
+    }
+    out.push_str(s)
+    true
+}
+
+pub fn trim_ascii_bytes(data: [u8]) -> [u8] {
+    let lo: u64 = 0u64
+    let hi = data.len()
+    while lo < hi && autopsy.text.is_space_byte(data[lo]) {
+        lo += 1u64
+    }
+    while hi > lo && autopsy.text.is_space_byte(data[hi - 1u64]) {
+        hi -= 1u64
+    }
+    data[lo..hi]
+}
+
+pub fn bytes_starts_with(data: [u8], pat: [u8]) -> bool {
+    if data.len() < pat.len() {
+        return false
+    }
+    for i in 0..pat.len() {
+        if data[i] != pat[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn bytes_eq_ascii_ci(a: [u8], b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if autopsy.text.ascii_lower_byte(a[i]) != autopsy.text.ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn push_extracted_text_safe(
+    move meta: autopsy.Metadata,
+    out_bytes: std.bytes.Bytes,
+    move images: Vec<autopsy.ExtractedImage>,
+    move warnings: Vec<str>,
+    opts: autopsy.Options,
+) -> autopsy.ParseOutput {
+    let raw = try {
+        out_bytes.to_str()?
+    } catch {
+        std.Malformed => {
+            warnings.push("output contained invalid UTF-8")
+            autopsy.text.bytes_to_str_lossy(out_bytes.view_of())
+        },
+    }
+    let content = autopsy.text.enforce_output_limit(raw, opts.limits.max_output_bytes, mut warnings)
+    autopsy.text.single_page_output(move meta, move content, move images, move warnings)
 }

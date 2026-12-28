@@ -1,0 +1,407 @@
+namespace autopsy.formats
+
+fn push_u16_le_vec(mut v: Vec<u8>, x: u16) {
+    v.push((x & 255u16).to_u8())
+    v.push((x >> 8u16).to_u8())
+}
+
+fn push_u32_le_vec(mut v: Vec<u8>, x: u32) {
+    v.push((x & 255u32).to_u8())
+    v.push(((x >> 8u32) & 255u32).to_u8())
+    v.push(((x >> 16u32) & 255u32).to_u8())
+    v.push(((x >> 24u32) & 255u32).to_u8())
+}
+
+fn push_u16_be_vec(mut v: Vec<u8>, x: u16) {
+    v.push((x >> 8u16).to_u8())
+    v.push((x & 255u16).to_u8())
+}
+
+fn push_u32_be_vec(mut v: Vec<u8>, x: u32) {
+    v.push(((x >> 24u32) & 255u32).to_u8())
+    v.push(((x >> 16u32) & 255u32).to_u8())
+    v.push(((x >> 8u32) & 255u32).to_u8())
+    v.push((x & 255u32).to_u8())
+}
+
+fn push_str_bytes(mut v: Vec<u8>, s: str) {
+    for i in 0..s.len() {
+        v.push(s.byte(i))
+    }
+}
+
+fn read_tika_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError => .None,
+    }
+}
+
+// ============================================================
+// Synthetic Unit Tests (every format)
+// ============================================================
+
+test "ipynb notebook with markdown, code, stream, and png output" {
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    let nb = """
+        {
+          "metadata": {
+            "title": "Demo Notebook",
+            "kernelspec": {"language": "python", "display_name": "Python 3"},
+            "authors": [{"name": "Ada"}]
+          },
+          "cells": [
+            {"cell_type": "markdown", "source": ["# Heading\\n", "Intro text."]},
+            {"cell_type": "code", "source": ["print('hi')\\n"], "outputs": [
+              {"output_type": "stream", "name": "stdout", "text": ["hi\\n"]},
+              {"output_type": "display_data", "data": {
+                "text/plain": ["<Figure>"],
+                "image/png": "$png_b64"
+              }}
+            ]}
+          ]
+        }
+        """
+    let out = extract(std.bytes.of_str(nb).view_of(), "application/x-ipynb+json", autopsy.Options.default())?
+    assert out.metadata.title == .Some("Demo Notebook")
+    assert out.metadata.author == .Some("Ada")
+    assert out.metadata.language == .Some("python")
+    assert out.content.contains("# Heading")
+    assert out.content.contains("```python")
+    assert out.content.contains("print('hi')")
+    assert out.content.contains("hi")
+    assert out.content.contains("<Figure>")
+    assert out.images.len() == 1u64
+    assert out.images[0].format == "png"
+    assert out.images[0].width == .Some(1u32)
+    assert out.images[0].height == .Some(1u32)
+}
+
+test "mbox splits multiple messages into pages" {
+    let mbox = "From sender@example.com Mon Jan 01 00:00:00 2024\nFrom: Alice <a@example.com>\nSubject: First\n\nHello one\n\nFrom bob@example.com Mon Jan 01 00:01:00 2024\nFrom: Bob <b@example.com>\nSubject: Second\n\nHello two\n"
+    let out = extract(std.bytes.of_str(mbox).view_of(), "application/mbox", autopsy.Options.default())?
+    assert out.pages.len() == 2u64
+    assert out.content.contains("Hello one")
+    assert out.content.contains("Hello two")
+}
+
+test "tnef parses subject, body, and png attachment" {
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    let png = std.enc.base64_decode_vec(std.bytes.of_str(png_b64).view_of(), std.enc.Base64.Standard)?
+
+    let buf: Vec<u8> = []
+    // Signature 0x223E9F78 + legacy key
+    push_u32_le_vec(mut buf, 574529400u32)
+    push_u16_le_vec(mut buf, 1u16)
+
+    // Level 1: attSubject (0x8004)
+    let subj = "Quarterly Update\0"
+    buf.push(1u8)
+    push_u32_le_vec(mut buf, 32772u32)
+    push_u32_le_vec(mut buf, subj.len().to_u32())
+    push_str_bytes(mut buf, subj)
+    push_u16_le_vec(mut buf, 0u16)
+
+    // Level 1: attBody (0x800C)
+    let body = "Body text here\0"
+    buf.push(1u8)
+    push_u32_le_vec(mut buf, 32780u32)
+    push_u32_le_vec(mut buf, body.len().to_u32())
+    push_str_bytes(mut buf, body)
+    push_u16_le_vec(mut buf, 0u16)
+
+    // Level 2: attAttachTitle (0x8010)
+    let fname = "dot.png\0"
+    buf.push(2u8)
+    push_u32_le_vec(mut buf, 32784u32)
+    push_u32_le_vec(mut buf, fname.len().to_u32())
+    push_str_bytes(mut buf, fname)
+    push_u16_le_vec(mut buf, 0u16)
+
+    // Level 2: attAttachData (0x800F)
+    buf.push(2u8)
+    push_u32_le_vec(mut buf, 32783u32)
+    push_u32_le_vec(mut buf, png.len().to_u32())
+    for i in 0..png.len() {
+        buf.push(png[i])
+    }
+    push_u16_le_vec(mut buf, 0u16)
+
+    let out = extract(buf.view_of(), "application/vnd.ms-tnef", autopsy.Options.default())?
+    assert out.metadata.title == .Some("Quarterly Update")
+    assert out.content.contains("Body text here")
+    assert out.content.contains("dot.png")
+    assert out.images.len() == 1u64
+    assert out.images[0].format == "png"
+}
+
+test "ical unfolds folded lines and extracts event metadata" {
+    let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Acme//Cal 1.0//EN\r\nBEGIN:VEVENT\r\nSUMMARY:Design\r\n  Review\r\nDTSTART:20260115T100000Z\r\nDTEND:20260115T110000Z\r\nLOCATION:Room 42\r\nORGANIZER:mailto:lead@example.com\r\nDESCRIPTION:Line 1\\nLine 2\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    let out = extract(std.bytes.of_str(ics).view_of(), "text/calendar", autopsy.Options.default())?
+    assert out.metadata.producer == .Some("-//Acme//Cal 1.0//EN")
+    assert out.content.contains("Design Review")
+    assert out.content.contains("Room 42")
+    assert out.content.contains("lead@example.com")
+    assert out.content.contains("Line 1")
+}
+
+test "vcard extracts contact fields and embedded photo" {
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    let vcf = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Grace Hopper\r\nORG:USN\r\nTITLE:Rear Admiral\r\nEMAIL:grace@example.com\r\nTEL:+1-555-0100\r\nPHOTO;ENCODING=b;TYPE=PNG:$png_b64\r\nEND:VCARD\r\n"
+    let out = extract(std.bytes.of_str(vcf).view_of(), "text/vcard", autopsy.Options.default())?
+    assert out.metadata.title == .Some("Grace Hopper")
+    assert out.content.contains("Rear Admiral")
+    assert out.content.contains("grace@example.com")
+    assert out.images.len() == 1u64
+    assert out.images[0].format == "png"
+}
+
+test "fb2 extracts title, author, body, and binary image" {
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    let fb2 = "<?xml version=\"1.0\"?><FictionBook><description><title-info><book-title>My Novel</book-title><author><first-name>Jane</first-name><last-name>Doe</last-name></author><lang>en</lang></title-info></description><body><section><title><p>Chapter 1</p></title><p>Once upon a time.</p></section></body><binary id=\"cover.png\" content-type=\"image/png\">$png_b64</binary></FictionBook>"
+    let out = extract(std.bytes.of_str(fb2).view_of(), "application/x-fictionbook+xml", autopsy.Options.default())?
+    assert out.metadata.title == .Some("My Novel")
+    assert out.metadata.author == .Some("Jane Doe")
+    assert out.metadata.language == .Some("en")
+    assert out.content.contains("Chapter 1")
+    assert out.content.contains("Once upon a time.")
+    assert out.images.len() == 1u64
+    assert out.images[0].format == "png"
+}
+
+test "flat odf extracts meta, body, and binary-data image" {
+    let fodt = "<?xml version=\"1.0\"?><office:document xmlns:office=\"urn:oasis\" xmlns:text=\"urn:text\" xmlns:dc=\"urn:dc\"><office:meta><dc:title>Spec</dc:title><dc:creator>Bob</dc:creator></office:meta><office:body><office:text><text:h>Overview</text:h><text:p>Details here.</text:p></office:text></office:body></office:document>"
+    let out = extract(std.bytes.of_str(fodt).view_of(), "application/vnd.oasis.opendocument.text-flat-xml", autopsy.Options.default())?
+    assert out.metadata.title == .Some("Spec")
+    assert out.metadata.author == .Some("Bob")
+    assert out.content.contains("Overview")
+    assert out.content.contains("Details here.")
+}
+
+test "mobi palmdoc uncompressed and lz77 extraction" {
+    let body = "<html><body><h1>Hello MOBI</h1><p>Book body text.</p></body></html>"
+    let rec0: Vec<u8> = []
+    push_u16_be_vec(mut rec0, 1u16) // uncompressed
+    push_u16_be_vec(mut rec0, 0u16)
+    push_u32_be_vec(mut rec0, body.len().to_u32())
+    push_u16_be_vec(mut rec0, 1u16) // 1 text record
+    push_u16_be_vec(mut rec0, 4096u16)
+    push_u16_be_vec(mut rec0, 0u16) // encryption = 0
+    push_u16_be_vec(mut rec0, 0u16)
+
+    let mobi: Vec<u8> = []
+    // 32-byte DB name
+    let nm = "TestBook"
+    push_str_bytes(mut mobi, nm)
+    for _ in nm.len()..32 { mobi.push(0u8) }
+    // pad to offset 76
+    for _ in 32..76 { mobi.push(0u8) }
+    push_u16_be_vec(mut mobi, 2u16) // 2 records
+    let r0_off = 78u32 + 16u32
+    let r1_off = r0_off + rec0.len().to_u32()
+    push_u32_be_vec(mut mobi, r0_off)
+    push_u32_be_vec(mut mobi, 0u32)
+    push_u32_be_vec(mut mobi, r1_off)
+    push_u32_be_vec(mut mobi, 0u32)
+    for i in 0..rec0.len() { mobi.push(rec0[i]) }
+    push_str_bytes(mut mobi, body)
+
+    let out = extract(mobi.view_of(), "application/x-mobipocket-ebook", autopsy.Options.default())?
+    assert out.metadata.title == .Some("TestBook")
+    assert out.content.contains("Hello MOBI")
+    assert out.content.contains("Book body text.")
+}
+
+test "wpd extracts text and version" {
+    let buf: Vec<u8> = [255u8, 87u8, 80u8, 67u8]
+    push_u32_le_vec(mut buf, 16u32) // doc ptr
+    buf.push(1u8) // product type
+    buf.push(10u8) // file type
+    buf.push(6u8) // major ver
+    buf.push(0u8) // minor ver
+    push_u32_le_vec(mut buf, 0u32)
+    push_str_bytes(mut buf, "Hello WordPerfect!")
+    let out = extract(buf.view_of(), "application/vnd.wordperfect", autopsy.Options.default())?
+    assert out.content.contains("Hello WordPerfect!")
+    assert out.metadata.get_extra("wpd.version") == .Some("6.0")
+}
+
+test "rss and atom feeds extract title and items" {
+    let rss = "<?xml version=\"1.0\"?><rss version=\"2.0\"><channel><title>Tech News</title><language>en</language><item><title>Release 1.0</title><link>https://example.com/1</link><description><![CDATA[<p>Big launch!</p>]]></description></item></channel></rss>"
+    let out = extract(std.bytes.of_str(rss).view_of(), "application/rss+xml", autopsy.Options.default())?
+    assert out.metadata.title == .Some("Tech News")
+    assert out.content.contains("Release 1.0")
+    assert out.content.contains("Big launch!")
+
+    let atom = "<?xml version=\"1.0\"?><feed xmlns=\"http://www.w3.org/2005/Atom\"><title>Atom Feed</title><entry><title>Entry A</title><link href=\"https://example.com/a\"/><summary>Summary text</summary></entry></feed>"
+    let out2 = extract(std.bytes.of_str(atom).view_of(), "application/atom+xml", autopsy.Options.default())?
+    assert out2.metadata.title == .Some("Atom Feed")
+    assert out2.content.contains("Entry A")
+    assert out2.content.contains("Summary text")
+}
+
+test "srt and vtt subtitles strip timestamps and tags" {
+    let srt = "1\n00:00:01,000 --> 00:00:04,000\n<i>Hello</i> world!\n\n2\n00:00:05,000 --> 00:00:08,500\nSecond line.\n"
+    let out = extract(std.bytes.of_str(srt).view_of(), "application/x-subrip", autopsy.Options.default())?
+    assert out.content.contains("Hello world!")
+    assert out.content.contains("Second line.")
+    assert !out.content.contains("-->")
+    assert out.metadata.get_extra("subtitle.cue_count") == .Some("2")
+
+    let vtt = "WEBVTT Title\n\nNOTE ignore me\n\n00:00.000 --> 00:02.000\n<c>Caption</c> one\n"
+    let out2 = extract(std.bytes.of_str(vtt).view_of(), "text/vtt", autopsy.Options.default())?
+    assert out2.metadata.title == .Some("Title")
+    assert out2.content.contains("Caption one")
+    assert !out2.content.contains("ignore me")
+}
+
+test "warc extracts html response records as pages" {
+    let http_resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><head><title>Archived</title></head><body><p>Saved page content</p></body></html>"
+    let warc = "WARC/1.0\r\nWARC-Type: response\r\nWARC-Target-URI: https://example.org/page\r\nContent-Length: ${http_resp.len()}\r\n\r\n$http_resp\r\n\r\n"
+    let out = extract(std.bytes.of_str(warc).view_of(), "application/warc", autopsy.Options.default())?
+    assert out.pages.len() == 1u64
+    assert out.content.contains("https://example.org/page")
+    assert out.content.contains("Saved page content")
+}
+
+// ============================================================
+// Fuzz Test: Binary Parsers Must Never Panic on Arbitrary Bytes
+// ============================================================
+
+test "fuzz binary format parsers never panic" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let buf = random.bytes(128u64)
+    let mimes = [
+        "application/vnd.ms-tnef",
+        "application/x-mobipocket-ebook",
+        "application/vnd.wordperfect",
+        "application/x-hwp",
+        "application/vnd.ms-htmlhelp",
+        "application/warc",
+        "application/wacz",
+        "application/x-ipynb+json",
+    ]
+    let opts = autopsy.Options.default()
+    for m in mimes {
+        let _ = try { extract(buf.view_of(), m, opts)? }
+    }
+}
+
+// ============================================================
+// Real Apache Tika Corpus Tests
+// ============================================================
+
+test "tika corpus: ipynb, mbox, tnef, ics" {
+    provide { std.sys.Host } {
+        let opts = autopsy.Options.default()
+        let checked: u64 = 0u64
+        if (read_tika_file("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-miscoffice-module/src/test/resources/test-documents/testJupyter.ipynb")) is .Some(b) {
+            let out = extract(b.view_of(), "application/x-ipynb+json", opts)?
+            assert out.content.len() > 0u64
+            checked += 1u64
+        }
+        if (read_tika_file("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-mail-module/src/test/resources/test-documents/simple.mbox")) is .Some(b) {
+            let out = extract(b.view_of(), "application/mbox", opts)?
+            assert out.pages.len() > 0u64
+            checked += 1u64
+        }
+        if (read_tika_file("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testWINMAIL.dat")) is .Some(b) {
+            let out = extract(b.view_of(), "application/vnd.ms-tnef", opts)?
+            assert out.content.len() > 0u64 || out.metadata.title.is_some()
+            checked += 1u64
+        }
+        if (read_tika_file("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-integration-tests/src/test/resources/test-documents/testICalendar_w_prodId.ics")) is .Some(b) {
+            let out = extract(b.view_of(), "text/calendar", opts)?
+            assert out.metadata.producer.is_some()
+            checked += 1u64
+        }
+        assert checked == 4u64
+    }
+}
+
+test "tika corpus: fb2, flat odf, mobi, wpd, hwp, chm" {
+    provide { std.sys.Host } {
+        let opts = autopsy.Options.default()
+        let checked: u64 = 0u64
+        if (read_tika_file("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-xml-module/src/test/resources/test-documents/test.fb2")) is .Some(b) {
+            let out = extract(b.view_of(), "application/x-fictionbook+xml", opts)?
+            assert out.content.len() > 0u64
+            checked += 1u64
+        }
+        if (read_tika_file("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-miscoffice-module/src/test/resources/test-documents/testODTMacro.fodt")) is .Some(b) {
+            let out = extract(b.view_of(), "application/vnd.oasis.opendocument.text-flat-xml", opts)?
+            assert out.content.len() > 0u64 || out.metadata.producer.is_some()
+            checked += 1u64
+        }
+        if (read_tika_file("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-miscoffice-module/src/test/resources/test-documents/testMOBI.mobi")) is .Some(b) {
+            let out = extract(b.view_of(), "application/x-mobipocket-ebook", opts)?
+            assert out.content.len() > 0u64 || out.metadata.title.is_some()
+            checked += 1u64
+        }
+        if (read_tika_file("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-miscoffice-module/src/test/resources/test-documents/testMOBI_encrypted.mobi")) is .Some(b) {
+            let res = try { extract(b.view_of(), "application/x-mobipocket-ebook", opts)? }
+            assert res is .Err(autopsy.Error.Encrypted)
+            checked += 1u64
+        }
+        if (read_tika_file("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-miscoffice-module/src/test/resources/test-documents/testWordPerfect.wpd")) is .Some(b) {
+            let out = extract(b.view_of(), "application/vnd.wordperfect", opts)?
+            assert out.content.len() > 0u64
+            checked += 1u64
+        }
+        if (read_tika_file("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-miscoffice-module/src/test/resources/test-documents/testHWP_5.0.hwp")) is .Some(b) {
+            let out = extract(b.view_of(), "application/x-hwp", opts)?
+            assert out.content.len() > 0u64
+            checked += 1u64
+        }
+        if (read_tika_file("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testChm.chm")) is .Some(b) {
+            let out = extract(b.view_of(), "application/vnd.ms-htmlhelp", opts)?
+            assert out.content.len() > 0u64
+            checked += 1u64
+        }
+        assert checked == 7u64
+    }
+}
+
+test "tika corpus: rss, atom, srt, vtt, warc, wacz" {
+    provide { std.sys.Host } {
+        let opts = autopsy.Options.default()
+        let checked: u64 = 0u64
+        if (read_tika_file("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-news-module/src/test/resources/test-documents/rsstest_20.rss")) is .Some(b) {
+            let out = extract(b.view_of(), "application/rss+xml", opts)?
+            assert out.content.len() > 0u64
+            checked += 1u64
+        }
+        if (read_tika_file("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-news-module/src/test/resources/test-documents/testATOM.atom")) is .Some(b) {
+            let out = extract(b.view_of(), "application/atom+xml", opts)?
+            assert out.content.len() > 0u64
+            checked += 1u64
+        }
+        if (read_tika_file("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-integration-tests/src/test/resources/test-documents/test_subrip.srt")) is .Some(b) {
+            let out = extract(b.view_of(), "application/x-subrip", opts)?
+            assert out.content.len() > 0u64
+            checked += 1u64
+        }
+        if (read_tika_file("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-integration-tests/src/test/resources/test-documents/testWebVTT.vtt")) is .Some(b) {
+            let out = extract(b.view_of(), "text/vtt", opts)?
+            assert out.content.len() > 0u64
+            checked += 1u64
+        }
+        if (read_tika_file("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-webarchive-module/src/test/resources/test-documents/testWARC_multiple.warc")) is .Some(b) {
+            let out = extract(b.view_of(), "application/warc", opts)?
+            assert out.pages.len() > 0u64
+            checked += 1u64
+        }
+        if (read_tika_file("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-webarchive-module/src/test/resources/test-documents/testWARC_multiple.warc.gz")) is .Some(b) {
+            let out = extract(b.view_of(), "application/warc", opts)?
+            assert out.pages.len() > 0u64
+            checked += 1u64
+        }
+        if (read_tika_file("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-webarchive-module/src/test/resources/test-documents/testWACZ.wacz")) is .Some(b) {
+            let out = extract(b.view_of(), "application/wacz", opts)?
+            assert out.content.len() > 0u64 || out.metadata.title.is_some()
+            checked += 1u64
+        }
+        assert checked == 7u64
+    }
+}

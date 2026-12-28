@@ -1,0 +1,601 @@
+namespace autopsy.formats
+
+struct ChmEntry {
+    name: str
+    section: u64
+    offset: u64
+    length: u64
+}
+
+fn chm_read_encint(data: [u8], mut pos: u64, limit: u64) -> Option<u64> {
+    let val: u64 = 0u64
+    let count: u64 = 0u64
+    while pos < limit && count < 10u64 {
+        let b = data[pos]
+        pos += 1u64
+        count += 1u64
+        val = (val << 7u64) | (b & 127u8).to_u64()
+        if (b & 128u8) == 0u8 {
+            return .Some(val)
+        }
+    }
+    .None
+}
+
+fn chm_parse_pmgl(data: [u8], start: u64, chunk_len: u64, mut entries: Vec<ChmEntry>, max_entries: u64) {
+    if chunk_len < 20u64 || start + chunk_len > data.len() {
+        return
+    }
+    if data[start] != 80u8 || data[start + 1u64] != 77u8 || data[start + 2u64] != 71u8 || data[start + 3u64] != 76u8 {
+        return
+    }
+    let free_space = (read_u32_le(data, start + 4u64) ?? 0u32).to_u64()
+    if free_space >= chunk_len - 20u64 {
+        return
+    }
+    let end = start + chunk_len - free_space
+    let pos = start + 20u64
+    while pos < end && entries.len() < max_entries {
+        let .Some(nlen) = chm_read_encint(data, mut pos, end) else { break }
+        if pos + nlen > end {
+            break
+        }
+        let name = autopsy.text.bytes_to_str_lossy(data[pos..pos + nlen])
+        pos += nlen
+        let .Some(sec) = chm_read_encint(data, mut pos, end) else { break }
+        let .Some(off) = chm_read_encint(data, mut pos, end) else { break }
+        let .Some(len) = chm_read_encint(data, mut pos, end) else { break }
+        entries.push(ChmEntry { name: name, section: sec, offset: off, length: len })
+    }
+}
+
+fn chm_find_entry(entries: [ChmEntry], name: str) -> Option<ChmEntry> {
+    let want = autopsy.text.ascii_lower(name)
+    for e in entries {
+        if autopsy.text.ascii_lower(e.name) == want {
+            return .Some(ChmEntry { name: e.name.clone(), section: e.section, offset: e.offset, length: e.length })
+        }
+    }
+    .None
+}
+
+// ============================================================
+// LZX Bitstream & Huffman Decoder (for CHM MSCompressed section 1)
+// ============================================================
+
+@derive(Copy)
+struct LzxBits {
+    data: [u8]
+    byte_pos: u64
+    bit_buf: u64
+    bits_avail: u64
+}
+
+fn lzx_bits_new(data: [u8]) -> LzxBits {
+    LzxBits { data: data, byte_pos: 0u64, bit_buf: 0u64, bits_avail: 0u64 }
+}
+
+fn lzx_ensure(mut bs: LzxBits, need: u64) {
+    // LZX reads 16-bit little-endian words MSB-first into the bit buffer.
+    while bs.bits_avail < need && bs.byte_pos + 1u64 < bs.data.len() {
+        let w = bs.data[bs.byte_pos].to_u64() | (bs.data[bs.byte_pos + 1u64].to_u64() << 8u64)
+        bs.byte_pos += 2u64
+        let shift = 48u64 - bs.bits_avail
+        bs.bit_buf = bs.bit_buf | (w << shift)
+        bs.bits_avail += 16u64
+    }
+    if bs.bits_avail < need && bs.byte_pos < bs.data.len() {
+        let w = bs.data[bs.byte_pos].to_u64()
+        bs.byte_pos += 1u64
+        let shift = 48u64 - bs.bits_avail
+        bs.bit_buf = bs.bit_buf | (w << shift)
+        bs.bits_avail += 16u64
+    }
+}
+
+fn lzx_peek(mut bs: LzxBits, n: u64) -> u32 {
+    if n == 0u64 {
+        return 0u32
+    }
+    lzx_ensure(mut bs, n)
+    (bs.bit_buf >> (64u64 - n)).to_u32()
+}
+
+fn lzx_skip(mut bs: LzxBits, n: u64) {
+    if n == 0u64 {
+        return
+    }
+    bs.bit_buf = bs.bit_buf << n
+    bs.bits_avail = if bs.bits_avail >= n { bs.bits_avail - n } else { 0u64 }
+}
+
+fn lzx_read(mut bs: LzxBits, n: u64) -> u32 {
+    if n == 0u64 {
+        return 0u32
+    }
+    let v = lzx_peek(mut bs, n)
+    lzx_skip(mut bs, n)
+    v
+}
+
+fn lzx_align_16(mut bs: LzxBits) {
+    let rem = bs.bits_avail & 15u64
+    if rem > 0u64 {
+        lzx_skip(mut bs, rem)
+    }
+}
+
+fn lzx_read_u32_raw(mut bs: LzxBits) -> u32 {
+    let lo = lzx_read(mut bs, 16u64)
+    let hi = lzx_read(mut bs, 16u64)
+    lo | (hi << 16u64.to_u32())
+}
+
+struct LzxTree {
+    lens: Vec<u8>
+    codes: Vec<u32>
+    max_len: u64
+    // Fast lookup table for codes up to 12 bits: packed (sym << 5) | len, or 0
+    table: Vec<u32>
+}
+
+fn lzx_build_tree(lens: Vec<u8>) -> LzxTree {
+    let n = lens.len()
+    let max_len: u64 = 0u64
+    let counts = Vec.filled<u32>(17u64, 0u32)
+    for i in 0..n {
+        let l = lens[i].to_u64()
+        if l > 0u64 && l <= 16u64 {
+            counts[l] = counts[l] + 1u32
+            if l > max_len {
+                max_len = l
+            }
+        }
+    }
+    let next_code = Vec.filled<u32>(17u64, 0u32)
+    let code: u32 = 0u32
+    for bits in 1..17 {
+        code = (code + counts[bits - 1]) << 1u32
+        next_code[bits] = code
+    }
+    let codes = Vec.filled<u32>(n, 0u32)
+    for i in 0..n {
+        let l = lens[i].to_u64()
+        if l > 0u64 && l <= 16u64 {
+            codes[i] = next_code[l]
+            next_code[l] = next_code[l] + 1u32
+        }
+    }
+    let table_bits: u64 = 12u64
+    let table_size: u64 = 1u64 << table_bits
+    let table = Vec.filled<u32>(table_size, 0u32)
+    for i in 0..n {
+        let l = lens[i].to_u64()
+        if l > 0u64 && l <= table_bits {
+            let c = codes[i].to_u64()
+            let shift = table_bits - l
+            let base = c << shift
+            let span = 1u64 << shift
+            let packed = (i.to_u32() << 5u32) | l.to_u32()
+            for j in 0..span {
+                table[base + j] = packed
+            }
+        }
+    }
+    LzxTree { lens: lens.clone(), codes: codes, max_len: max_len, table: table }
+}
+
+fn lzx_decode_sym(mut bs: LzxBits, tree: LzxTree) -> Option<u32> {
+    if tree.max_len == 0u64 {
+        return .None
+    }
+    lzx_ensure(mut bs, 16u64)
+    let peek12 = bs.bit_buf >> 52u64
+    if peek12 < tree.table.len() {
+        let packed = tree.table[peek12]
+        if packed != 0u32 {
+            let sym = packed >> 5u32
+            let l = (packed & 31u32).to_u64()
+            lzx_skip(mut bs, l)
+            return .Some(sym)
+        }
+    }
+    // Slow path for 13..16 bit codes
+    for sym in 0..tree.lens.len() {
+        let l = tree.lens[sym].to_u64()
+        if l > 12u64 && l <= 16u64 {
+            let top = (bs.bit_buf >> (64u64 - l)).to_u32()
+            if top == tree.codes[sym] {
+                lzx_skip(mut bs, l)
+                return .Some(sym.to_u32())
+            }
+        }
+    }
+    .None
+}
+
+fn lzx_read_lengths(mut bs: LzxBits, mut lens: Vec<u8>, first: u64, last: u64) -> bool {
+    let pre_lens = Vec.filled<u8>(20u64, 0u8)
+    for i in 0..20 {
+        pre_lens[i] = lzx_read(mut bs, 4u64).to_u8()
+    }
+    let pre_tree = lzx_build_tree(pre_lens)
+    let z = first
+    while z < last {
+        let .Some(sym) = lzx_decode_sym(mut bs, pre_tree) else { return false }
+        if sym == 17u32 {
+            let run = lzx_read(mut bs, 4u64).to_u64() + 4u64
+            let r: u64 = 0u64
+            while r < run && z < last {
+                lens[z] = 0u8
+                z += 1u64
+                r += 1u64
+            }
+        } else if sym == 18u32 {
+            let run = lzx_read(mut bs, 5u64).to_u64() + 20u64
+            let r: u64 = 0u64
+            while r < run && z < last {
+                lens[z] = 0u8
+                z += 1u64
+                r += 1u64
+            }
+        } else if sym == 19u32 {
+            let run = lzx_read(mut bs, 1u64).to_u64() + 4u64
+            let .Some(s2) = lzx_decode_sym(mut bs, pre_tree) else { return false }
+            let cur = if z < lens.len() { lens[z].to_i64() } else { 0i64 }
+            let nv = (cur - s2.to_i64() + 17i64) % 17i64
+            let r: u64 = 0u64
+            while r < run && z < last {
+                lens[z] = nv.to_u8()
+                z += 1u64
+                r += 1u64
+            }
+        } else {
+            let cur = if z < lens.len() { lens[z].to_i64() } else { 0i64 }
+            let nv = (cur - sym.to_i64() + 17i64) % 17i64
+            lens[z] = nv.to_u8()
+            z += 1u64
+        }
+    }
+    true
+}
+
+fn lzx_extra_bits(pos_slot: u64) -> u64 {
+    if pos_slot < 4u64 {
+        0u64
+    } else if pos_slot >= 38u64 {
+        17u64
+    } else {
+        (pos_slot / 2u64) - 1u64
+    }
+}
+
+fn lzx_pos_base(pos_slot: u64) -> u64 {
+    if pos_slot == 0u64 { return 0u64 }
+    if pos_slot == 1u64 { return 1u64 }
+    if pos_slot == 2u64 { return 2u64 }
+    if pos_slot == 3u64 { return 3u64 }
+    let base: u64 = 4u64
+    let s: u64 = 4u64
+    while s < pos_slot {
+        base += 1u64 << lzx_extra_bits(s)
+        s += 1u64
+    }
+    base
+}
+
+fn lzx_num_pos_slots(window_size: u64) -> u64 {
+    if window_size <= 32768u64 { 30u64 }
+    else if window_size <= 65536u64 { 32u64 }
+    else if window_size <= 131072u64 { 34u64 }
+    else if window_size <= 262144u64 { 36u64 }
+    else if window_size <= 524288u64 { 38u64 }
+    else if window_size <= 1048576u64 { 42u64 }
+    else { 50u64 }
+}
+
+fn lzx_decompress(src: [u8], window_size: u64, max_out: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if src.is_empty() || window_size < 32768u64 || window_size > 2097152u64 {
+        return out
+    }
+    let pos_slots = lzx_num_pos_slots(window_size)
+    let main_elems = 256u64 + pos_slots * 8u64
+
+    let main_lens = Vec.filled<u8>(main_elems, 0u8)
+    let len_lens = Vec.filled<u8>(249u64, 0u8)
+    let aligned_lens = Vec.filled<u8>(8u64, 0u8)
+
+    let bs = lzx_bits_new(src)
+    let intel_read = false
+    let r0: u64 = 1u64
+    let r1: u64 = 1u64
+    let r2: u64 = 1u64
+    let blocks: u64 = 0u64
+
+    while bs.byte_pos < src.len() && (max_out == 0u64 || out.len() < max_out) && blocks < 512u64 {
+        blocks += 1u64
+        if !intel_read {
+            intel_read = true
+            let flag = lzx_read(mut bs, 1u64)
+            if flag == 1u32 {
+                let _ = lzx_read(mut bs, 16u64)
+                let _ = lzx_read(mut bs, 16u64)
+            }
+        }
+        let btype = lzx_read(mut bs, 3u64)
+        let bsize = (lzx_read(mut bs, 24u64)).to_u64()
+        if bsize == 0u64 || bsize > 65536u64 {
+            break
+        }
+        if btype == 3u32 {
+            // Uncompressed block
+            lzx_align_16(mut bs)
+            r0 = lzx_read_u32_raw(mut bs).to_u64()
+            r1 = lzx_read_u32_raw(mut bs).to_u64()
+            r2 = lzx_read_u32_raw(mut bs).to_u64()
+            let i: u64 = 0u64
+            while i < bsize && bs.byte_pos < src.len() && (max_out == 0u64 || out.len() < max_out) {
+                out.push(src[bs.byte_pos])
+                bs.byte_pos += 1u64
+                i += 1u64
+            }
+            if (bsize & 1u64) == 1u64 && bs.byte_pos < src.len() {
+                bs.byte_pos += 1u64
+            }
+            bs.bit_buf = 0u64
+            bs.bits_avail = 0u64
+        } else if btype == 1u32 || btype == 2u32 {
+            if btype == 2u32 {
+                for i in 0..8 {
+                    aligned_lens[i] = lzx_read(mut bs, 3u64).to_u8()
+                }
+            }
+            let aligned_tree = lzx_build_tree(aligned_lens)
+            if !lzx_read_lengths(mut bs, mut main_lens, 0u64, 256u64) {
+                break
+            }
+            if !lzx_read_lengths(mut bs, mut main_lens, 256u64, main_elems) {
+                break
+            }
+            if !lzx_read_lengths(mut bs, mut len_lens, 0u64, 249u64) {
+                break
+            }
+            let main_tree = lzx_build_tree(main_lens)
+            let len_tree = lzx_build_tree(len_lens)
+
+            let produced: u64 = 0u64
+            while produced < bsize && (max_out == 0u64 || out.len() < max_out) {
+                let .Some(sym) = lzx_decode_sym(mut bs, main_tree) else { break }
+                if sym < 256u32 {
+                    out.push(sym.to_u8())
+                    produced += 1u64
+                } else {
+                    let s = sym.to_u64() - 256u64
+                    let len_hdr = s & 7u64
+                    let pos_slot = s >> 3u64
+                    let mlen: u64 = if len_hdr == 7u64 {
+                        let .Some(lsym) = lzx_decode_sym(mut bs, len_tree) else { break }
+                        lsym.to_u64() + 9u64
+                    } else {
+                        len_hdr + 2u64
+                    }
+                    let offset: u64 = if pos_slot == 0u64 {
+                        r0
+                    } else if pos_slot == 1u64 {
+                        let tmp = r1
+                        r1 = r0
+                        r0 = tmp
+                        tmp
+                    } else if pos_slot == 2u64 {
+                        let tmp = r2
+                        r2 = r0
+                        r0 = tmp
+                        tmp
+                    } else {
+                        let eb = lzx_extra_bits(pos_slot)
+                        let raw_off: u64 = if btype == 2u32 && eb >= 3u64 {
+                            let hi = lzx_read(mut bs, eb - 3u64).to_u64() << 3u64
+                            let .Some(lo) = lzx_decode_sym(mut bs, aligned_tree) else { break }
+                            hi | lo.to_u64()
+                        } else {
+                            lzx_read(mut bs, eb).to_u64()
+                        }
+                        let off = lzx_pos_base(pos_slot) + raw_off - 2u64
+                        r2 = r1
+                        r1 = r0
+                        r0 = off
+                        off
+                    }
+                    if offset == 0u64 || offset > out.len() {
+                        break
+                    }
+                    let j: u64 = 0u64
+                    while j < mlen && (max_out == 0u64 || out.len() < max_out) {
+                        let ch = out[out.len() - offset]
+                        out.push(ch)
+                        j += 1u64
+                        produced += 1u64
+                    }
+                }
+            }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+fn is_html_entry_name(name: str) -> bool {
+    let low = autopsy.text.ascii_lower(name)
+    low.ends_with(".htm") || low.ends_with(".html") || low.ends_with(".xhtml")
+}
+
+pub fn extract_chm(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    if data.len() < 96u64 {
+        fail autopsy.Error.Malformed
+    }
+    // Signature: "ITSF"
+    if data[0] != 73u8 || data[1] != 84u8 || data[2] != 83u8 || data[3] != 70u8 {
+        fail autopsy.Error.Malformed
+    }
+    let version = read_u32_le(data, 4u64) ?? 0u32
+    let hdr_len = (read_u32_le(data, 8u64) ?? 96u32).to_u64()
+    if hdr_len > data.len() {
+        fail autopsy.Error.Malformed
+    }
+
+    // Section table at offset 0x40 (dir section is index 1)
+    let dir_off = read_u64_le(data, 72u64) ?? 0u64
+    let dir_len = read_u64_le(data, 80u64) ?? 0u64
+    let data_off = if version >= 3u32 && data.len() >= 96u64 {
+        read_u64_le(data, 88u64) ?? (dir_off + dir_len)
+    } else {
+        dir_off + dir_len
+    }
+
+    if dir_off + 84u64 > data.len() || dir_off + dir_len > data.len() {
+        fail autopsy.Error.Malformed
+    }
+    // Verify "ITSP" directory header
+    if data[dir_off] != 73u8 || data[dir_off + 1u64] != 84u8 || data[dir_off + 2u64] != 83u8 || data[dir_off + 3u64] != 80u8 {
+        fail autopsy.Error.Malformed
+    }
+    let itsp_hdr_len = (read_u32_le(data, dir_off + 8u64) ?? 84u32).to_u64()
+    let chunk_size = (read_u32_le(data, dir_off + 16u64) ?? 4096u32).to_u64()
+    let first_pmgl = (read_u32_le(data, dir_off + 32u64) ?? 0u32).to_u64()
+    let last_pmgl = (read_u32_le(data, dir_off + 36u64) ?? 0u32).to_u64()
+    let num_chunks = (read_u32_le(data, dir_off + 44u64) ?? 0u32).to_u64()
+    if chunk_size < 64u64 || chunk_size > 65536u64 {
+        fail autopsy.Error.Malformed
+    }
+
+    let entries: Vec<ChmEntry> = []
+    let max_entries = if opts.limits.max_zip_entries == 0u64 { 4096u64 } else { opts.limits.max_zip_entries }
+    let chunks_base = dir_off + itsp_hdr_len
+    let end_chunk = if last_pmgl >= first_pmgl && last_pmgl + 1u64 <= num_chunks {
+        last_pmgl + 1u64
+    } else {
+        num_chunks
+    }
+    let ci = first_pmgl
+    while ci < end_chunk && entries.len() < max_entries {
+        let cstart = chunks_base + ci * chunk_size
+        if cstart + chunk_size > dir_off + dir_len {
+            break
+        }
+        chm_parse_pmgl(data, cstart, chunk_size, mut entries, max_entries)
+        ci += 1u64
+    }
+
+    let meta = autopsy.Metadata.empty()
+    let images: Vec<autopsy.ExtractedImage> = []
+    let warnings: Vec<str> = []
+    let out = std.bytes.Bytes.new()
+    let max_out = opts.limits.max_output_bytes
+    meta.add_extra("chm.entry_count", std.text.show(entries.len()))
+
+    // Extract uncompressed section 0 HTML entries and images
+    let html_count: u64 = 0u64
+    for e in entries.view_of() {
+        if e.section == 0u64 && e.length > 0u64 {
+            let abs_off = data_off + e.offset
+            if abs_off + e.length <= data.len() {
+                let slice = data[abs_off..abs_off + e.length]
+                if is_html_entry_name(e.name) {
+                    html_count += 1u64
+                    let parsed = try {
+                        autopsy.text.extract(slice, "text/html", opts)?
+                    } catch {
+                        autopsy.Error.EmptyInput
+                        | autopsy.Error.TooLarge
+                        | autopsy.Error.UnsupportedFormat
+                        | autopsy.Error.Malformed
+                        | autopsy.Error.Encrypted
+                        | autopsy.Error.LimitExceeded
+                        | autopsy.Error.Internal => autopsy.ParseOutput.empty(),
+                    }
+                    if !parsed.content.is_empty() {
+                        if !out.is_empty() {
+                            let _ = push_line_bounded(mut out, "\n\n---\n\n", max_out)
+                        }
+                        let _ = push_line_bounded(mut out, parsed.content, max_out)
+                    }
+                    if meta.title.is_none() && parsed.metadata.title.is_some() {
+                        meta.title = parsed.metadata.title.clone()
+                    }
+                } else if opts.extract_images && e.length <= opts.limits.max_image_bytes {
+                    if (detect_image_format_bytes(slice)) is .Some(fmt) {
+                        let owned = autopsy.text.slice_to_vec(slice)
+                        autopsy.text.probe_and_push_image(mut images, move owned, fmt, .Some(1u64), opts, mut warnings)
+                    }
+                }
+            }
+        }
+    }
+
+    // Attempt MSCompressed section 1 LZX decompression
+    let content_entry_opt = chm_find_entry(entries.view_of(), "::DataSpace/Storage/MSCompressed/Content")
+    if (content_entry_opt) is .Some(ce) {
+        let abs_off = data_off + ce.offset
+        if abs_off + ce.length <= data.len() && ce.length > 0u64 {
+            let window_size: u64 = 65536u64
+            if (chm_find_entry(entries.view_of(), "::DataSpace/Storage/MSCompressed/ControlData")) is .Some(ctrl_e) {
+                let co = data_off + ctrl_e.offset
+                if co + 24u64 <= data.len() && ctrl_e.length >= 24u64 {
+                    let w_code = (read_u32_le(data, co + 16u64) ?? 1u32).to_u64()
+                    if w_code >= 1u64 && w_code <= 64u64 {
+                        window_size = w_code * 32768u64
+                    }
+                }
+            }
+            let max_decomp = if max_out == 0u64 { 8388608u64 } else { max_out }
+            let decomp = lzx_decompress(data[abs_off..abs_off + ce.length], window_size, max_decomp)
+            if !decomp.is_empty() {
+                for e in entries.view_of() {
+                    if e.section == 1u64 && e.length > 0u64 && is_html_entry_name(e.name) {
+                        if e.offset + e.length <= decomp.len() {
+                            html_count += 1u64
+                            let parsed = try {
+                                autopsy.text.extract(decomp[e.offset..e.offset + e.length], "text/html", opts)?
+                            } catch {
+                                autopsy.Error.EmptyInput
+                                | autopsy.Error.TooLarge
+                                | autopsy.Error.UnsupportedFormat
+                                | autopsy.Error.Malformed
+                                | autopsy.Error.Encrypted
+                                | autopsy.Error.LimitExceeded
+                                | autopsy.Error.Internal => autopsy.ParseOutput.empty(),
+                            }
+                            if !parsed.content.is_empty() {
+                                if !out.is_empty() {
+                                    let _ = push_line_bounded(mut out, "\n\n---\n\n", max_out)
+                                }
+                                let _ = push_line_bounded(mut out, parsed.content, max_out)
+                            }
+                            if meta.title.is_none() && parsed.metadata.title.is_some() {
+                                meta.title = parsed.metadata.title.clone()
+                            }
+                            if max_out > 0u64 && out.len() >= max_out {
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: list directory entry names if no HTML text was extracted
+    if out.is_empty() {
+        for e in entries.view_of() {
+            if !e.name.starts_with("/#") && !e.name.starts_with("/$") && !e.name.starts_with("::") && e.name != "/" {
+                let _ = push_line_bounded(mut out, e.name, max_out)
+                let _ = push_line_bounded(mut out, "\n", max_out)
+            }
+        }
+    }
+
+    meta.add_extra("chm.html_entries", std.text.show(html_count))
+    push_extracted_text_safe(move meta, out, move images, move warnings, opts)
+}
