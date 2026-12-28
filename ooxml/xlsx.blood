@@ -1,0 +1,244 @@
+namespace autopsy.ooxml
+
+// XLSX (SpreadsheetML) extractor.
+
+struct SheetRef {
+    name: str
+    rid: str
+}
+
+fn parse_shared_strings(xml_bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let sc = xml.Scanner.with_options(xml_opts())
+    sc.push(xml_bytes)
+    sc.finish()
+    let in_si: bool = false
+    let in_t: bool = false
+    let cur: str = ""
+    loop {
+        let step = sc.next() catch { xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => break }
+        match step {
+            .Token { token } => {
+                let buf = sc.buffer()
+                let tag = tok_local(token, buf)
+                match token.kind {
+                    .StartTag => {
+                        if tag == "si" {
+                            in_si = true
+                            cur = ""
+                        } else if tag == "t" && in_si {
+                            in_t = true
+                        }
+                    }
+                    .Text | .Cdata => {
+                        if in_t {
+                            cur.push(tok_text_decoded(token, buf))
+                        }
+                    }
+                    .EndTag => {
+                        if tag == "t" {
+                            in_t = false
+                        } else if tag == "si" {
+                            in_si = false
+                            out.push(cur)
+                            cur = ""
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            .NeedMore => break,
+            .Eof => break,
+        }
+    }
+    out
+}
+
+fn parse_workbook_sheets(xml_bytes: [u8]) -> Vec<SheetRef> {
+    let out: Vec<SheetRef> = []
+    let sc = xml.Scanner.with_options(xml_opts())
+    sc.push(xml_bytes)
+    sc.finish()
+    loop {
+        let step = sc.next() catch { xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => break }
+        match step {
+            .Token { token } => {
+                if token.kind is .StartTag || token.kind is .EmptyTag {
+                    let buf = sc.buffer()
+                    if tok_local(token, buf) == "sheet" {
+                        let name = attr_by_local(token, buf, "name") ?? "Sheet"
+                        let rid = attr_by_local(token, buf, "id") ?? ""
+                        if !rid.is_empty() {
+                            out.push(SheetRef { name: name, rid: rid })
+                        }
+                    }
+                }
+            }
+            .NeedMore => break,
+            .Eof => break,
+        }
+    }
+    out
+}
+
+fn parse_worksheet(xml_bytes: [u8], shared: [str]) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = []
+    let sc = xml.Scanner.with_options(xml_opts())
+    sc.push(xml_bytes)
+    sc.finish()
+
+    let in_row: bool = false
+    let in_c: bool = false
+    let in_v: bool = false
+    let in_t: bool = false
+    let cell_type: str = ""
+    let cell_col: u64 = 0u64
+    let cell_val: str = ""
+    let cur_row: Vec<str> = []
+
+    loop {
+        let step = sc.next() catch { xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => break }
+        match step {
+            .Token { token } => {
+                let buf = sc.buffer()
+                let tag = tok_local(token, buf)
+                match token.kind {
+                    .StartTag => {
+                        if tag == "row" {
+                            in_row = true
+                            cur_row = []
+                        } else if tag == "c" && in_row {
+                            in_c = true
+                            cell_type = attr_by_local(token, buf, "t") ?? ""
+                            cell_col = if attr_by_local(token, buf, "r")  is .Some(cref) {
+                                col_letters_to_index(cref)
+                            } else {
+                                cur_row.len()
+                            }
+                            cell_val = ""
+                        } else if tag == "v" && in_c {
+                            in_v = true
+                        } else if tag == "t" && in_c {
+                            in_t = true
+                        }
+                    }
+                    .Text | .Cdata => {
+                        if in_v || in_t {
+                            cell_val.push(tok_text_decoded(token, buf))
+                        }
+                    }
+                    .EndTag => {
+                        if tag == "v" {
+                            in_v = false
+                        } else if tag == "t" {
+                            in_t = false
+                        } else if tag == "c" && in_c {
+                            in_c = false
+                            let resolved = if cell_type == "s" {
+                                let idx = std.num.parse_u64(cell_val.trim()) catch { std.Malformed | std.Overflow => shared.len() }
+                                if idx < shared.len() { shared[idx].clone() } else { "" }
+                            } else if cell_type == "b" {
+                                if cell_val.trim() == "1" { "true" } else { "false" }
+                            } else {
+                                cell_val.trim()
+                            }
+                            if cur_row.len() < cell_col {
+                                cur_row.reserve(cell_col - cur_row.len())
+                                while cur_row.len() < cell_col {
+                                    cur_row.push("")
+                                }
+                            }
+                            if cell_col < cur_row.len() {
+                                cur_row[cell_col] = resolved
+                            } else {
+                                cur_row.push(resolved)
+                            }
+                            cell_val = ""
+                        } else if tag == "row" && in_row {
+                            in_row = false
+                            rows.push(cur_row)
+                            cur_row = []
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            .NeedMore => break,
+            .Eof => break,
+        }
+    }
+    rows
+}
+
+pub fn extract_xlsx(
+    archive: zip.Archive,
+    zopts: zip.Options,
+    opts: autopsy.Options,
+    move meta: autopsy.Metadata,
+    move warnings: Vec<str>,
+) -> autopsy.ParseOutput fails { autopsy.Error } {
+    let wb_bytes = match read_entry_opt(archive, "xl/workbook.xml", zopts) {
+        .Some(b) => b,
+        .None => fail autopsy.Error.Malformed,
+    }
+    let rels: Map<str, Rel> = match read_entry_opt(archive, "xl/_rels/workbook.xml.rels", zopts) {
+        .Some(b) => parse_rels(b.view_of()),
+        .None => Map.new(),
+    }
+    let shared: Vec<str> = match read_entry_opt(archive, "xl/sharedStrings.xml", zopts) {
+        .Some(b) => parse_shared_strings(b.view_of()),
+        .None => [],
+    }
+    let sheets = parse_workbook_sheets(wb_bytes.view_of())
+
+    let pages: Vec<autopsy.Page> = []
+    let full_parts: Vec<str> = []
+    let page_num: u64 = 1u64
+
+    for sh in sheets.view_of() {
+        if pages.len() >= opts.limits.max_pages {
+            warnings.push("sheet limit exceeded; skipping remaining worksheets")
+            break
+        }
+        let target_path = match rels.lookup(sh.rid) {
+            .Some(rel) => resolve_opc_path("xl", rel.target),
+            .None => continue,
+        }
+        let .Some(sbytes) = read_entry_opt(archive, target_path, zopts) else {
+            continue
+        }
+        let rows = parse_worksheet(sbytes.view_of(), shared.view_of())
+        let body: str = "## ${sh.name}\n\n"
+        let md = render_md_table(rows)
+        if !md.is_empty() {
+            body.push(md)
+        }
+        let trimmed = body.trim()
+        pages.push(autopsy.Page {
+            number: page_num,
+            content: trimmed.clone(),
+            needs_ocr: false,
+            width: .None,
+            height: .None,
+        })
+        full_parts.push(trimmed)
+        page_num += 1u64
+    }
+
+    let images: Vec<autopsy.ExtractedImage> = []
+    let seen_media: Set<str> = Set.new()
+    extract_remaining_media(archive, "xl/media/", zopts, opts, mut images, mut warnings, mut seen_media)
+
+    if meta.page_count is .None {
+        meta.page_count = .Some(pages.len())
+    }
+    let content = truncate_output(std.text.join(full_parts, "\n\n"), opts.limits.max_output_bytes, mut warnings)
+
+    autopsy.ParseOutput {
+        metadata: meta,
+        content: content,
+        pages: pages,
+        images: images,
+        warnings: warnings,
+    }
+}

@@ -1,0 +1,435 @@
+namespace autopsy.ooxml
+
+// Shared Open Packaging Conventions (OPC) helpers, XML utilities, metadata
+// parsing, relationship resolution, and safe media extraction.
+
+pub struct Rel {
+    pub id: str
+    pub rel_type: str
+    pub target: str
+}
+
+pub fn make_zip_opts(opts: autopsy.Options) -> zip.Options {
+    let max_entries = if opts.limits.max_zip_entries > 0u64 {
+        opts.limits.max_zip_entries
+    } else {
+        zip.DEFAULT_MAX_ENTRIES
+    }
+    let max_entry = if opts.limits.max_output_bytes > 0u64 {
+        std.num.min(opts.limits.max_output_bytes, 67108864u64)
+    } else {
+        zip.DEFAULT_MAX_ENTRY_BYTES
+    }
+    zip.Options {
+        max_entries: max_entries,
+        max_archive_bytes: zip.DEFAULT_MAX_ARCHIVE_BYTES,
+        max_entry_bytes: max_entry,
+        max_inflated_bytes: 268435456u64, // 256 MiB aggregate cap
+        max_inflate_bytes: max_entry,
+    }
+}
+
+pub fn open_archive(data: [u8], opts: autopsy.Options) -> (zip.Archive, zip.Options) fails { autopsy.Error } {
+    let zopts = make_zip_opts(opts)
+    let archive = zip.Archive.from_bytes_with(data, zopts) catch {
+        zip.Error.TooManyEntries { .. }
+        | zip.Error.ArchiveTooLarge { .. }
+        | zip.Error.EntryTooLarge { .. }
+        | zip.Error.AggregateTooLarge { .. }
+        | zip.Error.InflatedTooLarge { .. } => fail autopsy.Error.LimitExceeded,
+        zip.Error.Truncated | zip.Error.Malformed | zip.Error.InvalidName { .. } | zip.Error.DuplicateEntry | zip.Error.Overlap | zip.Error.Unsupported { .. } | zip.Error.SizeMismatch | zip.Error.CrcMismatch | zip.Error.Missing => fail autopsy.Error.Malformed,
+    }
+    (archive, zopts)
+}
+
+pub fn read_entry_opt(archive: zip.Archive, path: str, zopts: zip.Options) -> Option<Vec<u8>> {
+    match archive.find(path) {
+        .Some(idx) => {
+            let bytes = archive.bytes_at(idx, zopts) catch {
+                zip.Error.Truncated | zip.Error.Malformed | zip.Error.InvalidName { .. } | zip.Error.DuplicateEntry | zip.Error.Overlap | zip.Error.Unsupported { .. } | zip.Error.TooManyEntries { .. } | zip.Error.ArchiveTooLarge { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. } | zip.Error.InflatedTooLarge { .. } | zip.Error.SizeMismatch | zip.Error.CrcMismatch | zip.Error.Missing => return .None,
+            }
+            .Some(bytes)
+        }
+        .None => .None,
+    }
+}
+
+pub fn xml_opts() -> xml.Options {
+    xml.Options.standard()
+}
+
+pub fn bytes_to_str(b: [u8]) -> str {
+    std.text.from_utf8_slice(b) catch {
+        std.Malformed => "\u{FFFD}",
+    }
+}
+
+pub fn tok_local(tok: xml.Token, buf: [u8]) -> str {
+    bytes_to_str(tok.local(buf))
+}
+
+pub fn tok_text_decoded(tok: xml.Token, buf: [u8]) -> str {
+    xml.decode(tok.content(buf))
+}
+
+pub fn attr_by_local(tok: xml.Token, buf: [u8], name: str) -> Option<str> {
+    let attrs = tok.attrs(buf)
+    loop {
+        let .Some(a) = attrs.next(buf) else {
+            return .None
+        }
+        if bytes_to_str(a.local(buf)) == name {
+            return .Some(a.value(buf))
+        }
+    }
+}
+
+pub fn parse_rels(xml_bytes: [u8]) -> Map<str, Rel> {
+    let out: Map<str, Rel> = Map.new()
+    let sc = xml.Scanner.with_options(xml_opts())
+    sc.push(xml_bytes)
+    sc.finish()
+    loop {
+        let step = sc.next() catch {
+            xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => break,
+        }
+        match step {
+            .Token { token } => {
+                if token.kind is .StartTag || token.kind is .EmptyTag {
+                    let buf = sc.buffer()
+                    if tok_local(token, buf) == "Relationship" {
+                        let id = attr_by_local(token, buf, "Id") ?? ""
+                        let target = attr_by_local(token, buf, "Target") ?? ""
+                        let rel_type = attr_by_local(token, buf, "Type") ?? ""
+                        if !id.is_empty() && !target.is_empty() {
+                            out.insert(id.clone(), Rel {
+                                id: id,
+                                rel_type: rel_type,
+                                target: target,
+                            })
+                        }
+                    }
+                }
+            }
+            .NeedMore => break,
+            .Eof => break,
+        }
+    }
+    out
+}
+
+pub fn resolve_opc_path(base_dir: str, target: str) -> str {
+    if target.starts_with("/") {
+        return target[1..target.len()].clone()
+    }
+    let parts: Vec<str> = []
+    if !base_dir.is_empty() {
+        for seg in base_dir.split("/") {
+            if !seg.is_empty() {
+                parts.push(seg.clone())
+            }
+        }
+    }
+    for seg in target.split("/") {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if !parts.is_empty() {
+                parts = parts.slice(0u64, parts.len() - 1u64)
+            }
+        } else {
+            parts.push(seg.clone())
+        }
+    }
+    std.text.join(parts, "/")
+}
+
+pub fn parse_core_props(xml_bytes: [u8], mut meta: autopsy.Metadata) {
+    let sc = xml.Scanner.with_options(xml_opts())
+    sc.push(xml_bytes)
+    sc.finish()
+    let cur_tag: str = ""
+    let cur_text: str = ""
+    loop {
+        let step = sc.next() catch {
+            xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => break,
+        }
+        match step {
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        cur_tag = tok_local(token, buf)
+                        cur_text = ""
+                    }
+                    .Text | .Cdata => {
+                        if !cur_tag.is_empty() {
+                            cur_text.push(tok_text_decoded(token, buf))
+                        }
+                    }
+                    .EndTag => {
+                        let val = cur_text.trim()
+                        if !val.is_empty() {
+                            match cur_tag {
+                                "title" => meta.title = .Some(val),
+                                "creator" => meta.author = .Some(val),
+                                "subject" => meta.subject = .Some(val),
+                                "description" => meta.add_extra("description", val),
+                                "created" => meta.created = .Some(val),
+                                "modified" => meta.modified = .Some(val),
+                                "language" => meta.language = .Some(val),
+                                "keywords" => meta.add_extra("keywords", val),
+                                "lastModifiedBy" => meta.add_extra("last_modified_by", val),
+                                _ => (),
+                            }
+                        }
+                        cur_tag = ""
+                        cur_text = ""
+                    }
+                    _ => (),
+                }
+            }
+            .NeedMore => break,
+            .Eof => break,
+        }
+    }
+}
+
+pub fn parse_app_props(xml_bytes: [u8], mut meta: autopsy.Metadata) {
+    let sc = xml.Scanner.with_options(xml_opts())
+    sc.push(xml_bytes)
+    sc.finish()
+    let cur_tag: str = ""
+    let cur_text: str = ""
+    loop {
+        let step = sc.next() catch {
+            xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => break,
+        }
+        match step {
+            .Token { token } => {
+                let buf = sc.buffer()
+                match token.kind {
+                    .StartTag => {
+                        cur_tag = tok_local(token, buf)
+                        cur_text = ""
+                    }
+                    .Text | .Cdata => {
+                        if !cur_tag.is_empty() {
+                            cur_text.push(tok_text_decoded(token, buf))
+                        }
+                    }
+                    .EndTag => {
+                        let val = cur_text.trim()
+                        if !val.is_empty() {
+                            match cur_tag {
+                                "Application" => meta.producer = .Some(val),
+                                "Pages" | "Slides" => {
+                                    let n = std.num.parse_u64(val) catch { std.Malformed | std.Overflow => 0u64 }
+                                    if n > 0u64 {
+                                        meta.page_count = .Some(n)
+                                    }
+                                }
+                                "Words" => meta.add_extra("words", val),
+                                "Company" => meta.add_extra("company", val),
+                                _ => (),
+                            }
+                        }
+                        cur_tag = ""
+                        cur_text = ""
+                    }
+                    _ => (),
+                }
+            }
+            .NeedMore => break,
+            .Eof => break,
+        }
+    }
+}
+
+pub fn media_format(path: str) -> Option<str> {
+    let dot_idx = path.len()
+    let found: bool = false
+    for i in 0..path.len() {
+        if path.byte(i) == 46u8 { // '.'
+            dot_idx = i
+            found = true
+        }
+    }
+    if !found || dot_idx + 1u64 >= path.len() {
+        return .None
+    }
+    let ext = ascii_lower(path[(dot_idx + 1u64)..path.len()].clone())
+    match ext {
+        "jpg" | "jpeg" => .Some("jpeg"),
+        "png" => .Some("png"),
+        "webp" => .Some("webp"),
+        "gif" => .Some("gif"),
+        "tif" | "tiff" => .Some("tiff"),
+        "bmp" => .Some("bmp"),
+        "svg" => .Some("svg"),
+        _ => .None,
+    }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.to_str() catch { std.Malformed => s.clone() }
+}
+
+pub fn probe_image_dims(data: [u8], fmt: str) -> (Option<u32>, Option<u32>) {
+    if fmt == "svg" {
+        let vp = svg.probe_svg_viewport(data, 0u64, 0u64) catch {
+            svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => return (.None, .None),
+        }
+        let w: Option<u32> = if vp.width > 0u64 { .Some(vp.width.to_u32()) } else { .None }
+        let h: Option<u32> = if vp.height > 0u64 { .Some(vp.height.to_u32()) } else { .None }
+        return (w, h)
+    }
+    let caps = image.Caps { max_pixels: 268435456u64, max_chunks: 4096u64 }
+    match image.probe(data, caps) {
+        .Some(hdr) => (.Some(hdr.w), .Some(hdr.h)),
+        .None => (.None, .None),
+    }
+}
+
+pub fn extract_media_file(
+    archive: zip.Archive,
+    path: str,
+    zopts: zip.Options,
+    page: Option<u64>,
+    opts: autopsy.Options,
+    mut images: Vec<autopsy.ExtractedImage>,
+    mut warnings: Vec<str>,
+    mut seen: Set<str>,
+) {
+    if !opts.extract_images {
+        return
+    }
+    if seen.contains(path) {
+        return
+    }
+    let .Some(fmt) = media_format(path) else {
+        return
+    }
+    let _ = seen.insert(path.clone())
+    if images.len() >= opts.limits.max_images {
+        warnings.push("image limit exceeded; skipping remaining embedded images")
+        return
+    }
+    let .Some(data) = read_entry_opt(archive, path, zopts) else {
+        return
+    }
+    if data.len() > opts.limits.max_image_bytes {
+        warnings.push("embedded image exceeds max_image_bytes: $path")
+        return
+    }
+    let (w, h) = probe_image_dims(data.view_of(), fmt)
+    images.push(autopsy.ExtractedImage {
+        index: images.len(),
+        page: page,
+        format: fmt,
+        width: w,
+        height: h,
+        colorspace: .None,
+        bits_per_component: .None,
+        is_mask: false,
+        bbox: .None,
+        data: data,
+    })
+}
+
+pub fn extract_remaining_media(
+    archive: zip.Archive,
+    prefix: str,
+    zopts: zip.Options,
+    opts: autopsy.Options,
+    mut images: Vec<autopsy.ExtractedImage>,
+    mut warnings: Vec<str>,
+    mut seen: Set<str>,
+) {
+    if !opts.extract_images {
+        return
+    }
+    for entry in archive.entries() {
+        if entry.path.starts_with(prefix) && !seen.contains(entry.path) {
+            if images.len() >= opts.limits.max_images {
+                warnings.push("image limit exceeded; skipping remaining embedded images")
+                return
+            }
+            extract_media_file(archive, entry.path, zopts, .None, opts, mut images, mut warnings, mut seen)
+        }
+    }
+}
+
+pub fn render_md_table(rows: Vec<Vec<str>>) -> str {
+    if rows.is_empty() {
+        return ""
+    }
+    let max_cols: u64 = 0u64
+    for r in rows.view_of() {
+        if r.len() > max_cols {
+            max_cols = r.len()
+        }
+    }
+    if max_cols == 0u64 {
+        return ""
+    }
+    let out: str = ""
+    for r_idx in 0..rows.len() {
+        let row = rows[r_idx].view_of()
+        out.push("|")
+        for c_idx in 0..max_cols {
+            out.push(" ")
+            if c_idx < row.len() {
+                let cell = row[c_idx].replace("\n", " ").replace("|", "\\|").trim()
+                out.push(cell)
+            }
+            out.push(" |")
+        }
+        out.push("\n")
+        if r_idx == 0u64 {
+            out.push("|")
+            for _c in 0..max_cols {
+                out.push(" --- |")
+            }
+            out.push("\n")
+        }
+    }
+    out
+}
+
+pub fn col_letters_to_index(cell_ref: str) -> u64 {
+    let col: u64 = 0u64
+    let any: bool = false
+    for i in 0..cell_ref.len() {
+        let ch = cell_ref.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            col = col * 26u64 + (ch - 64u8).to_u64()
+            any = true
+        } else if ch >= 97u8 && ch <= 122u8 {
+            col = col * 26u64 + (ch - 96u8).to_u64()
+            any = true
+        } else {
+            break
+        }
+    }
+    if any && col > 0u64 { col - 1u64 } else { 0u64 }
+}
+
+pub fn truncate_output(s: str, max_bytes: u64, mut warnings: Vec<str>) -> str {
+    if max_bytes == 0u64 || s.len() <= max_bytes {
+        return s.clone()
+    }
+    warnings.push("output truncated at max_output_bytes")
+    let cut = s.floor_char_boundary(max_bytes)
+    s[0..cut].clone()
+}

@@ -1,5 +1,25 @@
 namespace autopsy.ooxml
 
-pub fn extract(_data: [u8], _mime: str, _opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
-    fail autopsy.Error.UnsupportedFormat
+pub fn extract(data: [u8], mime: str, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    let (archive, zopts) = open_archive(data, opts)?
+
+    let meta = autopsy.Metadata.empty()
+    if read_entry_opt(archive, "docProps/core.xml", zopts)  is .Some(core_bytes) {
+        parse_core_props(core_bytes.view_of(), mut meta)
+    }
+    if read_entry_opt(archive, "docProps/app.xml", zopts)  is .Some(app_bytes) {
+        parse_app_props(app_bytes.view_of(), mut meta)
+    }
+
+    let warnings: Vec<str> = []
+
+    match mime {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" =>
+            extract_docx(archive, zopts, opts, move meta, move warnings)?,
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" =>
+            extract_xlsx(archive, zopts, opts, move meta, move warnings)?,
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" =>
+            extract_pptx(archive, zopts, opts, move meta, move warnings)?,
+        _ => fail autopsy.Error.UnsupportedFormat,
+    }
 }
