@@ -94,22 +94,24 @@ fn parse_html_tag(src: [u8], start: u64) -> (HtmlTag, u64) {
             if i < n && (src[i] == 34u8 || src[i] == 39u8) {
                 let q = src[i]
                 i += 1u64
-                let av_buf = std.bytes.Bytes.new()
+                let av_start = i
                 while i < n && src[i] != q {
-                    av_buf.push_byte(src[i])
                     i += 1u64
                 }
+                let av_slice = src[av_start..i]
                 if i < n && src[i] == q {
                     i += 1u64
                 }
-                aval = html.decode_entities(bytes_to_str_lossy(av_buf.view_of()))
+                let av_str = bytes_to_str_lossy(av_slice)
+                aval = if has_byte(av_slice, 38u8) { html.decode_entities(av_str) } else { av_str }
             } else {
-                let av_buf = std.bytes.Bytes.new()
+                let av_start = i
                 while i < n && !is_space_byte(src[i]) && src[i] != 62u8 {
-                    av_buf.push_byte(src[i])
                     i += 1u64
                 }
-                aval = html.decode_entities(bytes_to_str_lossy(av_buf.view_of()))
+                let av_slice = src[av_start..i]
+                let av_str = bytes_to_str_lossy(av_slice)
+                aval = if has_byte(av_slice, 38u8) { html.decode_entities(av_str) } else { av_str }
             }
         }
         if attrs.len() < 64u64 {
@@ -168,16 +170,24 @@ fn append_newline(mut out: std.bytes.Bytes, count: u64) {
     }
 }
 
-fn push_collapsed_text(mut out: std.bytes.Bytes, raw: str, in_pre: bool, max_bytes: u64) {
-    if raw.is_empty() {
+fn has_byte(s: [u8], target: u8) -> bool {
+    for b in s {
+        if b == target {
+            return true
+        }
+    }
+    false
+}
+
+fn push_collapsed_bytes(mut out: std.bytes.Bytes, b: [u8], in_pre: bool, max_bytes: u64) {
+    if b.is_empty() {
         return
     }
     if max_bytes > 0u64 && out.len() >= max_bytes {
         return
     }
-    let decoded = html.decode_entities(raw)
     if in_pre {
-        out.push_str(decoded)
+        out.push_bytes(b)
         return
     }
     let prev_space = if out.len() == 0u64 {
@@ -187,20 +197,44 @@ fn push_collapsed_text(mut out: std.bytes.Bytes, raw: str, in_pre: bool, max_byt
         let last = v[v.len() - 1u64]
         last == 32u8 || last == 10u8 || last == 9u8
     }
-    for i in 0..decoded.len() {
-        let b = decoded.byte(i)
-        if is_space_byte(b) {
+    let n = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        let ch = b[i]
+        if is_space_byte(ch) {
             if !prev_space {
                 out.push_byte(32u8)
                 prev_space = true
             }
+            i += 1u64
         } else {
-            out.push_byte(b)
+            let run_start = i
+            i += 1u64
+            while i < n && !is_space_byte(b[i]) {
+                i += 1u64
+            }
+            out.push_bytes(b[run_start..i])
             prev_space = false
         }
         if max_bytes > 0u64 && out.len() > max_bytes {
             break
         }
+    }
+}
+
+fn push_collapsed_text_bytes(mut out: std.bytes.Bytes, raw: [u8], in_pre: bool, max_bytes: u64) {
+    if raw.is_empty() {
+        return
+    }
+    if max_bytes > 0u64 && out.len() >= max_bytes {
+        return
+    }
+    if has_byte(raw, 38u8) {
+        let decoded = html.decode_entities(bytes_to_str_lossy(raw))
+        let db: [u8] = decoded
+        push_collapsed_bytes(mut out, db, in_pre, max_bytes)
+    } else {
+        push_collapsed_bytes(mut out, raw, in_pre, max_bytes)
     }
 }
 
@@ -238,7 +272,8 @@ pub fn extract_html(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
     let max_bytes = opts.limits.max_output_bytes
 
     let meta = autopsy.Metadata.empty()
-    let out = std.bytes.Bytes.new()
+    let init_cap = if max_bytes > 0u64 && n / 2u64 > max_bytes { max_bytes } else { n / 2u64 }
+    let out = std.bytes.Bytes.with_capacity(init_cap)
     let title_buf = std.bytes.Bytes.new()
 
     let i: u64 = 0u64
@@ -603,15 +638,16 @@ pub fn extract_html(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
             if !skip_tag.is_empty() {
                 continue
             }
-            let chunk = bytes_to_str_lossy(src[start..i])
             if in_title {
-                title_buf.push_str(chunk)
+                title_buf.push_bytes(src[start..i])
             } else if in_cell {
-                let decoded = html.decode_entities(chunk)
+                let raw_cell = src[start..i]
+                let chunk = bytes_to_str_lossy(raw_cell)
+                let decoded = if has_byte(raw_cell, 38u8) { html.decode_entities(chunk) } else { chunk }
                 let cleaned = decoded.replace("\r\n", " ").replace("\n", " ").replace("|", "\\|")
                 cell_buf.push_str(cleaned)
             } else {
-                push_collapsed_text(mut out, chunk, in_pre, max_bytes)
+                push_collapsed_text_bytes(mut out, src[start..i], in_pre, max_bytes)
             }
         }
     }

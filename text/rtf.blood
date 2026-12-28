@@ -156,14 +156,15 @@ pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
     let meta = autopsy.Metadata.empty()
     let images: Vec<autopsy.ExtractedImage> = []
     let pages: Vec<autopsy.Page> = []
-    let page_buf = std.bytes.Bytes.new()
-    let all_out = std.bytes.Bytes.new()
+    let init_cap = if max_bytes > 0u64 && n / 4u64 > max_bytes { max_bytes } else { n / 4u64 }
+    let page_buf = std.bytes.Bytes.with_capacity(init_cap)
+    let all_out = std.bytes.Bytes.with_capacity(init_cap)
     let info_buf = std.bytes.Bytes.new()
     let pict_buf = std.bytes.Bytes.new()
     let pict_hi: i64 = -1i64
     let page_num: u64 = 1u64
 
-    let stack: Vec<RtfState> = []
+    let stack: Vec<RtfState> = Vec.with_capacity(16u64)
     let cur = rtf_state_default()
     let skip_chars: i64 = 0i64
     let pending_high_surr: u32 = 0u32
@@ -432,36 +433,52 @@ pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
             continue
         }
 
-        // Plain byte
-        if cur.in_pict {
-            if !cur.pict_fmt.is_empty() && pict_buf.len() < opts.limits.max_image_bytes {
-                let hv = hex_digit_value(b)
-                if hv >= 0i64 {
-                    if pict_hi < 0i64 {
-                        pict_hi = hv
-                    } else {
-                        pict_buf.push_byte((pict_hi * 16i64 + hv).to_u8())
-                        pict_hi = -1i64
-                    }
-                }
+        // Plain byte run up to next '{', '}', '\\', '\r', or '\n'
+        let run_start = i
+        i += 1u64
+        while i < n {
+            let c = data[i]
+            if c == 123u8 || c == 125u8 || c == 92u8 || c == 13u8 || c == 10u8 {
+                break
             }
             i += 1u64
+        }
+        if cur.in_pict {
+            if !cur.pict_fmt.is_empty() && pict_buf.len() < opts.limits.max_image_bytes {
+                let p = run_start
+                while p < i && pict_buf.len() < opts.limits.max_image_bytes {
+                    let hv = hex_digit_value(data[p])
+                    if hv >= 0i64 {
+                        if pict_hi < 0i64 {
+                            pict_hi = hv
+                        } else {
+                            pict_buf.push_byte((pict_hi * 16i64 + hv).to_u8())
+                            pict_hi = -1i64
+                        }
+                    }
+                    p += 1u64
+                }
+            }
             continue
         }
         if skip_chars > 0i64 {
-            skip_chars -= 1i64
-            i += 1u64
-            continue
+            let run_len = i - run_start
+            let sk = skip_chars.to_u64()
+            if sk >= run_len {
+                skip_chars -= run_len.to_i64()
+                continue
+            }
+            run_start += sk
+            skip_chars = 0i64
         }
-        if !cur.skip {
+        if !cur.skip && run_start < i {
             if !cur.info_field.is_empty() {
-                info_buf.push_byte(b)
+                info_buf.push_bytes(data[run_start..i])
             } else if !cur.in_info {
-                page_buf.push_byte(b)
-                all_out.push_byte(b)
+                page_buf.push_bytes(data[run_start..i])
+                all_out.push_bytes(data[run_start..i])
             }
         }
-        i += 1u64
     }
 
     // Flush final page
