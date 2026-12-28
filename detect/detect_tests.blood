@@ -1,0 +1,232 @@
+namespace autopsy.detect
+
+fn bytes_of(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+test "detect magic signatures" {
+    let pdf = bytes_of("%PDF-1.7\n")
+    let d_pdf = autopsy.detect(pdf.view_of(), .None)
+    assert d_pdf.mime_type == "application/pdf"
+    assert d_pdf.extension == .Some("pdf")
+    assert d_pdf.confidence >= 0.95
+
+    let pdf_offset = std.bytes.Bytes.new()
+    for _ in 0..16u64 {
+        pdf_offset.push_byte(32u8)
+    }
+    pdf_offset.push_str("%PDF-1.4")
+    assert autopsy.detect(pdf_offset.view_of(), .None).mime_type == "application/pdf"
+
+    let rtf = bytes_of("{\\rtf1\\ansi Hello}")
+    let d_rtf = autopsy.detect(rtf.view_of(), .None)
+    assert d_rtf.mime_type == "application/rtf"
+    assert d_rtf.extension == .Some("rtf")
+
+    let png: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]
+    assert autopsy.detect(png.view_of(), .None).mime_type == "image/png"
+
+    let jpg: Vec<u8> = [0xffu8, 0xd8u8, 0xffu8, 0xe0u8]
+    assert autopsy.detect(jpg.view_of(), .None).mime_type == "image/jpeg"
+
+    let gif87 = bytes_of("GIF87a")
+    assert autopsy.detect(gif87.view_of(), .None).mime_type == "image/gif"
+    let gif89 = bytes_of("GIF89a")
+    assert autopsy.detect(gif89.view_of(), .None).mime_type == "image/gif"
+
+    let webp = bytes_of("RIFF\x00\x00\x00\x00WEBP")
+    assert autopsy.detect(webp.view_of(), .None).mime_type == "image/webp"
+
+    let tiff_le: Vec<u8> = [0x49u8, 0x49u8, 0x2au8, 0x00u8]
+    assert autopsy.detect(tiff_le.view_of(), .None).mime_type == "image/tiff"
+    let tiff_be: Vec<u8> = [0x4du8, 0x4du8, 0x00u8, 0x2au8]
+    assert autopsy.detect(tiff_be.view_of(), .None).mime_type == "image/tiff"
+
+    let bmp: Vec<u8> = [0x42u8, 0x4du8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert autopsy.detect(bmp.view_of(), .None).mime_type == "image/bmp"
+}
+
+test "detect text markup and hints" {
+    let svg = std.bytes.Bytes.new()
+    svg.push_bytes([0xefu8, 0xbbu8, 0xbfu8])
+    svg.push_str("  <svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")
+    assert autopsy.detect(svg.view_of(), .None).mime_type == "image/svg+xml"
+
+    let xml_svg = bytes_of("<?xml version=\"1.0\"?><svg width=\"10\" height=\"10\"></svg>")
+    assert autopsy.detect(xml_svg.view_of(), .None).mime_type == "image/svg+xml"
+
+    let html = bytes_of("<!DOCTYPE html><html><body>hi</body></html>")
+    assert autopsy.detect(html.view_of(), .None).mime_type == "text/html"
+
+    let xml = bytes_of("<?xml version=\"1.0\"?><root/>")
+    assert autopsy.detect(xml.view_of(), .None).mime_type == "application/xml"
+
+    let eml = bytes_of("From: a@b.com\r\nSubject: Hi\r\nDate: Mon, 1 Jan 2026 00:00:00 +0000\r\n\r\nBody")
+    assert autopsy.detect(eml.view_of(), .None).mime_type == "message/rfc822"
+
+    let json = bytes_of("  {\"a\": 1, \"b\": [2, 3]}")
+    assert autopsy.detect(json.view_of(), .None).mime_type == "application/json"
+
+    let plain = bytes_of("just some plain text")
+    assert autopsy.detect(plain.view_of(), .None).mime_type == "text/plain"
+    assert autopsy.detect(plain.view_of(), .Some("notes.md")).mime_type == "text/markdown"
+    assert autopsy.detect(plain.view_of(), .Some("data.csv")).mime_type == "text/csv"
+    assert autopsy.detect(plain.view_of(), .Some("data.tsv")).mime_type == "text/tab-separated-values"
+    assert autopsy.detect(plain.view_of(), .Some("cfg.yaml")).mime_type == "application/yaml"
+    assert autopsy.detect(plain.view_of(), .Some("cfg.yml")).mime_type == "application/yaml"
+    assert autopsy.detect(plain.view_of(), .Some("Cargo.toml")).mime_type == "application/toml"
+    assert autopsy.detect(plain.view_of(), .Some("page.xhtml")).mime_type == "application/xhtml+xml"
+
+    let bin: Vec<u8> = [0x01u8, 0x00u8, 0x02u8, 0xffu8]
+    assert autopsy.detect(bin.view_of(), .None).mime_type == "application/octet-stream"
+    assert autopsy.detect([], .None).mime_type == "application/octet-stream"
+}
+
+test "extract_image png tEXt metadata" {
+    let b = std.bytes.Bytes.new()
+    // PNG signature
+    b.push_bytes([0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8])
+    // tEXt chunk: "Title\0My Chart"
+    let payload = bytes_of("Title\x00My Chart")
+    b.push_u32_be(payload.len().to_u32())
+    b.push_str("tEXt")
+    b.push_bytes(payload.view_of())
+    b.push_u32_be(0u32) // dummy CRC
+    // IEND chunk
+    b.push_u32_be(0u32)
+    b.push_str("IEND")
+    b.push_u32_be(0u32)
+
+    let out = extract_image(b.view_of(), "image/png", autopsy.Options.default())?
+    assert out.metadata.title == .Some("My Chart")
+    assert out.pages.len() == 1u64
+    assert out.pages[0].needs_ocr
+    assert out.images.len() == 1u64
+    assert out.images[0].format == "png"
+}
+
+test "extract_image svg title desc and text" {
+    let svg = bytes_of("<svg width=\"200\" height=\"100\" xmlns=\"http://www.w3.org/2000/svg\"><title>Diagram</title><desc>A test</desc><text x=\"10\" y=\"20\">Hello <tspan>World</tspan></text></svg>")
+    let out = extract_image(svg.view_of(), "image/svg+xml", autopsy.Options.default())?
+    assert out.metadata.title == .Some("Diagram")
+    assert out.metadata.subject == .Some("A test")
+    assert out.content.contains("Hello")
+    assert out.content.contains("World")
+    assert out.pages.len() == 1u64
+    assert !out.pages[0].needs_ocr
+    assert out.images.len() == 1u64
+    assert out.images[0].format == "svg"
+}
+
+test "extract_image respects limits" {
+    let svg = bytes_of("<svg width=\"10\" height=\"10\"></svg>")
+    let opts = autopsy.Options {
+        limits: autopsy.Limits {
+            max_input_bytes: 1024u64,
+            max_output_bytes: 1024u64,
+            max_images: 0u64,
+            max_image_bytes: 1024u64,
+            max_pages: 10u64,
+            max_zip_entries: 10u64,
+        },
+        extract_images: true,
+        filename_hint: .None,
+        mime_hint: .None,
+    }
+    let out = extract_image(svg.view_of(), "image/svg+xml", opts)?
+    assert out.images.is_empty()
+    assert out.pages[0].needs_ocr
+
+    let small_opts = autopsy.Options {
+        limits: autopsy.Limits {
+            max_input_bytes: 1024u64,
+            max_output_bytes: 1024u64,
+            max_images: 1u64,
+            max_image_bytes: 4u64,
+            max_pages: 10u64,
+            max_zip_entries: 10u64,
+        },
+        extract_images: true,
+        filename_hint: .None,
+        mime_hint: .None,
+    }
+    assert (try extract_image(svg.view_of(), "image/svg+xml", small_opts)) is .Err(autopsy.Error.LimitExceeded)
+}
+
+test "property: arbitrary bytes never panic" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let buf = random.bytes(128u64)
+    let (_, c1, _) = detect_format(buf.view_of(), .None)
+    assert c1 >= 0.0 && c1 <= 1.0
+    let (_, c2, _) = detect_format(buf.view_of(), .Some("sample.doc"))
+    assert c2 >= 0.0 && c2 <= 1.0
+    let _ = try extract_image(buf.view_of(), "image/jpeg", autopsy.Options.default())
+    let _ = try extract_image(buf.view_of(), "image/png", autopsy.Options.default())
+    let _ = try extract_image(buf.view_of(), "image/tiff", autopsy.Options.default())
+    let _ = try extract_image(buf.view_of(), "image/bmp", autopsy.Options.default())
+    let _ = try extract_image(buf.view_of(), "image/svg+xml", autopsy.Options.default())
+}
+
+fn check_tika_detect(path: str, hint: Option<str>, expected_mime: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    let d = autopsy.detect(data.view_of(), hint)
+    if d.mime_type != expected_mime {
+        dbg("$path: expected $expected_mime got ${d.mime_type}")
+    }
+    assert d.mime_type == expected_mime
+}
+
+test "tika corpus detection" {
+    provide { std.sys.Host } {
+        let base = "/home/antigravity/tika"
+        check_tika_detect("$base/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-pdf-module/src/test/resources/test-documents/testPDF.pdf", .Some("testPDF.pdf"), "application/pdf")?
+        check_tika_detect("$base/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testWORD.docx", .Some("testWORD.docx"), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")?
+        check_tika_detect("$base/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testEXCEL.xlsx", .Some("testEXCEL.xlsx"), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")?
+        check_tika_detect("$base/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testPPT.pptx", .Some("testPPT.pptx"), "application/vnd.openxmlformats-officedocument.presentationml.presentation")?
+        check_tika_detect("$base/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-miscoffice-module/src/test/resources/test-documents/versions/LibreOfficeWriter_odt_1.3.odt", .Some("test.odt"), "application/vnd.oasis.opendocument.text")?
+        check_tika_detect("$base/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-miscoffice-module/src/test/resources/test-documents/versions/LibreOfficeCalc_ods_1.3.ods", .Some("test.ods"), "application/vnd.oasis.opendocument.spreadsheet")?
+        check_tika_detect("$base/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-miscoffice-module/src/test/resources/test-documents/versions/LibreOfficeImpress_odp_1.3.odp", .Some("test.odp"), "application/vnd.oasis.opendocument.presentation")?
+        check_tika_detect("$base/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-miscoffice-module/src/test/resources/test-documents/testEPUB.epub", .Some("testEPUB.epub"), "application/epub+zip")?
+        check_tika_detect("$base/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/test.doc", .Some("test.doc"), "application/msword")?
+        check_tika_detect("$base/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testEXCEL_5.xls", .Some("testEXCEL_5.xls"), "application/vnd.ms-excel")?
+        check_tika_detect("$base/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testPPT.ppt", .Some("testPPT.ppt"), "application/vnd.ms-powerpoint")?
+        check_tika_detect("$base/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/test-outlook.msg", .Some("test-outlook.msg"), "application/vnd.ms-outlook")?
+        check_tika_detect("$base/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-html-module/src/test/resources/test-documents/testHTML_charset_utf8.html", .Some("testHTML_charset_utf8.html"), "text/html")?
+        check_tika_detect("$base/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-mail-module/src/test/resources/test-documents/testRFC822_dkim.eml", .Some("testRFC822_dkim.eml"), "message/rfc822")?
+        check_tika_detect("$base/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testRTF.rtf", .Some("testRTF.rtf"), "application/rtf")?
+        check_tika_detect("$base/tika-core/src/test/resources/org/apache/tika/mime/test-utf8.xml", .Some("test-utf8.xml"), "application/xml")?
+        check_tika_detect("$base/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-image-module/src/test/resources/test-documents/testJPEG_MotionPhoto_noVideo.jpg", .Some("test.jpg"), "image/jpeg")?
+        check_tika_detect("$base/tika-core/src/test/resources/org/apache/tika/mime/datamatrix.png", .Some("datamatrix.png"), "image/png")?
+        check_tika_detect("$base/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-image-module/src/test/resources/test-documents/testWEBP.webp", .Some("testWEBP.webp"), "image/webp")?
+        check_tika_detect("$base/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-image-module/src/test/resources/test-documents/testGIF.gif", .Some("testGIF.gif"), "image/gif")?
+        check_tika_detect("$base/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-image-module/src/test/resources/test-documents/testTIFF.tif", .Some("testTIFF.tif"), "image/tiff")?
+        check_tika_detect("$base/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-image-module/src/test/resources/test-documents/testBMP.bmp", .Some("testBMP.bmp"), "image/bmp")?
+        check_tika_detect("$base/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-pkg-module/src/test/resources/test-documents/testSVG.svg", .Some("testSVG.svg"), "image/svg+xml")?
+        check_tika_detect("$base/tika-server/tika-server-standard/src/test/resources/test-documents/foo.csv", .Some("foo.csv"), "text/csv")?
+        check_tika_detect("$base/tika-server/tika-server-core/src/test/resources/config-examples/server-basic.json", .Some("server-basic.json"), "application/json")?
+        check_tika_detect("$base/tika-server/tika-server-core/src/test/resources/test-documents/english.txt", .Some("english.txt"), "text/plain")?
+    }
+}
+
+fn check_tika_image(path: str, expected_mime: str, expected_fmt: str) needs { std.sys.Fs } fails { std.sys.IoError, autopsy.Error } {
+    let data = std.sys.Fs.read(path)?
+    let doc = autopsy.extract(data.view_of())?
+    assert doc.mime_type == expected_mime
+    assert doc.pages.len() == 1u64
+    assert doc.images.len() == 1u64
+    assert doc.images[0].format == expected_fmt
+    assert doc.images[0].data.len() == data.len()
+}
+
+test "tika corpus image extraction" {
+    provide { std.sys.Host } {
+        let base = "/home/antigravity/tika"
+        check_tika_image("$base/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-image-module/src/test/resources/test-documents/testJPEG_MotionPhoto_noVideo.jpg", "image/jpeg", "jpeg")?
+        check_tika_image("$base/tika-core/src/test/resources/org/apache/tika/mime/datamatrix.png", "image/png", "png")?
+        check_tika_image("$base/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-image-module/src/test/resources/test-documents/testWEBP.webp", "image/webp", "webp")?
+        check_tika_image("$base/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-image-module/src/test/resources/test-documents/testGIF.gif", "image/gif", "gif")?
+        check_tika_image("$base/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-image-module/src/test/resources/test-documents/testTIFF.tif", "image/tiff", "tiff")?
+        check_tika_image("$base/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-image-module/src/test/resources/test-documents/testBMP.bmp", "image/bmp", "bmp")?
+        check_tika_image("$base/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-pkg-module/src/test/resources/test-documents/testSVG.svg", "image/svg+xml", "svg")?
+    }
+}
