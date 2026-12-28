@@ -1,0 +1,241 @@
+namespace autopsy.ole2
+
+priv const RTF_DICT_LEN: u64 = 4096u64
+priv const RTF_COMP_LZFU: u32 = 0x75465A4Cu32 // "LZFu" LE
+priv const RTF_COMP_MELA: u32 = 0x414C454Du32 // "MELA" LE
+
+priv fn init_rtf_dictionary() -> Vec<u8> {
+    let prefix = "{\\rtf1\\ansi\\mac\\deff0\\deftab720{\\fonttbl;}{\\f0\\fnil \\froman \\fswiss \\fmodern \\fscript \\fdecor MS Sans SerifSymbolArialTimes New RomanCourier{\\colortbl\\red0\\green0\\blue0\r\n\\par \\pard\\plain\\f0\\fs20\\b\\i\\u\\tab\\tx"
+    let dict = Vec.filled(RTF_DICT_LEN, 0u8)
+    for i in 0..prefix.len() {
+        dict[i] = prefix.byte(i)
+    }
+    dict
+}
+
+pub fn rtf_dict_prefix_len() -> u64 {
+    207u64
+}
+
+/// Decompress MS-OXRTFCP Compressed RTF (`PidTagRtfCompressed`, 0x1009).
+pub fn decompress_rtf(data: [u8], max_bytes: u64) -> Vec<u8> fails { autopsy.Error } {
+    if data.len() < 16u64 {
+        fail autopsy.Error.Malformed
+    }
+    let raw_size = (read_u32_le(data, 4u64) ?? 0u32).to_u64()
+    let comp_type = read_u32_le(data, 8u64) ?? 0u32
+    let limit = if raw_size < max_bytes { raw_size } else { max_bytes }
+    let body = data[16u64..data.len()]
+
+    if comp_type == RTF_COMP_MELA {
+        let take = if body.len() < limit { body.len() } else { limit }
+        let out: Vec<u8> = []
+        for i in 0..take {
+            out.push(body[i])
+        }
+        return out
+    }
+    if comp_type != RTF_COMP_LZFU {
+        fail autopsy.Error.Malformed
+    }
+
+    let dict = init_rtf_dictionary()
+    let write_pos: u64 = rtf_dict_prefix_len()
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+
+    while pos < body.len() && out.len() < limit {
+        let ctrl = body[pos]
+        pos += 1u64
+        let done = false
+        for bit in 0..8u64 {
+            if out.len() >= limit || pos >= body.len() {
+                break
+            }
+            let mask = 1u8 << bit.to_u8()
+            if (ctrl & mask) == 0u8 {
+                let b = body[pos]
+                pos += 1u64
+                out.push_byte(b)
+                dict[write_pos] = b
+                write_pos = (write_pos + 1u64) % RTF_DICT_LEN
+            } else {
+                if pos + 2u64 > body.len() {
+                    done = true
+                    break
+                }
+                let hi = body[pos].to_u64()
+                let lo = body[pos + 1u64].to_u64()
+                pos += 2u64
+                let token = (hi << 8u64) | lo
+                let offset = token >> 4u64
+                let length = (token & 0x0Fu64) + 2u64
+                if offset == write_pos {
+                    done = true
+                    break
+                }
+                for k in 0..length {
+                    if out.len() >= limit {
+                        break
+                    }
+                    let b = dict[(offset + k) % RTF_DICT_LEN]
+                    out.push_byte(b)
+                    dict[write_pos] = b
+                    write_pos = (write_pos + 1u64) % RTF_DICT_LEN
+                }
+            }
+        }
+        if done {
+            break
+        }
+    }
+    out.into_vec()
+}
+
+/// Extract clean readable plain text from an RTF byte stream.
+pub fn extract_rtf_text(rtf: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let skip_stack: Vec<bool> = []
+    let skipping = false
+    let pos: u64 = 0u64
+
+    while pos < rtf.len() {
+        let b = rtf[pos]
+        if b == 123u8 { // '{'
+            skip_stack.push(skipping)
+            pos += 1u64
+            if pos + 1u64 < rtf.len() && rtf[pos] == 92u8 && rtf[pos + 1u64] == 42u8 { // '\*'
+                skipping = true
+                pos += 2u64
+            }
+            continue
+        }
+        if b == 125u8 { // '}'
+            skipping = skip_stack.pop() ?? false
+            pos += 1u64
+            continue
+        }
+        if b == 92u8 { // '\'
+            pos += 1u64
+            if pos >= rtf.len() {
+                break
+            }
+            let next = rtf[pos]
+            if next == 39u8 && pos + 2u64 < rtf.len() { // \'hh hex escape
+                let h1 = hex_nibble(rtf[pos + 1u64])
+                let h2 = hex_nibble(rtf[pos + 2u64])
+                pos += 3u64
+                if !skipping {
+                    if h1 is .Some(v1) {
+                        if h2 is .Some(v2) {
+                            let _ = out.push_scalar(cp1252_scalar((v1 << 4u8) | v2))
+                        }
+                    }
+                }
+                continue
+            }
+            if next == 92u8 || next == 123u8 || next == 125u8 {
+                if !skipping {
+                    out.push_byte(next)
+                }
+                pos += 1u64
+                continue
+            }
+            if next == 126u8 { // \~ non-breaking space
+                if !skipping {
+                    out.push_byte(32u8)
+                }
+                pos += 1u64
+                continue
+            }
+            if is_ascii_alpha(next) {
+                let start = pos
+                while pos < rtf.len() && is_ascii_alpha(rtf[pos]) {
+                    pos += 1u64
+                }
+                let word = std.text.from_utf8_lossy(rtf[start..pos])
+                // Optional signed numeric parameter.
+                let neg = false
+                if pos < rtf.len() && rtf[pos] == 45u8 {
+                    neg = true
+                    pos += 1u64
+                }
+                let has_num = false
+                let num: i64 = 0i64
+                while pos < rtf.len() && rtf[pos] >= 48u8 && rtf[pos] <= 57u8 {
+                    has_num = true
+                    num = num * 10i64 + (rtf[pos] - 48u8).to_i64()
+                    pos += 1u64
+                }
+                if neg {
+                    num = -num
+                }
+                if pos < rtf.len() && rtf[pos] == 32u8 {
+                    pos += 1u64
+                }
+                if is_skip_destination(word) {
+                    skipping = true
+                } else if !skipping {
+                    if word == "par" || word == "line" {
+                        out.push_byte(10u8)
+                    } else if word == "tab" {
+                        out.push_byte(9u8)
+                    } else if word == "u" && has_num {
+                        let cp = if num < 0i64 { num + 65536i64 } else { num }
+                        if cp >= 0i64 && cp <= 0x10FFFFi64 {
+                            let _ = out.push_scalar(cp.to_u32())
+                        }
+                        // Skip fallback character (usually '?').
+                        if pos < rtf.len() && rtf[pos] != 92u8 && rtf[pos] != 123u8 && rtf[pos] != 125u8 {
+                            pos += 1u64
+                        }
+                    }
+                }
+                continue
+            }
+            pos += 1u64
+            continue
+        }
+        if b == 13u8 || b == 10u8 {
+            pos += 1u64
+            continue
+        }
+        if !skipping {
+            out.push_byte(b)
+        }
+        pos += 1u64
+    }
+    out.into_str_lossy().trim()
+}
+
+priv fn is_skip_destination(word: str) -> bool {
+    word == "fonttbl" ||
+    word == "colortbl" ||
+    word == "stylesheet" ||
+    word == "info" ||
+    word == "pict" ||
+    word == "object" ||
+    word == "header" ||
+    word == "footer" ||
+    word == "xmlnstbl" ||
+    word == "listtable" ||
+    word == "listoverridetable" ||
+    word == "generator" ||
+    word == "pntext"
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else {
+        .None
+    }
+}

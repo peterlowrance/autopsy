@@ -1,0 +1,384 @@
+namespace autopsy.ole2
+
+pub fn extract_doc(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    let warnings: Vec<str> = []
+    let meta = read_ole_metadata(cfb, opts.limits.max_output_bytes)
+    let word_opt = cfb_read_root_stream(cfb, "WordDocument", opts.limits.max_input_bytes)
+    let .Some(word_vec) = word_opt else {
+        fail autopsy.Error.Malformed
+    }
+    let word = word_vec.view_of()
+    if word.len() < 32u64 {
+        fail autopsy.Error.Malformed
+    }
+
+    let flags = read_u16_le(word, 10u64) ?? 0u16
+    if (flags & 0x0100u16) != 0u16 {
+        fail autopsy.Error.Encrypted
+    }
+    let n_fib = read_u16_le(word, 2u64) ?? 0u16
+    let table_name = if (flags & 0x0200u16) != 0u16 { "1Table" } else { "0Table" }
+
+    let raw_text_opt: Option<str> = .None
+    if n_fib >= 0x00C1u16 {
+        if parse_fib_clx(word) is .Some((fc_clx, lcb_clx, ccp_text)) {
+            if cfb_read_root_stream(cfb, table_name, opts.limits.max_input_bytes) is .Some(tbl_vec) {
+                let tbl = tbl_vec.view_of()
+                if fc_clx <= tbl.len() && lcb_clx <= tbl.len() - fc_clx {
+                    let clx = tbl[fc_clx..fc_clx + lcb_clx]
+                    if decode_doc_pieces(word, clx, ccp_text, opts.limits.max_output_bytes) is .Some(t) {
+                        raw_text_opt = .Some(t)
+                    }
+                }
+            }
+        }
+    }
+
+    let raw_text = if raw_text_opt is .Some(t) && !clean_word_text(t).trim().is_empty() {
+        t
+    } else {
+        warnings.push("Used fallback fcMin..fcMac text extraction for legacy/non-standard Word document")
+        extract_doc_fallback(word, opts.limits.max_output_bytes)
+    }
+
+    let cleaned = clean_word_text(raw_text)
+    let pages = split_word_pages(cleaned, opts.limits.max_pages)
+    let content = if pages.is_empty() {
+        cleaned.trim()
+    } else {
+        let parts: Vec<str> = []
+        for p in pages.view_of() {
+            parts.push(p.content.clone())
+        }
+        std.text.join(parts, "\n\n---\n\n")
+    }
+    if meta.page_count is .None && !pages.is_empty() {
+        meta.page_count = .Some(pages.len())
+    }
+
+    let images: Vec<autopsy.ExtractedImage> = []
+    if opts.extract_images && opts.limits.max_images > 0u64 {
+        if cfb_read_root_stream(cfb, "Data", opts.limits.max_input_bytes) is .Some(data_vec) {
+            extract_blip_images(data_vec.view_of(), opts, mut images, .None)
+        }
+        if images.len() < opts.limits.max_images {
+            extract_blip_images(word, opts, mut images, .None)
+        }
+    }
+
+    autopsy.ParseOutput {
+        metadata: meta,
+        content: content,
+        pages: pages,
+        images: images,
+        warnings: warnings,
+    }
+}
+
+priv fn parse_fib_clx(word: [u8]) -> Option<(u64, u64, u64)> {
+    // Standard Word 97+ FibBase is 32 bytes.
+    let pos: u64 = 32u64
+    let csw = (read_u16_le(word, pos) ?? return .None).to_u64()
+    pos += 2u64 + csw * 2u64
+    if pos >= word.len() {
+        return .None
+    }
+    let cslw = (read_u16_le(word, pos) ?? return .None).to_u64()
+    let lw_start = pos + 2u64
+    let ccp_text = if cslw > 3u64 {
+        (read_u32_le(word, lw_start + 12u64) ?? 0u32).to_u64()
+    } else {
+        0u64
+    }
+    pos = lw_start + cslw * 4u64
+    if pos >= word.len() {
+        return .None
+    }
+    let cb_rg_fc_lcb = (read_u16_le(word, pos) ?? return .None).to_u64()
+    pos += 2u64
+    if cb_rg_fc_lcb < 34u64 {
+        return .None
+    }
+    // FibRgFcLcb97 index 33 is fcClx / lcbClx (offset 0x01A2 in standard Word 97 FIB).
+    let clx_off = pos + 33u64 * 8u64
+    let fc_clx = (read_u32_le(word, clx_off) ?? return .None).to_u64()
+    let lcb_clx = (read_u32_le(word, clx_off + 4u64) ?? return .None).to_u64()
+    if lcb_clx == 0u64 {
+        return .None
+    }
+    .Some((fc_clx, lcb_clx, ccp_text))
+}
+
+priv fn decode_doc_pieces(word: [u8], clx: [u8], ccp_text: u64, max_out: u64) -> Option<str> {
+    let i: u64 = 0u64
+    // Skip Prc records (0x01 + u16 cbGrpprl + grpprl).
+    while i < clx.len() && clx[i] == 0x01u8 {
+        let cb = (read_u16_le(clx, i + 1u64) ?? return .None).to_u64()
+        i += 3u64 + cb
+    }
+    if i >= clx.len() || clx[i] != 0x02u8 {
+        return .None
+    }
+    let lcb = (read_u32_le(clx, i + 1u64) ?? return .None).to_u64()
+    let plc_start = i + 5u64
+    if plc_start > clx.len() || lcb > clx.len() - plc_start || lcb < 4u64 {
+        return .None
+    }
+    let plc = clx[plc_start..plc_start + lcb]
+    if (lcb - 4u64) % 12u64 != 0u64 {
+        return .None
+    }
+    let n = (lcb - 4u64) / 12u64
+    let out = std.bytes.Bytes.new()
+    let consumed: u64 = 0u64
+    let total_chars: u64 = 0u64
+
+    for k in 0..n {
+        if out.len() >= max_out {
+            break
+        }
+        if ccp_text > 0u64 && total_chars >= ccp_text {
+            break
+        }
+        let cp_start = (read_u32_le(plc, k * 4u64) ?? return .None).to_u64()
+        let cp_end = (read_u32_le(plc, (k + 1u64) * 4u64) ?? return .None).to_u64()
+        if cp_end < cp_start {
+            return .None
+        }
+        let char_len = cp_end - cp_start
+        if ccp_text > 0u64 && total_chars + char_len > ccp_text {
+            char_len = ccp_text - total_chars
+        }
+        let pcd_off = (n + 1u64) * 4u64 + k * 8u64
+        let fc_raw = read_u32_le(plc, pcd_off + 2u64) ?? return .None
+        let is_compressed = (fc_raw & 0x40000000u32) != 0u32
+        let fc = (fc_raw & 0x3FFFFFFFu32).to_u64()
+
+        if is_compressed {
+            let byte_start = fc / 2u64
+            let byte_len = char_len
+            if byte_start > word.len() || byte_len > word.len() - byte_start {
+                break
+            }
+            if consumed + byte_len > word.len() * 2u64 {
+                break
+            }
+            consumed += byte_len
+            out.push_str(decode_cp1252(word[byte_start..byte_start + byte_len]))
+        } else {
+            let byte_start = fc
+            let byte_len = char_len * 2u64
+            if byte_start > word.len() || byte_len > word.len() - byte_start {
+                break
+            }
+            if consumed + byte_len > word.len() * 2u64 {
+                break
+            }
+            consumed += byte_len
+            out.push_str(decode_utf16le(word[byte_start..byte_start + byte_len]))
+        }
+        total_chars += char_len
+    }
+    .Some(out.into_str_lossy())
+}
+
+priv fn extract_doc_fallback(word: [u8], max_out: u64) -> str {
+    let fc_min = (read_u32_le(word, 24u64) ?? 0u32).to_u64()
+    let fc_mac = (read_u32_le(word, 28u64) ?? 0u32).to_u64()
+    if fc_min < fc_mac && fc_mac <= word.len() {
+        let take = if fc_mac - fc_min < max_out { fc_mac - fc_min } else { max_out }
+        return decode_cp1252(word[fc_min..fc_min + take])
+    }
+    // Last-resort printable ASCII/CP1252 run scan.
+    let out = std.bytes.Bytes.new()
+    let run = std.bytes.Bytes.new()
+    for b in word {
+        if out.len() >= max_out {
+            break
+        }
+        if (b >= 32u8 && b <= 126u8) || b == 9u8 || b == 10u8 || b == 13u8 {
+            run.push_byte(b)
+        } else {
+            if run.len() >= 12u64 {
+                out.push_bytes(run.view_of())
+                out.push_byte(10u8)
+            }
+            run.clear()
+        }
+    }
+    if run.len() >= 12u64 && out.len() < max_out {
+        out.push_bytes(run.view_of())
+    }
+    out.into_str_lossy()
+}
+
+/// Clean Word control characters:
+/// - Strip field codes `\x13 ... \x14 ... \x15`, preserving visible result text between `\x14` and `\x15`.
+/// - Convert `\r` to `\n`, `\x0B` (vertical tab / soft line break) to `\n`.
+/// - Convert `\x07` table cell/row markers to `\t` / `\n`.
+/// - Preserve `\x0C` (form feed) so `split_word_pages` can split pages.
+pub fn clean_word_text(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let field_depth: u64 = 0u64
+    let field_in_result: Vec<bool> = []
+    let prev_cell = false
+
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == 0x13u8 { // Field begin
+            field_depth += 1u64
+            field_in_result.push(false)
+            continue
+        }
+        if b == 0x14u8 { // Field separator (result follows)
+            if !field_in_result.is_empty() {
+                field_in_result[field_in_result.len() - 1u64] = true
+            }
+            continue
+        }
+        if b == 0x15u8 { // Field end
+            if field_depth > 0u64 {
+                field_depth -= 1u64
+                let _ = field_in_result.pop() ?? false
+            }
+            continue
+        }
+        // Check if suppressed inside a field instruction.
+        if field_depth > 0u64 {
+            let show = for flag in field_in_result.view_of() {
+                if !flag {
+                    break false
+                }
+            } else {
+                true
+            }
+            if !show {
+                continue
+            }
+        }
+
+        if b == 0x07u8 { // Table cell / row end
+            if prev_cell {
+                out.push_byte(10u8)
+                prev_cell = false
+            } else {
+                out.push_byte(9u8)
+                prev_cell = true
+            }
+            continue
+        }
+        prev_cell = false
+
+        if b == 0x0Du8 || b == 0x0Bu8 { // \r or soft line break
+            out.push_byte(10u8)
+            continue
+        }
+        if b == 0x0Cu8 { // Page break (keep for splitter)
+            out.push_byte(0x0Cu8)
+            continue
+        }
+        if b == 0x09u8 || b == 0x0Au8 || b >= 0x20u8 {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn split_word_pages(text: str, max_pages: u64) -> Vec<autopsy.Page> {
+    let pages: Vec<autopsy.Page> = []
+    let cur = std.bytes.Bytes.new()
+    let page_num: u64 = 1u64
+
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 0x0Cu8 {
+            let s = cur.view_of()
+            let page_str = std.text.from_utf8_lossy(s).trim()
+            if !page_str.is_empty() && pages.len() < max_pages {
+                pages.push(autopsy.Page {
+                    number: page_num,
+                    content: page_str,
+                    needs_ocr: false,
+                    width: .None,
+                    height: .None,
+                })
+                page_num += 1u64
+            }
+            cur.clear()
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    let last_str = cur.into_str_lossy().trim()
+    if !last_str.is_empty() && pages.len() < max_pages {
+        pages.push(autopsy.Page {
+            number: page_num,
+            content: last_str,
+            needs_ocr: false,
+            width: .None,
+            height: .None,
+        })
+    }
+    pages
+}
+
+/// Scan a stream (OfficeArt `Pictures`, `Data`, or `WordDocument`) for OfficeArt BLIP records:
+/// - `0xF01D` JPEG (JFIF)
+/// - `0xF01E` PNG
+/// - `0xF01F` DIB/BMP
+/// - `0xF029` TIFF
+pub fn extract_blip_images(
+    stream: [u8],
+    opts: autopsy.Options,
+    mut images: Vec<autopsy.ExtractedImage>,
+    page: Option<u64>,
+) {
+    if !opts.extract_images || stream.len() < 8u64 {
+        return
+    }
+    let pos: u64 = 0u64
+    while pos + 8u64 <= stream.len() && images.len() < opts.limits.max_images {
+        let ver_inst = read_u16_le(stream, pos) ?? break
+        let rec_type = read_u16_le(stream, pos + 2u64) ?? break
+        let rec_len = (read_u32_le(stream, pos + 4u64) ?? break).to_u64()
+        let inst = ver_inst >> 4u16
+
+        let is_blip = rec_type == 0xF01Du16 || rec_type == 0xF01Eu16 || rec_type == 0xF01Fu16 || rec_type == 0xF029u16
+        if is_blip && rec_len > 17u64 && pos + 8u64 + rec_len <= stream.len() {
+            let hdr_skip: u64 = match rec_type {
+                0xF01Du16 => if inst == 0x46Bu16 || inst == 0x6E3u16 { 33u64 } else { 17u64 },
+                0xF01Eu16 => if inst == 0x6E1u16 { 33u64 } else { 17u64 },
+                0xF01Fu16 => if inst == 0x7A9u16 { 33u64 } else { 17u64 },
+                0xF029u16 => if inst == 0x6E5u16 { 33u64 } else { 17u64 },
+                _ => 17u64,
+            }
+            if hdr_skip < rec_len {
+                let start = pos + 8u64 + hdr_skip
+                let img_len = rec_len - hdr_skip
+                if img_len > 0u64 && img_len <= opts.limits.max_image_bytes {
+                    let hint = match rec_type {
+                        0xF01Du16 => "jpeg",
+                        0xF01Eu16 => "png",
+                        0xF01Fu16 => "bmp",
+                        0xF029u16 => "tiff",
+                        _ => "bin",
+                    }
+                    let img = make_extracted_image(images.len(), page, hint, stream[start..start + img_len])
+                    images.push(img)
+                }
+            }
+            pos += 8u64 + rec_len
+            continue
+        }
+        // Container record: descend into children.
+        if (ver_inst & 0x000Fu16) == 0x000Fu16 && rec_len > 0u64 && pos + 8u64 + rec_len <= stream.len() {
+            pos += 8u64
+            continue
+        }
+        if rec_len > 0u64 && pos + 8u64 + rec_len <= stream.len() {
+            pos += 8u64 + rec_len
+            continue
+        }
+        pos += 1u64
+    }
+}

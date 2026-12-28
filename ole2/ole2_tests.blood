@@ -1,0 +1,312 @@
+namespace autopsy.ole2
+
+priv const TIKA_MS_DOCS: str = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/"
+
+priv fn read_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("${TIKA_MS_DOCS}${name}")?
+}
+
+priv fn make_opts(mime: str) -> autopsy.Options {
+    autopsy.Options {
+        limits: autopsy.Limits.default(),
+        extract_images: true,
+        filename_hint: .None,
+        mime_hint: .Some(mime.clone()),
+    }
+}
+
+test "filetime_to_iso8601 conversions" {
+    assert filetime_to_iso8601(0u64) == .None
+    // Unix epoch: 1970-01-01T00:00:00Z = 11644473600 * 10_000_000
+    assert filetime_to_iso8601(116444736000000000u64) == .Some("1970-01-01T00:00:00Z")
+    // 2024-02-29T12:34:56Z (leap year day):
+    // 1709210096 unix secs -> (11644473600 + 1709210096) * 10_000_000 = 133536836960000000
+    assert filetime_to_iso8601(133536836960000000u64) == .Some("2024-02-29T12:34:56Z")
+}
+
+test "decode_rk integer and float forms" {
+    // Integer 42: (42 << 2) | 0x02 = 170
+    assert decode_rk(170u32) == 42.0
+    // Integer 1234 / 100: (1234 << 2) | 0x03 = 4939
+    assert decode_rk(4939u32) == 12.34
+    // Negative integer -5: ((-5) << 2) | 0x02 = 0xFFFFFFEE
+    assert decode_rk(0xFFFFFFEEu32) == -5.0
+    // IEEE-754 float 1.0 = 0x3FF0000000000000 -> RK 0x3FF00000
+    assert decode_rk(0x3FF00000u32) == 1.0
+    // IEEE-754 float 2.0 / 100 = 0.02 -> RK 0x40000001
+    assert decode_rk(0x40000001u32) == 0.02
+}
+
+test "clean_word_text strips field codes and keeps results" {
+    let raw = "Hello \x13 PAGE \x1442\x15 world\rLine 2\x0CPage 2"
+    let cleaned = clean_word_text(raw)
+    assert cleaned.contains("Hello 42 world")
+    assert !cleaned.contains("PAGE")
+    assert cleaned.contains("\nLine 2\x0CPage 2")
+}
+
+test "decompress_rtf MS-OXRTFCP 3.1.1 worked example" {
+    let data: Vec<u8> = [
+        0x2Du8, 0x00u8, 0x00u8, 0x00u8, 0x2Bu8, 0x00u8, 0x00u8, 0x00u8,
+        0x4Cu8, 0x5Au8, 0x46u8, 0x75u8, 0xF1u8, 0xC5u8, 0xC7u8, 0xA7u8,
+        0x03u8, 0x00u8, 0x0Au8, 0x00u8, 0x72u8, 0x63u8, 0x70u8, 0x67u8,
+        0x31u8, 0x32u8, 0x35u8, 0x42u8, 0x32u8, 0x0Au8, 0xF3u8, 0x20u8,
+        0x68u8, 0x65u8, 0x6Cu8, 0x09u8, 0x00u8, 0x20u8, 0x62u8, 0x77u8,
+        0x05u8, 0xB0u8, 0x6Cu8, 0x64u8, 0x7Du8, 0x0Au8, 0x80u8, 0x0Fu8,
+        0xA0u8,
+    ]
+    let rtf = decompress_rtf(data.view_of(), 65536u64)?
+    let rtf_str = std.text.from_utf8_lossy(rtf.view_of())
+    assert rtf_str == "{\\rtf1\\ansi\\ansicpg1252\\pard hello world}\r\n"
+    let plain = extract_rtf_text(rtf.view_of())
+    assert plain == "hello world"
+}
+
+test "decompress_rtf MELA uncompressed" {
+    let body = "{\\rtf1 plain text}"
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le((body.len() + 12u64).to_u32())
+    b.push_u32_le(body.len().to_u32())
+    b.push_str("MELA")
+    b.push_u32_le(0u32)
+    b.push_str(body)
+    let rtf = decompress_rtf(b.into_vec().view_of(), 65536u64)?
+    assert extract_rtf_text(rtf.view_of()) == "plain text"
+}
+
+test "strip_html_tags removes scripts styles and tags" {
+    let html = "<html><style>body{color:red}</style><script>alert(1)</script><p>Hello &amp; <b>World</b></p></html>"
+    let text = strip_html_tags(html)
+    assert text.contains("Hello & World")
+    assert !text.contains("alert")
+    assert !text.contains("color:red")
+}
+
+// Helper to build a minimal valid CFB v3 container with 1 FAT sector, 1 Directory sector, and 1 stream sector.
+priv fn build_synthetic_cfb(stream_name: str, stream_data: [u8]) -> Vec<u8> {
+    let out = Vec.filled(512u64 * 4u64, 0u8)
+    // Header magic
+    let magic: Vec<u8> = [0xD0u8, 0xCFu8, 0x11u8, 0xE0u8, 0xA1u8, 0xB1u8, 0x1Au8, 0xE1u8]
+    for i in 0..8u64 {
+        out[i] = magic[i]
+    }
+    // Minor/Major version, byte order, sector shift (9 -> 512), mini shift (6 -> 64)
+    put_u16_le(mut out, 24u64, 0x003Eu16)
+    put_u16_le(mut out, 26u64, 3u16)
+    put_u16_le(mut out, 28u64, 0xFFFEu16)
+    put_u16_le(mut out, 30u64, 9u16)
+    put_u16_le(mut out, 32u64, 6u16)
+    // num_fat_sectors = 1, first_dir_sector = 1, mini_cutoff = 4096
+    put_u32_le(mut out, 44u64, 1u32)
+    put_u32_le(mut out, 48u64, 1u32)
+    put_u32_le(mut out, 56u64, 4096u32)
+    put_u32_le(mut out, 60u64, 0xFFFFFFFEu32) // no minifat
+    put_u32_le(mut out, 64u64, 0u32)
+    put_u32_le(mut out, 68u64, 0xFFFFFFFEu32) // no difat chain
+    put_u32_le(mut out, 72u64, 0u32)
+    // DIFAT[0] = sector 0 (FAT)
+    put_u32_le(mut out, 76u64, 0u32)
+    for i in 1..109u64 {
+        put_u32_le(mut out, 76u64 + i * 4u64, 0xFFFFFFFFu32)
+    }
+
+    // Sector 0 (offset 512): FAT
+    put_u32_le(mut out, 512u64 + 0u64, 0xFFFFFFFDu32) // FATSECT
+    put_u32_le(mut out, 512u64 + 4u64, 0xFFFFFFFEu32) // Directory ENDOFCHAIN
+    put_u32_le(mut out, 512u64 + 8u64, 0xFFFFFFFEu32) // Stream ENDOFCHAIN
+    for i in 3..128u64 {
+        put_u32_le(mut out, 512u64 + i * 4u64, 0xFFFFFFFFu32)
+    }
+
+    // Sector 1 (offset 1024): Directory
+    // Entry 0: Root Entry
+    write_dir_name(mut out, 1024u64, "Root Entry")
+    out[1024u64 + 66u64] = 5u8
+    put_u32_le(mut out, 1024u64 + 68u64, 0xFFFFFFFFu32)
+    put_u32_le(mut out, 1024u64 + 72u64, 0xFFFFFFFFu32)
+    put_u32_le(mut out, 1024u64 + 76u64, 1u32) // child = entry 1
+    put_u32_le(mut out, 1024u64 + 116u64, 0xFFFFFFFEu32)
+    // Entry 1: Stream
+    let e1 = 1024u64 + 128u64
+    write_dir_name(mut out, e1, stream_name)
+    out[e1 + 66u64] = 2u8
+    put_u32_le(mut out, e1 + 68u64, 0xFFFFFFFFu32)
+    put_u32_le(mut out, e1 + 72u64, 0xFFFFFFFFu32)
+    put_u32_le(mut out, e1 + 76u64, 0xFFFFFFFFu32)
+    put_u32_le(mut out, e1 + 116u64, 2u32) // start sector 2
+    // Use size >= 4096? No, when minifat is empty cfb_read_entry reads FAT directly!
+    put_u32_le(mut out, e1 + 120u64, stream_data.len().to_u32())
+
+    // Sector 2 (offset 1536): Stream data
+    let take = if stream_data.len() < 512u64 { stream_data.len() } else { 512u64 }
+    for i in 0..take {
+        out[1536u64 + i] = stream_data[i]
+    }
+    out
+}
+
+priv fn put_u16_le(mut b: Vec<u8>, off: u64, v: u16) {
+    b[off] = (v & 0xFFu16).to_u8()
+    b[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+priv fn put_u32_le(mut b: Vec<u8>, off: u64, v: u32) {
+    b[off] = (v & 0xFFu32).to_u8()
+    b[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    b[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    b[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn write_dir_name(mut b: Vec<u8>, off: u64, name: str) {
+    let n = if name.len() < 31u64 { name.len() } else { 31u64 }
+    for i in 0..n {
+        put_u16_le(mut b, off + i * 2u64, name.byte(i).to_u16())
+    }
+    put_u16_le(mut b, off + n * 2u64, 0u16)
+    put_u16_le(mut b, off + 64u64, ((n + 1u64) * 2u64).to_u16())
+}
+
+test "synthetic CFB v3 read and encrypted doc detection" {
+    let fib = Vec.filled(64u64, 0u8)
+    put_u16_le(mut fib, 0u64, 0xA5ECu16)
+    put_u16_le(mut fib, 2u64, 0x00C1u16)
+    put_u16_le(mut fib, 10u64, 0x0100u16) // fEncrypted
+    let cfb_bytes = build_synthetic_cfb("WordDocument", fib.view_of())
+    let res = try extract(cfb_bytes.view_of(), "application/msword", make_opts("application/msword"))
+    assert res is .Err(autopsy.Error.Encrypted)
+}
+
+test "synthetic encrypted xls FILEPASS detection" {
+    let wb = Vec.filled(16u64, 0u8)
+    // FILEPASS record (0x002F), length 4
+    put_u16_le(mut wb, 0u64, 0x002Fu16)
+    put_u16_le(mut wb, 2u64, 4u16)
+    let cfb_bytes = build_synthetic_cfb("Workbook", wb.view_of())
+    let res = try extract(cfb_bytes.view_of(), "application/vnd.ms-excel", make_opts("application/vnd.ms-excel"))
+    assert res is .Err(autopsy.Error.Encrypted)
+}
+
+test "property fuzz arbitrary bytes never panic" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let buf = random.bytes(600u64)
+    let mimes: Vec<str> = [
+        "application/msword",
+        "application/vnd.ms-excel",
+        "application/vnd.ms-powerpoint",
+        "application/vnd.ms-outlook",
+        "application/x-ole-storage",
+    ]
+    let m = mimes[random.pick(mimes.len())]
+    let res = try extract(buf.view_of(), m, make_opts(m))
+    assert res.is_ok() || res.is_err()
+}
+
+test "tika real corpus DOC files" {
+    provide { std.sys.Host } {
+        let files: Vec<str> = [
+            "test.doc",
+            "testWORD.doc",
+            "testComment.doc",
+            "testWORD_1img.doc",
+            "testWORD_3imgs.doc",
+        ]
+        for name in files.view_of() {
+            let data = read_fixture(name)?
+            let out = extract(data.view_of(), "application/msword", make_opts("application/msword"))?
+            assert out.content.len() > 0u64
+            assert out.pages.len() >= 1u64
+        }
+    }
+}
+
+test "tika real corpus encrypted DOC fails Encrypted" {
+    provide { std.sys.Host } {
+        let data = read_fixture("testWORD_protected_passtika.doc")?
+        let res = try extract(data.view_of(), "application/msword", make_opts("application/msword"))
+        assert res is .Err(autopsy.Error.Encrypted)
+    }
+}
+
+test "tika real corpus XLS files" {
+    provide { std.sys.Host } {
+        let files: Vec<str> = [
+            "testEXCEL.xls",
+            "testEXCEL_5.xls",
+            "testEXCEL_95.xls",
+            "testEXCEL_1img.xls",
+            "testComment.xls",
+        ]
+        for name in files.view_of() {
+            let data = read_fixture(name)?
+            let out = extract(data.view_of(), "application/vnd.ms-excel", make_opts("application/vnd.ms-excel"))?
+            assert out.content.len() > 0u64
+            assert out.pages.len() >= 1u64
+        }
+    }
+}
+
+test "tika real corpus encrypted XLS fails Encrypted" {
+    provide { std.sys.Host } {
+        let data = read_fixture("testEXCEL_protected_passtika.xls")?
+        let res = try extract(data.view_of(), "application/vnd.ms-excel", make_opts("application/vnd.ms-excel"))
+        assert res is .Err(autopsy.Error.Encrypted)
+    }
+}
+
+test "tika real corpus PPT files including embedded images" {
+    provide { std.sys.Host } {
+        let files: Vec<str> = [
+            "testPPT.ppt",
+            "testPPT_2imgs.ppt",
+            "testComment.ppt",
+            "pictures.ppt",
+            "testPPT_autodate.ppt",
+        ]
+        for name in files.view_of() {
+            let data = read_fixture(name)?
+            let out = extract(data.view_of(), "application/vnd.ms-powerpoint", make_opts("application/vnd.ms-powerpoint"))?
+            assert out.content.len() > 0u64
+            assert out.pages.len() >= 1u64
+        }
+        let img_ppt = read_fixture("testPPT_2imgs.ppt")?
+        let img_out = extract(img_ppt.view_of(), "application/vnd.ms-powerpoint", make_opts("application/vnd.ms-powerpoint"))?
+        assert img_out.images.len() >= 1u64
+    }
+}
+
+test "tika real corpus MSG files" {
+    provide { std.sys.Host } {
+        let files: Vec<str> = [
+            "test-outlook.msg",
+            "test-outlook2003.msg",
+            "testMSG.msg",
+            "testMSG_att_doc.msg",
+            "testMSG_nativeBodyRtf.msg",
+        ]
+        for name in files.view_of() {
+            let data = read_fixture(name)?
+            let out = extract(data.view_of(), "application/vnd.ms-outlook", make_opts("application/vnd.ms-outlook"))?
+            assert out.content.len() > 0u64
+        }
+    }
+}
+
+test "tika generic x-ole-storage auto dispatch" {
+    provide { std.sys.Host } {
+        let doc_data = read_fixture("test.doc")?
+        let doc_out = extract(doc_data.view_of(), "application/x-ole-storage", make_opts("application/x-ole-storage"))?
+        assert doc_out.content.len() > 0u64
+
+        let xls_data = read_fixture("testEXCEL.xls")?
+        let xls_out = extract(xls_data.view_of(), "application/x-ole-storage", make_opts("application/x-ole-storage"))?
+        assert xls_out.content.len() > 0u64
+
+        let ppt_data = read_fixture("testPPT.ppt")?
+        let ppt_out = extract(ppt_data.view_of(), "application/x-ole-storage", make_opts("application/x-ole-storage"))?
+        assert ppt_out.content.len() > 0u64
+
+        let msg_data = read_fixture("test-outlook.msg")?
+        let msg_out = extract(msg_data.view_of(), "application/x-ole-storage", make_opts("application/x-ole-storage"))?
+        assert msg_out.content.len() > 0u64
+    }
+}

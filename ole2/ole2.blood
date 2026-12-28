@@ -1,5 +1,309 @@
 namespace autopsy.ole2
 
-pub fn extract(_data: [u8], _mime: str, _opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
-    fail autopsy.Error.UnsupportedFormat
+pub fn extract(data: [u8], mime: str, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    if data.is_empty() {
+        fail autopsy.Error.EmptyInput
+    }
+    if data.len() > opts.limits.max_input_bytes {
+        fail autopsy.Error.TooLarge
+    }
+
+    let cfb = cfb_open(data, opts.limits.max_input_bytes)?
+    let out = match mime {
+        "application/msword" => extract_doc(cfb, opts)?,
+        "application/vnd.ms-excel" => extract_xls(cfb, opts)?,
+        "application/vnd.ms-powerpoint" => extract_ppt(cfb, opts)?,
+        "application/vnd.ms-outlook" => extract_msg(cfb, opts),
+        "application/x-ole-storage" => extract_generic_ole2(cfb, opts)?,
+        _ => extract_generic_ole2(cfb, opts)?,
+    }
+    out
+}
+
+priv fn extract_generic_ole2(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    if cfb_has_root_stream(cfb, "WordDocument") {
+        return extract_doc(cfb, opts)?
+    }
+    if cfb_has_root_stream(cfb, "Workbook") || cfb_has_root_stream(cfb, "Book") {
+        return extract_xls(cfb, opts)?
+    }
+    if cfb_has_root_stream(cfb, "PowerPoint Document") {
+        return extract_ppt(cfb, opts)?
+    }
+    if has_msg_streams(cfb) {
+        return extract_msg(cfb, opts)
+    }
+
+    let meta = read_ole_metadata(cfb, opts.limits.max_output_bytes)
+    let names: Vec<str> = []
+    for entry in cfb.entries.view_of() {
+        if entry.obj_type == 2u8 && entry.name.len() > 0u64 {
+            names.push(entry.name.clone())
+        }
+    }
+    let warning = if names.is_empty() {
+        "Unrecognized OLE2 container with no streams"
+    } else {
+        "Unrecognized OLE2 container; streams: ${std.text.join(names, ", ")}"
+    }
+    autopsy.ParseOutput {
+        metadata: meta,
+        content: "",
+        pages: [],
+        images: [],
+        warnings: [warning],
+    }
+}
+
+priv fn has_msg_streams(cfb: Cfb) -> bool {
+    for entry in cfb.entries.view_of() {
+        if entry.obj_type == 2u8 && entry.name.starts_with("__substg1.0_") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn read_u16_le(b: [u8], off: u64) -> Option<u16> {
+    if off > b.len() || b.len() - off < 2u64 {
+        return .None
+    }
+    let lo = b[off].to_u16()
+    let hi = b[off + 1u64].to_u16()
+    .Some(lo | (hi << 8u16))
+}
+
+pub fn read_u16_be(b: [u8], off: u64) -> Option<u16> {
+    if off > b.len() || b.len() - off < 2u64 {
+        return .None
+    }
+    let hi = b[off].to_u16()
+    let lo = b[off + 1u64].to_u16()
+    .Some((hi << 8u16) | lo)
+}
+
+pub fn read_u32_le(b: [u8], off: u64) -> Option<u32> {
+    if off > b.len() || b.len() - off < 4u64 {
+        return .None
+    }
+    let b0 = b[off].to_u32()
+    let b1 = b[off + 1u64].to_u32()
+    let b2 = b[off + 2u64].to_u32()
+    let b3 = b[off + 3u64].to_u32()
+    .Some(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+}
+
+pub fn read_i32_le(b: [u8], off: u64) -> Option<i32> {
+    if read_u32_le(b, off) is .Some(v) {
+        .Some(v.to_i32())
+    } else {
+        .None
+    }
+}
+
+pub fn read_u64_le(b: [u8], off: u64) -> Option<u64> {
+    if off > b.len() || b.len() - off < 8u64 {
+        return .None
+    }
+    let lo = if read_u32_le(b, off) is .Some(v) { v.to_u64() } else { return .None }
+    let hi = if read_u32_le(b, off + 4u64) is .Some(v) { v.to_u64() } else { return .None }
+    .Some(lo | (hi << 32u64))
+}
+
+pub fn read_f64_le(b: [u8], off: u64) -> Option<f64> {
+    if read_u64_le(b, off) is .Some(bits) {
+        .Some(std.f64.from_bits(bits))
+    } else {
+        .None
+    }
+}
+
+pub fn cp1252_scalar(byte: u8) -> u32 {
+    match byte {
+        0x80u8 => 0x20ACu32,
+        0x82u8 => 0x201Au32,
+        0x83u8 => 0x0192u32,
+        0x84u8 => 0x201Eu32,
+        0x85u8 => 0x2026u32,
+        0x86u8 => 0x2020u32,
+        0x87u8 => 0x2021u32,
+        0x88u8 => 0x02C6u32,
+        0x89u8 => 0x2030u32,
+        0x8Au8 => 0x0160u32,
+        0x8Bu8 => 0x2039u32,
+        0x8Cu8 => 0x0152u32,
+        0x8Eu8 => 0x017Du32,
+        0x91u8 => 0x2018u32,
+        0x92u8 => 0x2019u32,
+        0x93u8 => 0x201Cu32,
+        0x94u8 => 0x201Du32,
+        0x95u8 => 0x2022u32,
+        0x96u8 => 0x2013u32,
+        0x97u8 => 0x2014u32,
+        0x98u8 => 0x02DCu32,
+        0x99u8 => 0x2122u32,
+        0x9Au8 => 0x0161u32,
+        0x9Bu8 => 0x203Au32,
+        0x9Cu8 => 0x0153u32,
+        0x9Eu8 => 0x017Eu32,
+        0x9Fu8 => 0x0178u32,
+        _ => byte.to_u32(),
+    }
+}
+
+pub fn decode_cp1252(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        let _ = out.push_scalar(cp1252_scalar(b))
+    }
+    out.into_str_lossy()
+}
+
+pub fn decode_latin1(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        let _ = out.push_scalar(b.to_u32())
+    }
+    out.into_str_lossy()
+}
+
+pub fn decode_utf16le(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = bytes.len() / 2u64
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let lo = bytes[i * 2u64].to_u32()
+        let hi = bytes[i * 2u64 + 1u64].to_u32()
+        let unit = lo | (hi << 8u32)
+        if unit >= 0xD800u32 && unit <= 0xDBFFu32 && i + 1u64 < n {
+            let lo2 = bytes[(i + 1u64) * 2u64].to_u32()
+            let hi2 = bytes[(i + 1u64) * 2u64 + 1u64].to_u32()
+            let unit2 = lo2 | (hi2 << 8u32)
+            if unit2 >= 0xDC00u32 && unit2 <= 0xDFFFu32 {
+                let cp = 0x10000u32 + (((unit - 0xD800u32) << 10u32) | (unit2 - 0xDC00u32))
+                let _ = out.push_scalar(cp)
+                continue(i + 2u64)
+            }
+            let _ = out.push_scalar(0xFFFDu32)
+            continue(i + 1u64)
+        }
+        if unit >= 0xDC00u32 && unit <= 0xDFFFu32 {
+            let _ = out.push_scalar(0xFFFDu32)
+            continue(i + 1u64)
+        }
+        let _ = out.push_scalar(unit)
+        continue(i + 1u64)
+    }
+    out.into_str_lossy()
+}
+
+pub fn trim_nulls_and_space(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 0u8 {
+            break
+        }
+        out.push_byte(b)
+    }
+    out.into_str_lossy().trim()
+}
+
+/// Convert a Windows FILETIME (100-ns intervals since 1601-01-01T00:00:00Z)
+/// to an ISO-8601 UTC string `YYYY-MM-DDTHH:MM:SSZ`.
+pub fn filetime_to_iso8601(ticks: u64) -> Option<str> {
+    if ticks == 0u64 {
+        return .None
+    }
+    let total_secs = ticks / 10000000u64
+    let epoch_offset = 11644473600u64
+    if total_secs < epoch_offset {
+        return .None
+    }
+    let unix_secs = total_secs - epoch_offset
+    let days = unix_secs / 86400u64
+    let rem = unix_secs % 86400u64
+    let hour = rem / 3600u64
+    let minute = (rem % 3600u64) / 60u64
+    let second = rem % 60u64
+
+    // Howard Hinnant's civil_from_days algorithm (unsigned days >= 0 since 1970-01-01).
+    let z = days + 719468u64
+    let era = z / 146097u64
+    let doe = z - era * 146097u64
+    let yoe = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+    let y_base = yoe + era * 400u64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let day = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let month = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let year = if month <= 2u64 { y_base + 1u64 } else { y_base }
+
+    if year > 9999u64 {
+        return .None
+    }
+    .Some("${pad4(year)}-${pad2(month)}-${pad2(day)}T${pad2(hour)}:${pad2(minute)}:${pad2(second)}Z")
+}
+
+priv fn pad2(v: u64) -> str {
+    if v < 10u64 { "0${v}" } else { "$v" }
+}
+
+priv fn pad4(v: u64) -> str {
+    if v < 10u64 { "000${v}" } else if v < 100u64 { "00${v}" } else if v < 1000u64 { "0${v}" } else { "$v" }
+}
+
+pub fn make_extracted_image(
+    index: u64,
+    page: Option<u64>,
+    format_hint: str,
+    raw: [u8],
+) -> autopsy.ExtractedImage {
+    let probed = image.probe(raw, image.Caps.default())
+    let (fmt, w, h, cs): (str, Option<u32>, Option<u32>, Option<str>) = if probed is .Some(hdr) {
+        let f = match hdr.format {
+            image.Format.Png => "png",
+            image.Format.Jpeg => "jpeg",
+            image.Format.Gif => "gif",
+            image.Format.Webp => "webp",
+            image.Format.Bmp => "bmp",
+            image.Format.Qoi => "qoi",
+            image.Format.Ppm => "ppm",
+        }
+        let colors: Option<str> = match hdr.channels {
+            1u8 => .Some("gray"),
+            2u8 => .Some("gray_alpha"),
+            3u8 => .Some("rgb"),
+            4u8 => .Some("rgba"),
+            _ => .None,
+        }
+        (f, .Some(hdr.w), .Some(hdr.h), colors)
+    } else {
+        (format_hint.clone(), .None, .None, .None)
+    }
+    let bytes: Vec<u8> = []
+    for b in raw {
+        bytes.push(b)
+    }
+    autopsy.ExtractedImage {
+        index: index,
+        page: page,
+        format: fmt,
+        width: w,
+        height: h,
+        colorspace: cs,
+        bits_per_component: .None,
+        is_mask: false,
+        bbox: .None,
+        data: bytes,
+    }
+}
+
+pub fn eq_ascii_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    std.text.lower(a) == std.text.lower(b)
 }

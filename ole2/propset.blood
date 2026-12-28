@@ -1,0 +1,215 @@
+namespace autopsy.ole2
+
+priv const VT_I2: u16 = 0x0002u16
+priv const VT_I4: u16 = 0x0003u16
+priv const VT_LPSTR: u16 = 0x001Eu16
+priv const VT_LPWSTR: u16 = 0x001Fu16
+priv const VT_FILETIME: u16 = 0x0040u16
+
+pub fn read_ole_metadata(cfb: Cfb, max_bytes: u64) -> autopsy.Metadata {
+    let meta = autopsy.Metadata.empty()
+    let cap = if max_bytes < 1048576u64 { max_bytes } else { 1048576u64 }
+    if cfb_read_root_stream(cfb, "\x05SummaryInformation", cap) is .Some(stream) {
+        apply_summary_info(stream.view_of(), mut meta)
+    }
+    if cfb_read_root_stream(cfb, "\x05DocumentSummaryInformation", cap) is .Some(stream) {
+        apply_doc_summary_info(stream.view_of(), mut meta)
+    }
+    meta
+}
+
+priv fn parse_property_set_section(stream: [u8]) -> Option<(u64, u16, Vec<(u32, u64)>)> {
+    if stream.len() < 48u64 {
+        return .None
+    }
+    let bom = read_u16_le(stream, 0u64) ?? 0u16
+    if bom != 0xFFFEu16 {
+        return .None
+    }
+    let set_off = (read_u32_le(stream, 44u64) ?? 0u32).to_u64()
+    if set_off > stream.len() || stream.len() - set_off < 8u64 {
+        return .None
+    }
+    let raw_count = (read_u32_le(stream, set_off + 4u64) ?? 0u32).to_u64()
+    let count = if raw_count > 1024u64 { 1024u64 } else { raw_count }
+    let props: Vec<(u32, u64)> = []
+    let code_page = 1252u16
+
+    for i in 0..count {
+        let entry_off = set_off + 8u64 + i * 8u64
+        if entry_off > stream.len() || stream.len() - entry_off < 8u64 {
+            break
+        }
+        let pid = read_u32_le(stream, entry_off) ?? 0u32
+        let rel_off = (read_u32_le(stream, entry_off + 4u64) ?? 0u32).to_u64()
+        let prop_off = if rel_off <= stream.len() - set_off {
+            set_off + rel_off
+        } else {
+            continue
+        }
+        if pid == 1u32 {
+            let vt = read_u16_le(stream, prop_off) ?? 0u16
+            if vt == VT_I2 {
+                code_page = read_u16_le(stream, prop_off + 4u64) ?? 1252u16
+            } else if vt == VT_I4 {
+                let cp32 = read_u32_le(stream, prop_off + 4u64) ?? 1252u32
+                code_page = cp32.to_u16()
+            }
+        }
+        props.push((pid, prop_off))
+    }
+    .Some((set_off, code_page, props))
+}
+
+priv fn read_prop_string(stream: [u8], at: u64, code_page: u16) -> Option<str> {
+    if at > stream.len() || stream.len() - at < 8u64 {
+        return .None
+    }
+    let vt = read_u16_le(stream, at) ?? 0u16
+    let body = at + 4u64
+    if vt == VT_LPSTR {
+        let len = (read_u32_le(stream, body) ?? 0u32).to_u64()
+        let start = body + 4u64
+        if start > stream.len() || len > stream.len() - start {
+            return .None
+        }
+        let raw = stream[start..start + len]
+        let text = if code_page == 1200u16 {
+            decode_utf16le(raw)
+        } else if code_page == 65001u16 {
+            std.text.from_utf8_lossy(raw)
+        } else {
+            decode_cp1252(raw)
+        }
+        let cleaned = trim_nulls_and_space(text)
+        if cleaned.is_empty() { .None } else { .Some(cleaned) }
+    } else if vt == VT_LPWSTR {
+        let chars = (read_u32_le(stream, body) ?? 0u32).to_u64()
+        let byte_len = chars * 2u64
+        let start = body + 4u64
+        if start > stream.len() || byte_len > stream.len() - start {
+            return .None
+        }
+        let cleaned = trim_nulls_and_space(decode_utf16le(stream[start..start + byte_len]))
+        if cleaned.is_empty() { .None } else { .Some(cleaned) }
+    } else {
+        .None
+    }
+}
+
+priv fn read_prop_u64(stream: [u8], at: u64) -> Option<u64> {
+    if at > stream.len() || stream.len() - at < 8u64 {
+        return .None
+    }
+    let vt = read_u16_le(stream, at) ?? 0u16
+    if vt == VT_I4 {
+        let v = read_i32_le(stream, at + 4u64) ?? 0i32
+        if v >= 0i32 { .Some(v.to_u64()) } else { .None }
+    } else if vt == VT_I2 {
+        let v = read_u16_le(stream, at + 4u64) ?? 0u16
+        .Some(v.to_u64())
+    } else {
+        .None
+    }
+}
+
+priv fn read_prop_filetime(stream: [u8], at: u64) -> Option<str> {
+    if at > stream.len() || stream.len() - at < 12u64 {
+        return .None
+    }
+    let vt = read_u16_le(stream, at) ?? 0u16
+    if vt != VT_FILETIME {
+        return .None
+    }
+    let ticks = read_u64_le(stream, at + 4u64) ?? 0u64
+    filetime_to_iso8601(ticks)
+}
+
+pub fn apply_summary_info(stream: [u8], mut meta: autopsy.Metadata) {
+    let .Some((_set_off, code_page, props)) = parse_property_set_section(stream) else {
+        return
+    }
+    for pair in props.view_of() {
+        let (pid, at) = pair
+        match pid {
+            2u32 => {
+                if read_prop_string(stream, at, code_page) is .Some(v) {
+                    meta.title = .Some(v)
+                }
+            },
+            3u32 => {
+                if read_prop_string(stream, at, code_page) is .Some(v) {
+                    meta.subject = .Some(v)
+                }
+            },
+            4u32 => {
+                if read_prop_string(stream, at, code_page) is .Some(v) {
+                    meta.author = .Some(v)
+                }
+            },
+            5u32 => {
+                if read_prop_string(stream, at, code_page) is .Some(v) {
+                    meta.add_extra("keywords", v)
+                }
+            },
+            6u32 => {
+                if read_prop_string(stream, at, code_page) is .Some(v) {
+                    meta.add_extra("comments", v)
+                }
+            },
+            8u32 => {
+                if read_prop_string(stream, at, code_page) is .Some(v) {
+                    meta.add_extra("last_author", v)
+                }
+            },
+            12u32 => {
+                if read_prop_filetime(stream, at) is .Some(v) {
+                    meta.created = .Some(v)
+                }
+            },
+            13u32 => {
+                if read_prop_filetime(stream, at) is .Some(v) {
+                    meta.modified = .Some(v)
+                }
+            },
+            14u32 => {
+                if read_prop_u64(stream, at) is .Some(v) {
+                    meta.page_count = .Some(v)
+                }
+            },
+            18u32 => {
+                if read_prop_string(stream, at, code_page) is .Some(v) {
+                    meta.producer = .Some(v)
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+pub fn apply_doc_summary_info(stream: [u8], mut meta: autopsy.Metadata) {
+    let .Some((_set_off, code_page, props)) = parse_property_set_section(stream) else {
+        return
+    }
+    for pair in props.view_of() {
+        let (pid, at) = pair
+        match pid {
+            2u32 => {
+                if read_prop_string(stream, at, code_page) is .Some(v) {
+                    meta.add_extra("category", v)
+                }
+            },
+            14u32 => {
+                if read_prop_string(stream, at, code_page) is .Some(v) {
+                    meta.add_extra("manager", v)
+                }
+            },
+            15u32 => {
+                if read_prop_string(stream, at, code_page) is .Some(v) {
+                    meta.add_extra("company", v)
+                }
+            },
+            _ => (),
+        }
+    }
+}
