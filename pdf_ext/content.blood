@@ -1,0 +1,857 @@
+namespace autopsy.pdf_ext
+
+@derive(Copy, Eq, Show)
+pub struct TextState {
+    pub font_size: f64
+    pub char_space: f64
+    pub word_space: f64
+    pub h_scale: f64
+    pub leading: f64
+    pub rise: f64
+}
+
+pub fn TextState.default() -> TextState {
+    TextState {
+        font_size: 12.0,
+        char_space: 0.0,
+        word_space: 0.0,
+        h_scale: 100.0,
+        leading: 0.0,
+        rise: 0.0,
+    }
+}
+
+pub struct GraphicsState {
+    pub ctm: Matrix
+    pub text: TextState
+    pub font_name: str
+}
+
+pub fn GraphicsState.default() -> GraphicsState {
+    GraphicsState {
+        ctm: Matrix.identity(),
+        text: TextState.default(),
+        font_name: "",
+    }
+}
+
+pub fn GraphicsState.clone_gs(g: GraphicsState) -> GraphicsState {
+    GraphicsState {
+        ctm: g.ctm,
+        text: g.text,
+        font_name: g.font_name.clone(),
+    }
+}
+
+pub struct TextFragment {
+    pub x: f64
+    pub y: f64
+    pub end_x: f64
+    pub font_size: f64
+    pub text: str
+}
+
+@derive(Eq, Show)
+priv enum Tok {
+    Num(f64)
+    Name(str)
+    Str(Vec<u8>)
+    Arr(Vec<Tok>)
+    Op(str)
+    Skip
+    Eof
+}
+
+priv fn cs_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0Cu8 || b == 0u8
+}
+
+priv fn cs_is_delim(b: u8) -> bool {
+    b == '(' || b == ')' || b == '<' || b == '>' || b == '[' || b == ']' || b == '{' || b == '}' || b == '/' || b == '%'
+}
+
+priv fn cs_hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else { .None }
+}
+
+priv fn parse_pdf_name(src: [u8], mut pos: u64) -> str {
+    let n = src.len()
+    let out = std.bytes.Bytes.new()
+    while pos < n && !cs_is_ws(src[pos]) && !cs_is_delim(src[pos]) {
+        let b = src[pos]
+        pos += 1u64
+        if b == '#' && pos + 1u64 < n {
+            if cs_hex_val(src[pos]) is .Some(hi) && cs_hex_val(src[pos + 1u64]) is .Some(lo) {
+                out.push_byte((hi << 4u8) | lo)
+                pos += 2u64
+                continue
+            }
+        }
+        out.push_byte(b)
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn parse_literal_string(src: [u8], mut pos: u64) -> Vec<u8> {
+    let n = src.len()
+    let out: Vec<u8> = []
+    let depth: u64 = 1u64
+    while pos < n && depth > 0u64 {
+        let b = src[pos]
+        pos += 1u64
+        if b == '\\' {
+            if pos >= n { break }
+            let esc = src[pos]
+            pos += 1u64
+            match esc {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'b' => out.push(8u8),
+                'f' => out.push(12u8),
+                '(' => out.push('('),
+                ')' => out.push(')'),
+                '\\' => out.push('\\'),
+                '\r' => {
+                    if pos < n && src[pos] == '\n' { pos += 1u64 }
+                },
+                '\n' => {},
+                c if c >= '0' && c <= '7' => {
+                    let val: u32 = (c - '0').to_u32()
+                    let count: u64 = 1u64
+                    while count < 3u64 && pos < n && src[pos] >= '0' && src[pos] <= '7' {
+                        val = val * 8u32 + (src[pos] - '0').to_u32()
+                        pos += 1u64
+                        count += 1u64
+                    }
+                    out.push((val & 0xFFu32).to_u8())
+                },
+                other => out.push(other),
+            }
+        } else if b == '(' {
+            depth += 1u64
+            out.push('(')
+        } else if b == ')' {
+            depth -= 1u64
+            if depth > 0u64 { out.push(')') }
+        } else if b == '\r' {
+            if pos < n && src[pos] == '\n' { pos += 1u64 }
+            out.push('\n')
+        } else {
+            out.push(b)
+        }
+    }
+    out
+}
+
+priv fn parse_hex_string(src: [u8], mut pos: u64) -> Vec<u8> {
+    let n = src.len()
+    let out: Vec<u8> = []
+    let have_hi = false
+    let hi: u8 = 0u8
+    while pos < n {
+        let b = src[pos]
+        pos += 1u64
+        if b == '>' { break }
+        if cs_is_ws(b) { continue }
+        let .Some(v) = cs_hex_val(b) else { continue }
+        if !have_hi {
+            hi = v
+            have_hi = true
+        } else {
+            out.push((hi << 4u8) | v)
+            have_hi = false
+        }
+    }
+    if have_hi {
+        out.push(hi << 4u8)
+    }
+    out
+}
+
+priv fn skip_dict(src: [u8], mut pos: u64) {
+    let n = src.len()
+    let depth: u64 = 1u64
+    while pos < n && depth > 0u64 {
+        let b = src[pos]
+        if b == '<' && pos + 1u64 < n && src[pos + 1u64] == '<' {
+            depth += 1u64
+            pos += 2u64
+        } else if b == '>' && pos + 1u64 < n && src[pos + 1u64] == '>' {
+            depth -= 1u64
+            pos += 2u64
+        } else if b == '(' {
+            pos += 1u64
+            let _ = parse_literal_string(src, mut pos)
+        } else if b == '%' {
+            while pos < n && src[pos] != '\n' && src[pos] != '\r' { pos += 1u64 }
+        } else {
+            pos += 1u64
+        }
+    }
+}
+
+/// Safely advance past inline image data after `BI ... ID`.
+priv fn skip_inline_image(src: [u8], mut pos: u64) {
+    let n = src.len()
+    // First find `ID` token followed by a single whitespace byte.
+    while pos + 2u64 <= n {
+        if src[pos] == 'I' && src[pos + 1u64] == 'D' {
+            let prev_ok = pos == 0u64 || cs_is_ws(src[pos - 1u64]) || cs_is_delim(src[pos - 1u64])
+            let next_ok = pos + 2u64 >= n || cs_is_ws(src[pos + 2u64])
+            if prev_ok && next_ok {
+                pos += 2u64
+                if pos < n && cs_is_ws(src[pos]) {
+                    if src[pos] == '\r' && pos + 1u64 < n && src[pos + 1u64] == '\n' {
+                        pos += 2u64
+                    } else {
+                        pos += 1u64
+                    }
+                }
+                break
+            }
+        }
+        pos += 1u64
+    }
+    // Now scan for `EI` bounded by whitespace/delimiters.
+    while pos + 2u64 <= n {
+        if src[pos] == 'E' && src[pos + 1u64] == 'I' {
+            let prev_ok = pos == 0u64 || cs_is_ws(src[pos - 1u64])
+            let next_ok = pos + 2u64 >= n || cs_is_ws(src[pos + 2u64]) || cs_is_delim(src[pos + 2u64])
+            if prev_ok && next_ok {
+                pos += 2u64
+                return
+            }
+        }
+        pos += 1u64
+    }
+    pos = n
+}
+
+priv fn next_tok(src: [u8], mut pos: u64, arr_depth: u64) -> Tok {
+    let n = src.len()
+    loop {
+        while pos < n && cs_is_ws(src[pos]) {
+            pos += 1u64
+        }
+        if pos >= n { return .Eof }
+        let b = src[pos]
+        if b == '%' {
+            while pos < n && src[pos] != '\n' && src[pos] != '\r' {
+                pos += 1u64
+            }
+            continue
+        }
+        if b == '/' {
+            pos += 1u64
+            return .Name(parse_pdf_name(src, mut pos))
+        }
+        if b == '(' {
+            pos += 1u64
+            return .Str(parse_literal_string(src, mut pos))
+        }
+        if b == '<' {
+            if pos + 1u64 < n && src[pos + 1u64] == '<' {
+                pos += 2u64
+                skip_dict(src, mut pos)
+                return .Skip
+            }
+            pos += 1u64
+            return .Str(parse_hex_string(src, mut pos))
+        }
+        if b == '[' {
+            pos += 1u64
+            if arr_depth >= 8u64 {
+                return .Skip
+            }
+            let elems: Vec<Tok> = []
+            loop {
+                let t = next_tok(src, mut pos, arr_depth + 1u64)
+                match t {
+                    .Eof => break,
+                    .Op(op) if op == "]" => break,
+                    .Skip => {},
+                    other => elems.push(other),
+                }
+                if elems.len() > 4096u64 { break }
+            }
+            return .Arr(elems)
+        }
+        if b == ']' {
+            pos += 1u64
+            return .Op("]")
+        }
+        if b == '>' {
+            pos += 1u64
+            continue
+        }
+        if b == '{' || b == '}' {
+            pos += 1u64
+            continue
+        }
+        let start = pos
+        while pos < n && !cs_is_ws(src[pos]) && !cs_is_delim(src[pos]) {
+            pos += 1u64
+        }
+        if pos == start {
+            pos += 1u64
+            continue
+        }
+        let word = (try std.text.from_utf8_slice(src[start..pos])).ok() ?? ""
+        if word.is_empty() { continue }
+        let c0 = word.byte(0u64)
+        if (c0 >= '0' && c0 <= '9') || c0 == '+' || c0 == '-' || c0 == '.' {
+            if (try std.num.parse_f64(word)) is .Ok(v) {
+                return .Num(v)
+            }
+        }
+        return .Op(word)
+    }
+}
+
+priv fn estimate_advance(font: FontInfo, raw: [u8], ts: TextState) -> f64 {
+    let w_sum: f64 = 0.0
+    if font.is_cid {
+        let count = (raw.len() / 2u64).to_f64()
+        w_sum = count * font.default_width
+    } else {
+        for i in 0u64..raw.len() {
+            let b = raw[i].to_u32()
+            let w = font.widths.lookup(b) ?? font.default_width
+            w_sum += w + ts.char_space * (if ts.font_size != 0.0 { 1000.0 / ts.font_size } else { 0.0 })
+            if raw[i] == ' ' {
+                w_sum += ts.word_space * (if ts.font_size != 0.0 { 1000.0 / ts.font_size } else { 0.0 })
+            }
+        }
+    }
+    let scale_x = ts.h_scale / 100.0
+    (w_sum / 1000.0) * ts.font_size * scale_x
+}
+
+priv fn abs_f64(v: f64) -> f64 {
+    if v < 0.0 { -v } else { v }
+}
+
+priv fn lookup_resource_dict(data: [u8], mut doc: pdf.Doc, res_opt: Option<pdf.ObjId>, key: [u8]) -> Option<pdf.ObjId> {
+    let .Some(rid) = res_opt else { return .None }
+    let res_resolved = match try pdf.resolve_obj(data, mut doc, rid) { .Ok(v) => v, .Err(_) => return .None }
+    let .Some(sub_ref) = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), res_resolved, key) else { return .None }
+    let sub_id = match try pdf.resolve_obj(data, mut doc, sub_ref) { .Ok(v) => v, .Err(_) => return .None }
+    .Some(sub_id)
+}
+
+priv fn get_or_load_font(
+    data: [u8],
+    mut doc: pdf.Doc,
+    res_opt: Option<pdf.ObjId>,
+    font_name: str,
+    mut cache: Map<str, FontInfo>,
+    stream_limit: u64,
+    mut warned_fonts: Set<str>,
+    mut warnings: Vec<str>,
+    page_num: u64,
+) -> FontInfo {
+    if font_name.is_empty() { return FontInfo.fallback() }
+    if cache.lookup(font_name) is .Some(fi) { return fi }
+
+    let .Some(fonts_dict) = lookup_resource_dict(data, mut doc, res_opt, "Font") else {
+        return FontInfo.fallback()
+    }
+    let .Some(fref) = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), fonts_dict, font_name) else {
+        return FontInfo.fallback()
+    }
+    let fi = load_font_info(data, mut doc, fref, stream_limit)
+    if fi.missing_unicode_warn && !warned_fonts.contains(font_name) {
+        warned_fonts.insert(font_name.clone())
+        warnings.push("page $page_num: font /$font_name lacks /ToUnicode; best-effort decoding used")
+    }
+    cache.insert(font_name.clone(), fi.clone())
+    fi
+}
+
+priv fn parse_matrix_array(data: [u8], mut doc: pdf.Doc, arr_id: pdf.ObjId) -> Option<Matrix> {
+    let resolved = match try pdf.resolve_obj(data, mut doc, arr_id) { .Ok(v) => v, .Err(_) => return .None }
+    let .Array { start, len } = pdf.arena_get(doc.arena, resolved) else { return .None }
+    if len < 6u32 { return .None }
+    let s = start.to_u64()
+    let raw_items = doc.arena.items()
+    if s + 6u64 > raw_items.len() { return .None }
+    let items = raw_items[s..s + 6u64].to_vec()
+    let .Some(a) = obj_to_f64(data, doc, match try pdf.resolve_obj(data, mut doc, items[0u64]) { .Ok(v) => v, .Err(_) => return .None }) else { return .None }
+    let .Some(b) = obj_to_f64(data, doc, match try pdf.resolve_obj(data, mut doc, items[1u64]) { .Ok(v) => v, .Err(_) => return .None }) else { return .None }
+    let .Some(c) = obj_to_f64(data, doc, match try pdf.resolve_obj(data, mut doc, items[2u64]) { .Ok(v) => v, .Err(_) => return .None }) else { return .None }
+    let .Some(d) = obj_to_f64(data, doc, match try pdf.resolve_obj(data, mut doc, items[3u64]) { .Ok(v) => v, .Err(_) => return .None }) else { return .None }
+    let .Some(e) = obj_to_f64(data, doc, match try pdf.resolve_obj(data, mut doc, items[4u64]) { .Ok(v) => v, .Err(_) => return .None }) else { return .None }
+    let .Some(f) = obj_to_f64(data, doc, match try pdf.resolve_obj(data, mut doc, items[5u64]) { .Ok(v) => v, .Err(_) => return .None }) else { return .None }
+    .Some(Matrix { a, b, c, d, e, f })
+}
+
+/// Concatenate a page's `/Contents` stream (or array of streams) into a single buffer.
+pub fn collect_page_contents(
+    data: [u8],
+    mut doc: pdf.Doc,
+    page_dict: pdf.ObjId,
+    limit: u64,
+) -> Vec<u8> fails { autopsy.Error } {
+    let os = doc.objstm_pool.view_of()
+    let .Some(cref) = pdf.dict_get(data, doc.arena, os, page_dict, "Contents") else {
+        return []
+    }
+    let cid = pdf.resolve_obj(data, mut doc, cref) catch { e => fail map_pdf_err(e) }
+    let out = std.bytes.Bytes.new()
+
+    match pdf.arena_get(doc.arena, cid) {
+        .Stream { dict, data_src, data_start, data_len } => {
+            let raw = stream_raw_bytes(data, doc.arena.pool(), doc.objstm_pool.view_of(), data_src, data_start, data_len)
+            let dec = decode_stream(data, doc, dict, raw, limit)?
+            out.push_bytes(dec.view_of())
+        },
+        .Array { start, len } => {
+            let s = start.to_u64()
+            let n = len.to_u64()
+            let raw_items = doc.arena.items()
+            let items: Vec<pdf.ObjId> = if s <= raw_items.len() && n <= raw_items.len() - s {
+                raw_items[s..s + n].to_vec()
+            } else {
+                []
+            }
+            for item_id in items.view_of() {
+                let sid = match try pdf.resolve_obj(data, mut doc, item_id) { .Ok(v) => v, .Err(_) => continue }
+                if pdf.arena_get(doc.arena, sid) is .Stream { dict, data_src, data_start, data_len } {
+                    let raw = stream_raw_bytes(data, doc.arena.pool(), doc.objstm_pool.view_of(), data_src, data_start, data_len)
+                    let rem = if out.len() < limit { limit - out.len() } else { 0u64 }
+                    if rem == 0u64 { fail autopsy.Error.LimitExceeded }
+                    let dec = match try decode_stream(data, doc, dict, raw, rem) { .Ok(v) => v, .Err(_) => continue }
+                    out.push_bytes(dec.view_of())
+                    out.push_byte('\n')
+                }
+            }
+        },
+        _ => {},
+    }
+    out.into_vec()
+}
+
+/// Interpret a PDF content stream (recursing into Form XObjects up to depth 16).
+pub fn interpret_content_stream(
+    data: [u8],
+    mut doc: pdf.Doc,
+    stream_bytes: [u8],
+    res_opt: Option<pdf.ObjId>,
+    init_gs: GraphicsState,
+    page_num: u64,
+    opts: autopsy.Options,
+    mut frags: Vec<TextFragment>,
+    mut images: Vec<autopsy.ExtractedImage>,
+    mut warnings: Vec<str>,
+    mut img_stats: PageImageStats,
+    mut form_visited: Set<u32>,
+    form_depth: u64,
+) {
+    let gs = init_gs.clone_gs()
+    let stack: Vec<GraphicsState> = []
+    let tm = Matrix.identity()
+    let tlm = Matrix.identity()
+    let font_cache: Map<str, FontInfo> = Map.new()
+    let warned_fonts: Set<str> = Set.new()
+    let active_font = FontInfo.fallback()
+
+    let operands: Vec<Tok> = []
+    let pos: u64 = 0u64
+    let ops_count: u64 = 0u64
+    let max_ops: u64 = 500_000u64
+
+    loop {
+        if ops_count >= max_ops {
+            warnings.push("page $page_num: content stream operator limit reached")
+            break
+        }
+        let tok = next_tok(stream_bytes, mut pos, 0u64)
+        match tok {
+            .Eof => break,
+            .Skip => {},
+            .Num(_) | .Name(_) | .Str(_) | .Arr(_) => {
+                if operands.len() < 64u64 {
+                    operands.push(tok)
+                }
+            },
+            .Op(op) => {
+                ops_count += 1u64
+                if op == "BI" {
+                    skip_inline_image(stream_bytes, mut pos)
+                    operands.clear()
+                    continue
+                }
+                match op {
+                    "q" => {
+                        if stack.len() < 64u64 {
+                            stack.push(gs.clone_gs())
+                        }
+                    },
+                    "Q" => {
+                        if (try stack.pop()) is .Ok(prev) {
+                            gs = move prev
+                            active_font = get_or_load_font(
+                                data, mut doc, res_opt, gs.font_name, mut font_cache,
+                                opts.limits.max_output_bytes, mut warned_fonts, mut warnings, page_num,
+                            )
+                        }
+                    },
+                    "cm" => {
+                        if operands.len() >= 6u64 {
+                            let n = operands.len()
+                            if operands[n - 6u64] is .Num(a)
+                                && operands[n - 5u64] is .Num(b)
+                                && operands[n - 4u64] is .Num(c)
+                                && operands[n - 3u64] is .Num(d)
+                                && operands[n - 2u64] is .Num(e)
+                                && operands[n - 1u64] is .Num(f)
+                            {
+                                let m = Matrix { a, b, c, d, e, f }
+                                gs.ctm = Matrix.mul(m, gs.ctm)
+                            }
+                        }
+                    },
+                    "BT" => {
+                        tm = Matrix.identity()
+                        tlm = Matrix.identity()
+                    },
+                    "ET" => {},
+                    "Tf" => {
+                        if operands.len() >= 2u64 {
+                            let n = operands.len()
+                            if operands[n - 2u64] is .Name(fname) && operands[n - 1u64] is .Num(fsize) {
+                                gs.font_name = fname.clone()
+                                gs.text.font_size = if fsize != 0.0 { fsize } else { 12.0 }
+                                active_font = get_or_load_font(
+                                    data, mut doc, res_opt, gs.font_name, mut font_cache,
+                                    opts.limits.max_output_bytes, mut warned_fonts, mut warnings, page_num,
+                                )
+                            }
+                        }
+                    },
+                    "TL" => {
+                        if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Num(v) {
+                            gs.text.leading = v
+                        }
+                    },
+                    "Tc" => {
+                        if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Num(v) {
+                            gs.text.char_space = v
+                        }
+                    },
+                    "Tw" => {
+                        if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Num(v) {
+                            gs.text.word_space = v
+                        }
+                    },
+                    "Tz" => {
+                        if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Num(v) {
+                            gs.text.h_scale = if v > 0.0 { v } else { 100.0 }
+                        }
+                    },
+                    "Ts" => {
+                        if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Num(v) {
+                            gs.text.rise = v
+                        }
+                    },
+                    "Tm" => {
+                        if operands.len() >= 6u64 {
+                            let n = operands.len()
+                            if operands[n - 6u64] is .Num(a)
+                                && operands[n - 5u64] is .Num(b)
+                                && operands[n - 4u64] is .Num(c)
+                                && operands[n - 3u64] is .Num(d)
+                                && operands[n - 2u64] is .Num(e)
+                                && operands[n - 1u64] is .Num(f)
+                            {
+                                let m = Matrix { a, b, c, d, e, f }
+                                tm = m
+                                tlm = m
+                            }
+                        }
+                    },
+                    "Td" => {
+                        if operands.len() >= 2u64 {
+                            let n = operands.len()
+                            if operands[n - 2u64] is .Num(tx) && operands[n - 1u64] is .Num(ty) {
+                                let m = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: tx, f: ty }
+                                tlm = Matrix.mul(m, tlm)
+                                tm = tlm
+                            }
+                        }
+                    },
+                    "TD" => {
+                        if operands.len() >= 2u64 {
+                            let n = operands.len()
+                            if operands[n - 2u64] is .Num(tx) && operands[n - 1u64] is .Num(ty) {
+                                gs.text.leading = -ty
+                                let m = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: tx, f: ty }
+                                tlm = Matrix.mul(m, tlm)
+                                tm = tlm
+                            }
+                        }
+                    },
+                    "T*" => {
+                        let m = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: -gs.text.leading }
+                        tlm = Matrix.mul(m, tlm)
+                        tm = tlm
+                    },
+                    "Tj" => {
+                        if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Str(raw) {
+                            emit_text_frag(active_font, raw.view_of(), gs, mut tm, mut frags)
+                        }
+                    },
+                    "'" => {
+                        let m = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: -gs.text.leading }
+                        tlm = Matrix.mul(m, tlm)
+                        tm = tlm
+                        if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Str(raw) {
+                            emit_text_frag(active_font, raw.view_of(), gs, mut tm, mut frags)
+                        }
+                    },
+                    "\"" => {
+                        if operands.len() >= 3u64 {
+                            let n = operands.len()
+                            if operands[n - 3u64] is .Num(aw) { gs.text.word_space = aw }
+                            if operands[n - 2u64] is .Num(ac) { gs.text.char_space = ac }
+                            let m = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: -gs.text.leading }
+                            tlm = Matrix.mul(m, tlm)
+                            tm = tlm
+                            if operands[n - 1u64] is .Str(raw) {
+                                emit_text_frag(active_font, raw.view_of(), gs, mut tm, mut frags)
+                            }
+                        }
+                    },
+                    "TJ" => {
+                        if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Arr(elems) {
+                            emit_tj_array(active_font, elems.view_of(), gs, mut tm, mut frags)
+                        }
+                    },
+                    "Do" => {
+                        if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Name(xname) {
+                            handle_do_xobject(
+                                data, mut doc, res_opt, xname, gs, page_num, opts,
+                                mut frags, mut images, mut warnings, mut img_stats,
+                                mut form_visited, form_depth,
+                            )
+                        }
+                    },
+                    _ => {},
+                }
+                operands.clear()
+            },
+        }
+    }
+}
+
+priv fn emit_text_frag(
+    font: FontInfo,
+    raw: [u8],
+    gs: GraphicsState,
+    mut tm: Matrix,
+    mut frags: Vec<TextFragment>,
+) {
+    let text = decode_text_bytes(font, raw)
+    let eff = Matrix.mul(tm, gs.ctm)
+    let (x, y) = Matrix.apply(eff, 0.0, gs.text.rise)
+    let adv = estimate_advance(font, raw, gs.text)
+    let (ex, _) = Matrix.apply(eff, adv, gs.text.rise)
+    let scale_y = abs_f64(eff.d)
+    let eff_fs = if scale_y > 0.0 { abs_f64(gs.text.font_size) * scale_y } else { abs_f64(gs.text.font_size) }
+    let fs = if eff_fs > 1.0 { eff_fs } else { 12.0 }
+
+    if !text.is_empty() {
+        frags.push(TextFragment { x, y, end_x: ex, font_size: fs, text })
+    }
+    let shift = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: adv, f: 0.0 }
+    tm = Matrix.mul(shift, tm)
+}
+
+priv fn emit_tj_array(
+    font: FontInfo,
+    elems: [Tok],
+    gs: GraphicsState,
+    mut tm: Matrix,
+    mut frags: Vec<TextFragment>,
+) {
+    let out = std.bytes.Bytes.new()
+    let eff_start = Matrix.mul(tm, gs.ctm)
+    let (start_x, start_y) = Matrix.apply(eff_start, 0.0, gs.text.rise)
+    let scale_y = abs_f64(eff_start.d)
+    let eff_fs = if scale_y > 0.0 { abs_f64(gs.text.font_size) * scale_y } else { abs_f64(gs.text.font_size) }
+    let fs = if eff_fs > 1.0 { eff_fs } else { 12.0 }
+
+    for el in elems {
+        match el {
+            .Str(raw) => {
+                let s = decode_text_bytes(font, raw.view_of())
+                out.push_str(s)
+                let adv = estimate_advance(font, raw.view_of(), gs.text)
+                let shift = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: adv, f: 0.0 }
+                tm = Matrix.mul(shift, tm)
+            },
+            .Num(adj) => {
+                // Negative adjustment shifts right; large negative values represent word spaces.
+                let tx = -(adj / 1000.0) * gs.text.font_size * (gs.text.h_scale / 100.0)
+                if adj < -180.0 && out.len() > 0u64 {
+                    let last = out.view_of()[out.len() - 1u64]
+                    if last != ' ' && last != '\t' && last != '\n' {
+                        out.push_byte(' ')
+                    }
+                }
+                let shift = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: tx, f: 0.0 }
+                tm = Matrix.mul(shift, tm)
+            },
+            _ => {},
+        }
+    }
+    let text = (try out.to_str()).ok() ?? ""
+    if !text.is_empty() {
+        let eff_end = Matrix.mul(tm, gs.ctm)
+        let (end_x, _) = Matrix.apply(eff_end, 0.0, gs.text.rise)
+        frags.push(TextFragment { x: start_x, y: start_y, end_x, font_size: fs, text })
+    }
+}
+
+priv fn handle_do_xobject(
+    data: [u8],
+    mut doc: pdf.Doc,
+    res_opt: Option<pdf.ObjId>,
+    xname: str,
+    gs: GraphicsState,
+    page_num: u64,
+    opts: autopsy.Options,
+    mut frags: Vec<TextFragment>,
+    mut images: Vec<autopsy.ExtractedImage>,
+    mut warnings: Vec<str>,
+    mut img_stats: PageImageStats,
+    mut form_visited: Set<u32>,
+    form_depth: u64,
+) {
+    let .Some(xobj_dict) = lookup_resource_dict(data, mut doc, res_opt, "XObject") else { return }
+    let .Some(xref_id) = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), xobj_dict, xname) else { return }
+
+    // Track object number for Form recursion cycle guard.
+    let obj_num_opt: Option<u32> = match pdf.arena_get(doc.arena, xref_id) {
+        .Ref { num, .. } => .Some(num),
+        _ => .None,
+    }
+    let xid = match try pdf.resolve_obj(data, mut doc, xref_id) { .Ok(v) => v, .Err(_) => return }
+    let .Stream { dict, data_src, data_start, data_len } = pdf.arena_get(doc.arena, xid) else { return }
+
+    let subtype = match pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict, "Subtype") {
+        .Some(sid) => obj_name_str(data, doc, (try pdf.resolve_obj(data, mut doc, sid)).ok() ?? sid) ?? "",
+        .None => "",
+    }
+
+    if subtype == "Image" {
+        extract_image_xobject(
+            data, mut doc, dict, data_src, data_start, data_len,
+            gs.ctm, page_num, opts, mut images, mut warnings, mut img_stats,
+        )
+        return
+    }
+
+    if subtype == "Form" {
+        if form_depth >= 16u64 {
+            warnings.push("page $page_num: skipped nested Form XObject beyond depth 16")
+            return
+        }
+        if obj_num_opt is .Some(onum) {
+            if form_visited.contains(onum) {
+                warnings.push("page $page_num: skipped cyclic Form XObject /$xname")
+                return
+            }
+            form_visited.insert(onum)
+        }
+        let form_gs = gs.clone_gs()
+        if pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict, "Matrix") is .Some(mid) {
+            if parse_matrix_array(data, mut doc, mid) is .Some(fm) {
+                form_gs.ctm = Matrix.mul(fm, form_gs.ctm)
+            }
+        }
+        let form_res: Option<pdf.ObjId> = match pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict, "Resources") {
+            .Some(rid) => .Some(rid),
+            .None => res_opt,
+        }
+        let raw = stream_raw_bytes(data, doc.arena.pool(), doc.objstm_pool.view_of(), data_src, data_start, data_len)
+        let form_cap = std.num.min<u64>(opts.limits.max_output_bytes, 4_194_304u64)
+        if (try decode_stream(data, doc, dict, raw, form_cap)) is .Ok(dec) {
+            interpret_content_stream(
+                data, mut doc, dec.view_of(), form_res, form_gs,
+                page_num, opts, mut frags, mut images, mut warnings, mut img_stats,
+                mut form_visited, form_depth + 1u64,
+            )
+        }
+        if obj_num_opt is .Some(onum) {
+            let _ = form_visited.remove(onum)
+        }
+    }
+}
+
+/// Group text fragments into lines by baseline `y`, sort top-to-bottom and
+/// left-to-right, and assemble clean text with spaces and paragraph breaks.
+pub fn assemble_reading_order(mut frags: Vec<TextFragment>, max_bytes: u64) -> str {
+    if frags.is_empty() { return "" }
+
+    // Sort descending by `y`, then ascending by `x`.
+    frags.sort_by { a, b =>
+        let tol = std.num.min<f64>(a.font_size, b.font_size) * 0.35
+        let tol_clamped = if tol > 2.0 { tol } else { 2.0 }
+        let dy = a.y - b.y
+        if abs_f64(dy) > tol_clamped {
+            if dy > 0.0 { .Less } else { .Greater }
+        } else {
+            if a.x < b.x { .Less }
+            else if a.x > b.x { .Greater }
+            else { .Equal }
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    let prev_y = frags[0u64].y
+    let prev_end_x = frags[0u64].x
+    let prev_fs = frags[0u64].font_size
+    let first = true
+
+    for f in frags.view_of() {
+        if out.len() >= max_bytes { break }
+        if !first {
+            let tol = std.num.min<f64>(prev_fs, f.font_size) * 0.4
+            let tol_clamped = if tol > 2.5 { tol } else { 2.5 }
+            let dy = prev_y - f.y
+            if abs_f64(dy) > tol_clamped {
+                let para_gap = if prev_fs > 1.0 { prev_fs * 1.8 } else { 20.0 }
+                if dy > para_gap {
+                    out.push_str("\n\n")
+                } else {
+                    out.push_byte('\n')
+                }
+            } else {
+                let gap = f.x - prev_end_x
+                let space_thresh = f.font_size * 0.2
+                if gap > space_thresh {
+                    let prev_len = out.len()
+                    if prev_len > 0u64 {
+                        let last = out.view_of()[prev_len - 1u64]
+                        let first_ch = f.text.byte(0u64)
+                        if last != ' ' && last != '\n' && first_ch != ' ' {
+                            out.push_byte(' ')
+                        }
+                    }
+                }
+            }
+        }
+        out.push_str(f.text)
+        prev_y = f.y
+        prev_end_x = f.end_x
+        prev_fs = f.font_size
+        first = false
+    }
+
+    ((try out.to_str()).ok() ?? "").trim()
+}

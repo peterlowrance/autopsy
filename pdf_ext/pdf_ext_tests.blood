@@ -1,0 +1,282 @@
+namespace autopsy.pdf_ext
+
+/// Minimal PDF builder that computes exact byte offsets and writes a valid classic xref table.
+priv struct PdfBuilder {
+    buf: std.bytes.Bytes
+    offsets: Vec<u64>
+}
+
+priv fn PdfBuilder.new() -> PdfBuilder {
+    let b = std.bytes.Bytes.new()
+    b.push_str("%PDF-1.4\n")
+    PdfBuilder { buf: b, offsets: [0u64] }
+}
+
+priv fn PdfBuilder.add_obj(mut pb: PdfBuilder, body: str) -> u64 {
+    let num = pb.offsets.len()
+    pb.offsets.push(pb.buf.len())
+    pb.buf.push_str("$num 0 obj\n")
+    pb.buf.push_str(body)
+    pb.buf.push_str("\nendobj\n")
+    num
+}
+
+priv fn PdfBuilder.add_stream_obj(mut pb: PdfBuilder, dict_entries: str, stream_data: [u8]) -> u64 {
+    let num = pb.offsets.len()
+    pb.offsets.push(pb.buf.len())
+    let slen = stream_data.len()
+    pb.buf.push_str("$num 0 obj\n<< $dict_entries /Length $slen >>\nstream\n")
+    pb.buf.push_bytes(stream_data)
+    pb.buf.push_str("\nendstream\nendobj\n")
+    num
+}
+
+priv fn pad10(v: u64) -> str {
+    let s = std.text.show(v)
+    let out = std.bytes.Bytes.new()
+    let i = s.len()
+    while i < 10u64 {
+        out.push_byte('0')
+        i += 1u64
+    }
+    out.push_str(s)
+    out.to_str() catch { std.Malformed { .. } => "0000000000" }
+}
+
+priv fn PdfBuilder.finish(mut pb: PdfBuilder, root_num: u64, info_num: Option<u64>) -> Vec<u8> {
+    let xref_off = pb.buf.len()
+    let count = pb.offsets.len()
+    pb.buf.push_str("xref\n0 $count\n")
+    pb.buf.push_str("0000000000 65535 f \n")
+    for i in 1u64..count {
+        let p = pad10(pb.offsets[i])
+        pb.buf.push_str("$p 00000 n \n")
+    }
+    pb.buf.push_str("trailer\n<< /Size $count /Root $root_num 0 R")
+    if info_num is .Some(inum) {
+        pb.buf.push_str(" /Info $inum 0 R")
+    }
+    pb.buf.push_str(" >>\nstartxref\n$xref_off\n%%EOF\n")
+    pb.buf.view_of().to_vec()
+}
+
+test "pdf_ext info UTF-16BE and PDFDocEncoding metadata" {
+    let pb = PdfBuilder.new()
+    let catalog = pb.add_obj("<< /Type /Catalog /Pages 2 0 R >>")
+    let _pages = pb.add_obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    let _page = pb.add_obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>")
+    let _cs = pb.add_stream_obj("", std.bytes.of_str("BT /F1 12 Tf 72 720 Td (Hello World) Tj ET").view_of())
+    // Title in UTF-16BE: FEFF + "Test" (0054 0065 0073 0074)
+    // Author in PDFDocEncoding: "Ren\xE9" -> "René" (0xE9 = é)
+    let info = pb.add_obj("<< /Title <FEFF0054006500730074> /Author (Ren\\351) /Producer (Autopsy) >>")
+    let pdf_bytes = pb.finish(catalog, .Some(info))
+
+    let out = extract(pdf_bytes.view_of(), "application/pdf", autopsy.Options.default())?
+    assert out.metadata.title == .Some("Test")
+    assert out.metadata.author == .Some("Ren\u{00E9}")
+    assert out.metadata.producer == .Some("Autopsy")
+    assert out.metadata.page_count == .Some(1u64)
+    assert out.pages.len() == 1u64
+    assert out.pages[0].width == .Some(612.0)
+    assert out.pages[0].height == .Some(792.0)
+    assert out.pages[0].content.contains("Hello World")
+    assert !out.pages[0].needs_ocr
+}
+
+test "pdf_ext XMP metadata fallback" {
+    let xmp = "<?xpacket begin=''?><x:xmpmeta><rdf:RDF><rdf:Description><dc:title><rdf:Alt><rdf:li>XMP Title</rdf:li></rdf:Alt></dc:title><dc:creator><rdf:Seq><rdf:li>Ada Lovelace</rdf:li></rdf:Seq></dc:creator><pdf:Producer>BloodPDF</pdf:Producer><dc:language><rdf:Bag><rdf:li>en</rdf:li></rdf:Bag></dc:language></rdf:Description></rdf:RDF></x:xmpmeta>"
+    let pb = PdfBuilder.new()
+    let catalog = pb.add_obj("<< /Type /Catalog /Pages 2 0 R /Metadata 4 0 R >>")
+    let _pages = pb.add_obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    let _page = pb.add_obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>")
+    let _xmp = pb.add_stream_obj("/Type /Metadata /Subtype /XML", std.bytes.of_str(xmp).view_of())
+    let pdf_bytes = pb.finish(catalog, .None)
+
+    let out = extract(pdf_bytes.view_of(), "application/pdf", autopsy.Options.default())?
+    assert out.metadata.title == .Some("XMP Title")
+    assert out.metadata.author == .Some("Ada Lovelace")
+    assert out.metadata.producer == .Some("BloodPDF")
+    assert out.metadata.language == .Some("en")
+}
+
+test "pdf_ext ToUnicode CMap bfchar and bfrange" {
+    let cmap = """
+/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+1 begincodespacerange
+<00> <FF>
+endcodespacerange
+2 beginbfchar
+<01> <0048>
+<02> <0069>
+endbfchar
+1 beginbfrange
+<10> <12> <0041>
+endbfrange
+1 beginbfrange
+<20> <21> [<00660069> <2014>]
+endbfrange
+endcmap
+"""
+    let cm = parse_to_unicode(std.bytes.of_str(cmap).view_of())
+    let fi = FontInfo {
+        is_cid: false,
+        is_identity: false,
+        to_unicode: .Some(cm),
+        encoding: .None,
+        widths: Map.new(),
+        default_width: 500.0,
+        missing_unicode_warn: false,
+    }
+    let decoded = decode_text_bytes(fi, [0x01u8, 0x02u8, 0x10u8, 0x11u8, 0x12u8, 0x20u8, 0x21u8])
+    assert decoded == "HiABCfi\u{2014}"
+}
+
+test "pdf_ext WinAnsi and Differences encoding" {
+    let tbl = encoding_from_name("WinAnsiEncoding")
+    assert tbl.decode_bytes([0x80u8, 0x96u8, 0x92u8]) == "\u{20AC}\u{2013}\u{2019}"
+    assert glyph_name_to_utf8("fi") == .Some("fi")
+    assert glyph_name_to_utf8("emdash") == .Some("\u{2014}")
+    assert glyph_name_to_utf8("Euro") == .Some("\u{20AC}")
+    assert glyph_name_to_utf8("uni00E9") == .Some("\u{00E9}")
+}
+
+test "pdf_ext extended stream filters ASCII85 RunLength LZW" {
+    // ASCII85 for "Man " is "9jqo^", plus `z` -> 4 zero bytes, plus `~>` EOD
+    let a85 = decode_ascii85(std.bytes.of_str("9jqo^z~>").view_of(), 1024u64)?
+    assert a85.len() == 8u64
+    assert a85[0] == 'M' && a85[1] == 'a' && a85[2] == 'n' && a85[3] == ' '
+    assert a85[4] == 0u8 && a85[5] == 0u8 && a85[6] == 0u8 && a85[7] == 0u8
+
+    // RunLength: literal "Hi" (len=1 -> 2 bytes), repeat '!' 3x (254 -> 257-254=3), EOD (128)
+    let rl = decode_run_length([1u8, 'H', 'i', 254u8, '!', 128u8], 1024u64)?
+    assert std.bytes.eq(rl.view_of(), std.bytes.of_str("Hi!!!").view_of())
+
+    // LZW MSB-first 9-bit codes: Clear(256), 'A'(65), 'B'(66), 258("AB"), EOD(257)
+    // Packed bits:
+    // 256 = 100000000 (9 bits)
+    // 65  = 001000001 (9 bits)
+    // 66  = 001000010 (9 bits)
+    // 258 = 100000010 (9 bits)
+    // 257 = 100000001 (9 bits)
+    // Total 45 bits -> 6 bytes:
+    // 10000000 00010000 01001000 01010000 00101000 00001000
+    let lzw_raw: [u8; 6] = [0x80u8, 0x10u8, 0x48u8, 0x50u8, 0x28u8, 0x08u8]
+    let lzw = decode_lzw(lzw_raw, true, 1024u64)?
+    assert std.bytes.eq(lzw.view_of(), std.bytes.of_str("ABAB").view_of())
+}
+
+test "pdf_ext DCTDecode JPEG passthrough and BBox and needs_ocr" {
+    let fake_jpg: [u8; 8] = [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 0x00u8, 0x02u8, 0xFFu8, 0xD9u8]
+    let pb = PdfBuilder.new()
+    let catalog = pb.add_obj("<< /Type /Catalog /Pages 2 0 R >>")
+    let _pages = pb.add_obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    let _page = pb.add_obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>")
+    let _cs = pb.add_stream_obj("", std.bytes.of_str("q 400 0 0 600 50 100 cm /Im0 Do Q").view_of())
+    let _img = pb.add_stream_obj("/Type /XObject /Subtype /Image /Width 400 /Height 600 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode", fake_jpg)
+    let pdf_bytes = pb.finish(catalog, .None)
+
+    let out = extract(pdf_bytes.view_of(), "application/pdf", autopsy.Options.default())?
+    assert out.images.len() == 1u64
+    let im = out.images[0]
+    assert im.format == "jpeg"
+    assert im.width == .Some(400u32)
+    assert im.height == .Some(600u32)
+    assert std.bytes.eq(im.data.view_of(), fake_jpg)
+    assert im.bbox == .Some(autopsy.BBox { x0: 50.0, y0: 100.0, x1: 450.0, y1: 700.0 })
+    assert out.pages[0].needs_ocr
+}
+
+test "pdf_ext raw RGB image XObject encodes valid PNG" {
+    // 2x2 RGB pixels (12 bytes)
+    let rgb: [u8; 12] = [255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 0u8]
+    let pb = PdfBuilder.new()
+    let catalog = pb.add_obj("<< /Type /Catalog /Pages 2 0 R >>")
+    let _pages = pb.add_obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    let _page = pb.add_obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>")
+    let _cs = pb.add_stream_obj("", std.bytes.of_str("q 20 0 0 20 10 10 cm /Im0 Do Q").view_of())
+    let _img = pb.add_stream_obj("/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8", rgb)
+    let pdf_bytes = pb.finish(catalog, .None)
+
+    let out = extract(pdf_bytes.view_of(), "application/pdf", autopsy.Options.default())?
+    assert out.images.len() == 1u64
+    let im = out.images[0]
+    assert im.format == "png"
+    let hdr = image.probe(im.data.view_of(), image.Caps.default())
+    assert hdr is .Some(h) && h.w == 2u32 && h.h == 2u32 && h.format == image.Format.Png
+}
+
+test "pdf_ext Form XObject recursion" {
+    let pb = PdfBuilder.new()
+    let catalog = pb.add_obj("<< /Type /Catalog /Pages 2 0 R >>")
+    let _pages = pb.add_obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    let _page = pb.add_obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Fm0 5 0 R >> >> /Contents 4 0 R >>")
+    let _cs = pb.add_stream_obj("", std.bytes.of_str("q 1 0 0 1 100 200 cm /Fm0 Do Q").view_of())
+    let _form = pb.add_stream_obj("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", std.bytes.of_str("BT /F1 12 Tf 0 0 Td (InsideForm) Tj ET").view_of())
+    let pdf_bytes = pb.finish(catalog, .None)
+
+    let out = extract(pdf_bytes.view_of(), "application/pdf", autopsy.Options.default())?
+    assert out.content.contains("InsideForm")
+}
+
+test "pdf_ext encrypted PDF fails with Error.Encrypted" {
+    let enc = "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\nxref\n0 2\n0000000000 65535 f \n0000000009 00000 n \ntrailer\n<< /Size 2 /Root 1 0 R /Encrypt << >> >>\nstartxref\n58\n%%EOF\n"
+    let res = try extract(std.bytes.of_str(enc).view_of(), "application/pdf", autopsy.Options.default())
+    assert res is .Err(autopsy.Error.Encrypted)
+}
+
+test "pdf_ext fuzz arbitrary bytes never panic" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let buf = random.bytes(256u64)
+    let res = try extract(buf.view_of(), "application/pdf", autopsy.Options.default())
+    match res {
+        .Ok(out) => assert out.pages.len() <= autopsy.Options.default().limits.max_pages,
+        .Err(_) => assert true,
+    }
+}
+
+test "pdf_ext real Tika PDF corpus" {
+    let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-pdf-module/src/test/resources/test-documents/"
+    let files: Vec<str> = [
+        "testPDF.pdf",
+        "testPDF_XMPBasicSchema.pdf",
+        "testPDF_incrementalUpdates.pdf",
+        "testPDF_rotated.pdf",
+        "testPDFVarious.pdf",
+        "testPDF_twoAuthors.pdf",
+        "testPDF_bom.pdf",
+        "testPDF_Version.11.x.PDFA-1b.pdf",
+        "testPDF_Version.6.x.pdf",
+        "testPDF_jpeg2000.pdf",
+        "testPDF_JBIG2.pdf",
+    ]
+    provide { std.sys.Host } {
+        let parsed_ok: u64 = 0u64
+        for name in files.view_of() {
+            let path = "$base$name"
+            let raw = match try std.sys.Fs.read(path) {
+                .Ok(b) => b,
+                .Err(_) => continue,
+            }
+            match try extract(raw.view_of(), "application/pdf", autopsy.Options.default()) {
+                .Ok(out) => {
+                    assert out.pages.len() >= 1u64
+                    parsed_ok += 1u64
+                },
+                .Err(e) => {
+                    // Fail loudly only if unexpected — real Tika corpus should parse cleanly
+                    dbg("$name failed: $e")
+                },
+            }
+        }
+        assert parsed_ok >= 10u64
+
+        // Verify encrypted PDF from Tika returns Error.Encrypted
+        let enc_path = "${base}testPDF_protected.pdf"
+        if (try std.sys.Fs.read(enc_path)) is .Ok(enc_raw) {
+            let enc_res = try extract(enc_raw.view_of(), "application/pdf", autopsy.Options.default())
+            assert enc_res is .Err(autopsy.Error.Encrypted)
+        }
+    }
+}

@@ -1,5 +1,132 @@
 namespace autopsy.pdf_ext
 
-pub fn extract(_data: [u8], _mime: str, _opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
-    fail autopsy.Error.UnsupportedFormat
+/// Extract metadata, per-page text in reading order, embedded images (with native
+/// JPEG/JP2 passthrough and PNG encoding for raw samples), and `needs_ocr` hints
+/// from a PDF document.
+pub fn extract(data: [u8], _mime: str, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    let doc = pdf.parse_doc(data) catch { e => fail map_pdf_err(e) }
+    let pages_info = pdf.collect_pages(data, mut doc) catch { e => fail map_pdf_err(e) }
+
+    let meta = autopsy.Metadata.empty()
+    meta.page_count = .Some(pages_info.len())
+    extract_info_metadata(data, mut doc, mut meta)
+    extract_xmp_metadata(data, mut doc, mut meta, opts.limits.max_output_bytes)
+
+    let warnings: Vec<str> = []
+    let images: Vec<autopsy.ExtractedImage> = []
+    let pages: Vec<autopsy.Page> = []
+    let full_text = std.bytes.Bytes.new()
+
+    let page_limit = pages_info.len()
+    if page_limit > opts.limits.max_pages {
+        warnings.push("truncated at max_pages (${opts.limits.max_pages} of $page_limit pages)")
+        page_limit = opts.limits.max_pages
+    }
+
+    for i in 0u64..page_limit {
+        let pinfo = pages_info[i]
+        let page_num = i + 1u64
+
+        let page_dict = match try pdf.get_obj(data, mut doc, pinfo.obj_num) {
+            .Ok(d) => d,
+            .Err(_) => {
+                warnings.push("page $page_num: failed to load page dictionary")
+                pages.push(autopsy.Page {
+                    number: page_num,
+                    content: "",
+                    needs_ocr: false,
+                    width: .None,
+                    height: .None,
+                })
+                continue
+            },
+        }
+
+        // Determine page dimensions from /CropBox (preferred) or /MediaBox.
+        let box_opt: Option<pdf.ObjId> = if pinfo.inh_cropbox is .Some(cb) { .Some(cb) } else { pinfo.inh_mediabox }
+        let (pw, ph): (Option<f64>, Option<f64>) = match box_opt {
+            .Some(bid) => match parse_box_dims(data, mut doc, bid) {
+                .Some((w, h)) => (.Some(w), .Some(h)),
+                .None => (.None, .None),
+            },
+            .None => (.None, .None),
+        }
+
+        let rem_bytes = if full_text.len() < opts.limits.max_output_bytes {
+            opts.limits.max_output_bytes - full_text.len()
+        } else {
+            0u64
+        }
+
+        let stream_limit = std.num.min<u64>(opts.limits.max_output_bytes, 16_777_216u64)
+        let content_bytes = match try collect_page_contents(data, mut doc, page_dict, stream_limit) {
+            .Ok(b) => b,
+            .Err(_) => {
+                warnings.push("page $page_num: failed to decode content stream")
+                []
+            },
+        }
+
+        let frags: Vec<TextFragment> = []
+        let img_stats = PageImageStats.new()
+        let form_visited: Set<u32> = Set.new()
+
+        if !content_bytes.is_empty() {
+            interpret_content_stream(
+                data,
+                mut doc,
+                content_bytes.view_of(),
+                pinfo.inh_resources,
+                GraphicsState.default(),
+                page_num,
+                opts,
+                mut frags,
+                mut images,
+                mut warnings,
+                mut img_stats,
+                mut form_visited,
+                0u64,
+            )
+        }
+
+        let page_text = if rem_bytes > 0u64 {
+            assemble_reading_order(mut frags, rem_bytes)
+        } else {
+            ""
+        }
+
+        let needs_ocr = compute_needs_ocr(img_stats, pw, ph, page_text)
+
+        if !page_text.is_empty() {
+            if full_text.len() > 0u64 && full_text.len() < opts.limits.max_output_bytes {
+                full_text.push_str("\n\n")
+            }
+            if full_text.len() + page_text.len() <= opts.limits.max_output_bytes {
+                full_text.push_str(page_text)
+            } else {
+                let avail = opts.limits.max_output_bytes - full_text.len()
+                let safe_end = page_text.floor_char_boundary(avail)
+                full_text.push_str(page_text[0u64..safe_end])
+                warnings.push("output truncated at max_output_bytes")
+            }
+        }
+
+        pages.push(autopsy.Page {
+            number: page_num,
+            content: page_text,
+            needs_ocr,
+            width: pw,
+            height: ph,
+        })
+    }
+
+    let content = (try full_text.to_str()).ok() ?? ""
+
+    autopsy.ParseOutput {
+        metadata: meta,
+        content,
+        pages,
+        images,
+        warnings,
+    }
 }
