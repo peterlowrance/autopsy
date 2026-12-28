@@ -42,9 +42,21 @@ pub fn Metadata.empty() -> Metadata {
     }
 }
 
-pub fn Metadata.set_extra(mut m: Metadata, key: str, value: str) -> Metadata {
-    m.extra.push(MetaEntry { key: key.clone(), value: value.clone() })
-    m
+pub fn Metadata.set_extra(m: Metadata, key: str, value: str) -> Metadata {
+    let ex = m.extra.clone()
+    ex.push(MetaEntry { key: key.clone(), value: value.clone() })
+    Metadata {
+        title: m.title.clone(),
+        author: m.author.clone(),
+        subject: m.subject.clone(),
+        creator: m.creator.clone(),
+        producer: m.producer.clone(),
+        created: m.created.clone(),
+        modified: m.modified.clone(),
+        language: m.language.clone(),
+        page_count: m.page_count,
+        extra: ex,
+    }
 }
 
 pub fn Metadata.get_extra(m: Metadata, key: str) -> Option<str> {
@@ -56,7 +68,7 @@ pub fn Metadata.get_extra(m: Metadata, key: str) -> Option<str> {
     .None
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Copy, Eq, Show, std.Json)
 pub struct BBox {
     pub x0: f64
     pub y0: f64
@@ -98,7 +110,7 @@ pub struct Document {
     pub warnings: Vec<str>
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Copy, Eq, Show, std.Json)
 pub struct Limits {
     pub max_input_bytes: u64
     pub max_output_bytes: u64
@@ -136,7 +148,7 @@ pub fn Options.default() -> Options {
     }
 }
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub enum Error {
     EmptyInput
     TooLarge
@@ -168,14 +180,14 @@ pub fn extract_with(data: [u8], opts: Options) -> Document fails { Error } {
         fail Error.TooLarge
     }
 
-    let det = detect(data, opts.filename_hint.clone())
+    let det = detect(data, opts.filename_hint)
     let mime = if opts.mime_hint is .Some(m) { m.clone() } else { det.mime_type }
 
     let (content, pages, metadata, images) = if mime == "application/pdf" {
-        let (c, p, m, imgs) = autopsy.pdf_ext.parse_pdf(data)?
+        let (c, p, m, imgs) = autopsy.pdf_ext.parse_pdf(data)
         (c, p, m, imgs)
     } else if mime == "application/zip" {
-        let (c, p, m) = autopsy.ooxml.parse_ooxml(data)?
+        let (c, p, m) = autopsy.ooxml.parse_ooxml(data)
         (c, p, m, Vec<ExtractedImage>.new())
     } else {
         let (c, p) = autopsy.text.parse_text(data, mime)?
@@ -203,12 +215,12 @@ pub fn to_json(doc: Document) -> str {
     sb.push(", \"content\": ")
     sb.push("\"${doc.content}\"")
     sb.push(", \"images\": [")
-    let first_img = true
+    let i = 0u64
     for img in doc.images.view_of() {
-        if !first_img {
+        if i > 0u64 {
             sb.push(", ")
         }
-        let first_img = false
+        i += 1u64
         let b64 = std.enc.base64_str(img.data.view_of(), std.enc.Base64.Standard)
         sb.push("{\"index\": ${img.index}, \"format\": \"${img.format}\", \"data_base64\": \"${b64}\"}")
     }
@@ -260,7 +272,8 @@ test "corpus smoke test from tika" {
         try {
             std.sys.Fs.read_text("/home/antigravity/tika/README.md")?
         } catch {
-            _ => "fallback test content"
+            std.sys.IoError => "fallback test content",
+            std.Malformed => "fallback test content",
         }
     }
     let doc = extract(std.bytes.of_str(tika_readme).view_of())?
