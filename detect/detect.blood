@@ -1,0 +1,25 @@
+namespace autopsy.detect
+
+pub fn detect_format(data: [u8], filename_hint: Option<str>) -> (str, f64, Option<str>) {
+    if data.len() >= 4u64 && data[0] == 0x25u8 && data[1] == 0x50u8 && data[2] == 0x44u8 && data[3] == 0x46u8 {
+        return ("application/pdf", 0.99, .Some("pdf"))
+    }
+    if data.len() >= 2u64 && data[0] == 0x50u8 && data[1] == 0x4bu8 {
+        return ("application/zip", 0.95, .Some("zip"))
+    }
+    if filename_hint is .Some(name) {
+        if name.ends_with(".txt") {
+            return ("text/plain", 0.90, .Some("txt"))
+        }
+        if name.ends_with(".html") || name.ends_with(".htm") {
+            return ("text/html", 0.90, .Some("html"))
+        }
+        if name.ends_with(".json") {
+            return ("application/json", 0.90, .Some("json"))
+        }
+        if name.ends_with(".csv") {
+            return ("text/csv", 0.90, .Some("csv"))
+        }
+    }
+    ("application/octet-stream", 0.50, .None)
+}

@@ -1,0 +1,18 @@
+Package {
+    name: "autopsy"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "zip", source: .Blood },
+        Dep { name: "xml", source: .Blood },
+        Dep { name: "html", source: .Blood },
+        Dep { name: "pdf", source: .Blood },
+        Dep { name: "image", source: .Blood },
+        Dep { name: "csv", source: .Blood },
+        Dep { name: "md", source: .Blood },
+        Dep { name: "yaml", source: .Blood },
+        Dep { name: "toml", source: .Blood },
+        Dep { name: "svg", source: .Blood }
+    ]
+}

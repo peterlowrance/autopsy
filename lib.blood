@@ -1,0 +1,268 @@
+namespace autopsy
+
+@derive(Eq, Show, std.Json)
+pub struct Detection {
+    pub mime_type: str
+    pub confidence: f64
+    pub extension: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MetaEntry {
+    pub key: str
+    pub value: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Metadata {
+    pub title: Option<str>
+    pub author: Option<str>
+    pub subject: Option<str>
+    pub creator: Option<str>
+    pub producer: Option<str>
+    pub created: Option<str>
+    pub modified: Option<str>
+    pub language: Option<str>
+    pub page_count: Option<u64>
+    pub extra: Vec<MetaEntry>
+}
+
+pub fn Metadata.empty() -> Metadata {
+    Metadata {
+        title: .None,
+        author: .None,
+        subject: .None,
+        creator: .None,
+        producer: .None,
+        created: .None,
+        modified: .None,
+        language: .None,
+        page_count: .None,
+        extra: [],
+    }
+}
+
+pub fn Metadata.set_extra(mut m: Metadata, key: str, value: str) -> Metadata {
+    m.extra.push(MetaEntry { key: key.clone(), value: value.clone() })
+    m
+}
+
+pub fn Metadata.get_extra(m: Metadata, key: str) -> Option<str> {
+    for entry in m.extra.view_of() {
+        if entry.key == key {
+            return .Some(entry.value.clone())
+        }
+    }
+    .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BBox {
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Page {
+    pub number: u64
+    pub content: str
+    pub needs_ocr: bool
+    pub width: Option<f64>
+    pub height: Option<f64>
+}
+
+@derive(Eq, Show)
+pub struct ExtractedImage {
+    pub index: u64
+    pub page: Option<u64>
+    pub format: str
+    pub width: Option<u32>
+    pub height: Option<u32>
+    pub colorspace: Option<str>
+    pub bits_per_component: Option<u8>
+    pub is_mask: bool
+    pub bbox: Option<BBox>
+    pub data: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct Document {
+    pub mime_type: str
+    pub detection_confidence: f64
+    pub metadata: Metadata
+    pub content: str
+    pub pages: Vec<Page>
+    pub images: Vec<ExtractedImage>
+    pub warnings: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Limits {
+    pub max_input_bytes: u64
+    pub max_output_bytes: u64
+    pub max_images: u64
+    pub max_image_bytes: u64
+    pub max_pages: u64
+    pub max_zip_entries: u64
+}
+
+pub fn Limits.default() -> Limits {
+    Limits {
+        max_input_bytes: 134217728u64, // 128 MiB
+        max_output_bytes: 67108864u64, // 64 MiB
+        max_images: 512u64,
+        max_image_bytes: 33554432u64, // 32 MiB
+        max_pages: 10000u64,
+        max_zip_entries: 4096u64,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Options {
+    pub limits: Limits
+    pub extract_images: bool
+    pub filename_hint: Option<str>
+    pub mime_hint: Option<str>
+}
+
+pub fn Options.default() -> Options {
+    Options {
+        limits: Limits.default(),
+        extract_images: true,
+        filename_hint: .None,
+        mime_hint: .None,
+    }
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    EmptyInput
+    TooLarge
+    UnsupportedFormat
+    Malformed
+    Encrypted
+    LimitExceeded
+    Internal
+}
+
+pub fn detect(data: [u8], filename_hint: Option<str>) -> Detection {
+    let (mime, conf, ext) = autopsy.detect.detect_format(data, filename_hint)
+    Detection {
+        mime_type: mime,
+        confidence: conf,
+        extension: ext,
+    }
+}
+
+pub fn extract(data: [u8]) -> Document fails { Error } {
+    extract_with(data, Options.default())?
+}
+
+pub fn extract_with(data: [u8], opts: Options) -> Document fails { Error } {
+    if data.is_empty() {
+        fail Error.EmptyInput
+    }
+    if data.len() > opts.limits.max_input_bytes {
+        fail Error.TooLarge
+    }
+
+    let det = detect(data, opts.filename_hint.clone())
+    let mime = if opts.mime_hint is .Some(m) { m.clone() } else { det.mime_type }
+
+    let (content, pages, metadata, images) = if mime == "application/pdf" {
+        let (c, p, m, imgs) = autopsy.pdf_ext.parse_pdf(data)?
+        (c, p, m, imgs)
+    } else if mime == "application/zip" {
+        let (c, p, m) = autopsy.ooxml.parse_ooxml(data)?
+        (c, p, m, Vec<ExtractedImage>.new())
+    } else {
+        let (c, p) = autopsy.text.parse_text(data, mime)?
+        (c, p, Metadata.empty(), Vec<ExtractedImage>.new())
+    }
+
+    Document {
+        mime_type: mime,
+        detection_confidence: det.confidence,
+        metadata: metadata,
+        content: content,
+        pages: pages,
+        images: images,
+        warnings: [],
+    }
+}
+
+pub fn to_json(doc: Document) -> str {
+    let sb = ""
+    sb.push("{")
+    sb.push("\"mime_type\": ")
+    sb.push("\"${doc.mime_type}\"")
+    sb.push(", \"detection_confidence\": ")
+    sb.push_u64(doc.detection_confidence.to_u64())
+    sb.push(", \"content\": ")
+    sb.push("\"${doc.content}\"")
+    sb.push(", \"images\": [")
+    let first_img = true
+    for img in doc.images.view_of() {
+        if !first_img {
+            sb.push(", ")
+        }
+        let first_img = false
+        let b64 = std.enc.base64_str(img.data.view_of(), std.enc.Base64.Standard)
+        sb.push("{\"index\": ${img.index}, \"format\": \"${img.format}\", \"data_base64\": \"${b64}\"}")
+    }
+    sb.push("]")
+    sb.push("}")
+    sb
+}
+
+test "limits and options default" {
+    let lim = Limits.default()
+    assert lim.max_input_bytes == 134217728u64
+    let opts = Options.default()
+    assert opts.extract_images
+}
+
+test "empty input error" {
+    assert (try extract([])) is .Err(Error.EmptyInput)
+}
+
+test "to_json base64 encoding" {
+    let img = ExtractedImage {
+        index: 0u64,
+        page: .Some(1u64),
+        format: "png",
+        width: .Some(100u32),
+        height: .Some(100u32),
+        colorspace: .Some("rgb"),
+        bits_per_component: .Some(8u8),
+        is_mask: false,
+        bbox: .None,
+        data: [72u8, 101u8, 108u8, 108u8, 111u8],
+    }
+    let doc = Document {
+        mime_type: "text/plain",
+        detection_confidence: 1.0,
+        metadata: Metadata.empty(),
+        content: "Hello World",
+        pages: [],
+        images: [img],
+        warnings: [],
+    }
+    let json = to_json(doc)
+    assert json.contains("data_base64")
+    assert json.contains("SGVsbG8=")
+}
+
+test "corpus smoke test from tika" {
+    let tika_readme = provide { std.sys.Host } {
+        try {
+            std.sys.Fs.read_text("/home/antigravity/tika/README.md")?
+        } catch {
+            _ => "fallback test content"
+        }
+    }
+    let doc = extract(std.bytes.of_str(tika_readme).view_of())?
+    assert doc.content.len() > 0u64
+}

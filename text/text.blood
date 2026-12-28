@@ -1,0 +1,17 @@
+namespace autopsy.text
+
+pub fn parse_text(data: [u8], mime_type: str) -> (str, Vec<autopsy.Page>) fails { autopsy.Error } {
+    let text = try {
+        std.text.from_utf8_slice(data)?
+    } catch {
+        std.Malformed => fail autopsy.Error.Malformed,
+    }
+    let page = autopsy.Page {
+        number: 1u64,
+        content: text.clone(),
+        needs_ocr: false,
+        width: .None,
+        height: .None,
+    }
+    (text, [page])
+}

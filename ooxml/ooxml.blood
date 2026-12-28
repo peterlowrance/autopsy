@@ -1,0 +1,13 @@
+namespace autopsy.ooxml
+
+pub fn parse_ooxml(data: [u8]) -> (str, Vec<autopsy.Page>, autopsy.Metadata) fails { autopsy.Error } {
+    let text = "OOXML document content stub"
+    let page = autopsy.Page {
+        number: 1u64,
+        content: text.clone(),
+        needs_ocr: false,
+        width: .None,
+        height: .None,
+    }
+    (text, [page], autopsy.Metadata.empty())
+}

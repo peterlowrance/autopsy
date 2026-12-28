@@ -1,0 +1,13 @@
+namespace autopsy.pdf_ext
+
+pub fn parse_pdf(data: [u8]) -> (str, Vec<autopsy.Page>, autopsy.Metadata, Vec<autopsy.ExtractedImage>) fails { autopsy.Error } {
+    let text = "PDF document content stub"
+    let page = autopsy.Page {
+        number: 1u64,
+        content: text.clone(),
+        needs_ocr: false,
+        width: .Some(612.0),
+        height: .Some(792.0),
+    }
+    (text, [page], autopsy.Metadata.empty(), Vec<autopsy.ExtractedImage>.new())
+}
