@@ -51,13 +51,13 @@ pub struct TextFragment {
     pub text: str
 }
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 priv enum Tok {
     Num(f64)
-    Name(str)
-    Str(Vec<u8>)
-    Arr(Vec<Tok>)
-    Op(str)
+    Name(u64, u64)
+    Str(u64, u64)
+    Arr(u64, u64)
+    Op(u64, u64)
     Skip
     Eof
 }
@@ -77,34 +77,41 @@ priv fn cs_hex_val(b: u8) -> Option<u8> {
     else { .None }
 }
 
-priv fn parse_pdf_name(src: [u8], mut pos: u64) -> str {
+priv fn parse_pdf_name_into(src: [u8], mut pos: u64, mut pool: std.bytes.Bytes) -> (u64, u64) {
     let n = src.len()
-    let out = std.bytes.Bytes.new()
+    let base = pool.len()
+    let run_start = pos
     while pos < n && !cs_is_ws(src[pos]) && !cs_is_delim(src[pos]) {
         let b = src[pos]
-        pos += 1u64
-        if b == '#' && pos + 1u64 < n {
-            if cs_hex_val(src[pos]) is .Some(hi) && cs_hex_val(src[pos + 1u64]) is .Some(lo) {
-                out.push_byte((hi << 4u8) | lo)
-                pos += 2u64
+        if b == '#' && pos + 2u64 < n {
+            if cs_hex_val(src[pos + 1u64]) is .Some(hi) && cs_hex_val(src[pos + 2u64]) is .Some(lo) {
+                if pos > run_start {
+                    pool.push_bytes(src[run_start..pos])
+                }
+                pool.push_byte((hi << 4u8) | lo)
+                pos += 3u64
+                run_start = pos
                 continue
             }
         }
-        out.push_byte(b)
+        pos += 1u64
     }
-    (try out.to_str()).ok() ?? ""
+    if pos > run_start {
+        pool.push_bytes(src[run_start..pos])
+    }
+    (base, pool.len())
 }
 
-priv fn parse_literal_string(src: [u8], mut pos: u64) -> Vec<u8> {
+priv fn parse_literal_string_into(src: [u8], mut pos: u64, mut pool: std.bytes.Bytes) -> (u64, u64) {
     let n = src.len()
-    let out = std.bytes.Bytes.with_capacity(16u64)
+    let base = pool.len()
     let depth: u64 = 1u64
     let run_start = pos
     while pos < n && depth > 0u64 {
         let b = src[pos]
         if b == '\\' {
             if pos > run_start {
-                out.push_bytes(src[run_start..pos])
+                pool.push_bytes(src[run_start..pos])
             }
             pos += 1u64
             if pos >= n {
@@ -114,14 +121,14 @@ priv fn parse_literal_string(src: [u8], mut pos: u64) -> Vec<u8> {
             let esc = src[pos]
             pos += 1u64
             match esc {
-                'n' => out.push_byte('\n'),
-                'r' => out.push_byte('\r'),
-                't' => out.push_byte('\t'),
-                'b' => out.push_byte(8u8),
-                'f' => out.push_byte(12u8),
-                '(' => out.push_byte('('),
-                ')' => out.push_byte(')'),
-                '\\' => out.push_byte('\\'),
+                'n' => pool.push_byte('\n'),
+                'r' => pool.push_byte('\r'),
+                't' => pool.push_byte('\t'),
+                'b' => pool.push_byte(8u8),
+                'f' => pool.push_byte(12u8),
+                '(' => pool.push_byte('('),
+                ')' => pool.push_byte(')'),
+                '\\' => pool.push_byte('\\'),
                 '\r' => {
                     if pos < n && src[pos] == '\n' { pos += 1u64 }
                 },
@@ -134,9 +141,9 @@ priv fn parse_literal_string(src: [u8], mut pos: u64) -> Vec<u8> {
                         pos += 1u64
                         count += 1u64
                     }
-                    out.push_byte((val & 0xFFu32).to_u8())
+                    pool.push_byte((val & 0xFFu32).to_u8())
                 },
-                other => out.push_byte(other),
+                other => pool.push_byte(other),
             }
             run_start = pos
         } else if b == '(' {
@@ -146,7 +153,7 @@ priv fn parse_literal_string(src: [u8], mut pos: u64) -> Vec<u8> {
             depth -= 1u64
             if depth == 0u64 {
                 if pos > run_start {
-                    out.push_bytes(src[run_start..pos])
+                    pool.push_bytes(src[run_start..pos])
                 }
                 pos += 1u64
                 run_start = pos
@@ -155,25 +162,41 @@ priv fn parse_literal_string(src: [u8], mut pos: u64) -> Vec<u8> {
             pos += 1u64
         } else if b == '\r' {
             if pos > run_start {
-                out.push_bytes(src[run_start..pos])
+                pool.push_bytes(src[run_start..pos])
             }
             pos += 1u64
             if pos < n && src[pos] == '\n' { pos += 1u64 }
-            out.push_byte('\n')
+            pool.push_byte('\n')
             run_start = pos
         } else {
             pos += 1u64
         }
     }
     if pos > run_start {
-        out.push_bytes(src[run_start..pos])
+        pool.push_bytes(src[run_start..pos])
     }
-    out.into_vec()
+    (base, pool.len())
 }
 
-priv fn parse_hex_string(src: [u8], mut pos: u64) -> Vec<u8> {
+priv fn skip_literal_string(src: [u8], mut pos: u64) {
     let n = src.len()
-    let out = std.bytes.Bytes.with_capacity(16u64)
+    let depth: u64 = 1u64
+    while pos < n && depth > 0u64 {
+        let b = src[pos]
+        pos += 1u64
+        if b == '\\' {
+            if pos < n { pos += 1u64 }
+        } else if b == '(' {
+            depth += 1u64
+        } else if b == ')' {
+            depth -= 1u64
+        }
+    }
+}
+
+priv fn parse_hex_string_into(src: [u8], mut pos: u64, mut pool: std.bytes.Bytes) -> (u64, u64) {
+    let n = src.len()
+    let base = pool.len()
     let have_hi = false
     let hi: u8 = 0u8
     while pos < n {
@@ -186,14 +209,14 @@ priv fn parse_hex_string(src: [u8], mut pos: u64) -> Vec<u8> {
             hi = v
             have_hi = true
         } else {
-            out.push_byte((hi << 4u8) | v)
+            pool.push_byte((hi << 4u8) | v)
             have_hi = false
         }
     }
     if have_hi {
-        out.push_byte(hi << 4u8)
+        pool.push_byte(hi << 4u8)
     }
-    out.into_vec()
+    (base, pool.len())
 }
 
 priv fn skip_dict(src: [u8], mut pos: u64) {
@@ -209,7 +232,7 @@ priv fn skip_dict(src: [u8], mut pos: u64) {
             pos += 2u64
         } else if b == '(' {
             pos += 1u64
-            let _ = parse_literal_string(src, mut pos)
+            skip_literal_string(src, mut pos)
         } else if b == '%' {
             while pos < n && src[pos] != '\n' && src[pos] != '\r' { pos += 1u64 }
         } else {
@@ -255,7 +278,22 @@ priv fn skip_inline_image(src: [u8], mut pos: u64) {
     pos = n
 }
 
-priv fn next_tok(src: [u8], mut pos: u64, arr_depth: u64) -> Tok {
+priv fn op_eq(src: [u8], s: u64, e: u64, pat: [u8]) -> bool {
+    let n = e - s
+    if n != pat.len() { return false }
+    for i in 0..n {
+        if src[s + i] != pat[i] { return false }
+    }
+    true
+}
+
+priv fn next_tok(
+    src: [u8],
+    mut pos: u64,
+    mut str_pool: std.bytes.Bytes,
+    mut arr_pool: Vec<Tok>,
+    arr_depth: u64,
+) -> Tok {
     let n = src.len()
     loop {
         while pos < n && cs_is_ws(src[pos]) {
@@ -271,11 +309,13 @@ priv fn next_tok(src: [u8], mut pos: u64, arr_depth: u64) -> Tok {
         }
         if b == '/' {
             pos += 1u64
-            return .Name(parse_pdf_name(src, mut pos))
+            let (s, e) = parse_pdf_name_into(src, mut pos, mut str_pool)
+            return .Name(s, e)
         }
         if b == '(' {
             pos += 1u64
-            return .Str(parse_literal_string(src, mut pos))
+            let (s, e) = parse_literal_string_into(src, mut pos, mut str_pool)
+            return .Str(s, e)
         }
         if b == '<' {
             if pos + 1u64 < n && src[pos + 1u64] == '<' {
@@ -284,29 +324,53 @@ priv fn next_tok(src: [u8], mut pos: u64, arr_depth: u64) -> Tok {
                 return .Skip
             }
             pos += 1u64
-            return .Str(parse_hex_string(src, mut pos))
+            let (s, e) = parse_hex_string_into(src, mut pos, mut str_pool)
+            return .Str(s, e)
         }
         if b == '[' {
             pos += 1u64
-            if arr_depth >= 8u64 {
+            if arr_depth > 0u64 {
+                // Skip nested arrays to keep flat arr_pool layout zero-alloc.
+                let depth: u64 = 1u64
+                while pos < n && depth > 0u64 {
+                    let c = src[pos]
+                    if c == '(' {
+                        pos += 1u64
+                        skip_literal_string(src, mut pos)
+                    } else if c == '[' {
+                        depth += 1u64
+                        pos += 1u64
+                    } else if c == ']' {
+                        depth -= 1u64
+                        pos += 1u64
+                    } else {
+                        pos += 1u64
+                    }
+                }
                 return .Skip
             }
-            let elems: Vec<Tok> = Vec.with_capacity(16u64)
+            let base = arr_pool.len()
+            let count: u64 = 0u64
             loop {
-                let t = next_tok(src, mut pos, arr_depth + 1u64)
+                let t = next_tok(src, mut pos, mut str_pool, mut arr_pool, arr_depth + 1u64)
                 match t {
                     .Eof => break,
-                    .Op(op) if op == "]" => break,
+                    .Op(s, e) if e - s == 1u64 && src[s] == ']' => break,
                     .Skip => {},
-                    other => elems.push(other),
+                    other => {
+                        if count < 4096u64 {
+                            arr_pool.push(other)
+                            count += 1u64
+                        }
+                    },
                 }
-                if elems.len() > 4096u64 { break }
             }
-            return .Arr(elems)
+            return .Arr(base, base + count)
         }
         if b == ']' {
+            let s = pos
             pos += 1u64
-            return .Op("]")
+            return .Op(s, pos)
         }
         if b == '>' {
             pos += 1u64
@@ -324,15 +388,15 @@ priv fn next_tok(src: [u8], mut pos: u64, arr_depth: u64) -> Tok {
             pos += 1u64
             continue
         }
-        let word = (try std.text.from_utf8_slice(src[start..pos])).ok() ?? ""
-        if word.is_empty() { continue }
-        let c0 = word.byte(0u64)
+        let c0 = src[start]
         if (c0 >= '0' && c0 <= '9') || c0 == '+' || c0 == '-' || c0 == '.' {
-            if (try std.num.parse_f64(word)) is .Ok(v) {
-                return .Num(v)
+            if (try std.text.from_utf8_slice(src[start..pos])) is .Ok(word) {
+                if (try std.num.parse_f64(word)) is .Ok(v) {
+                    return .Num(v)
+                }
             }
         }
-        return .Op(word)
+        return .Op(start, pos)
     }
 }
 
@@ -491,6 +555,9 @@ pub fn interpret_content_stream(
     let active_font_idx: u64 = 0u64
 
     let operands: Vec<Tok> = Vec.with_capacity(16u64)
+    let str_pool = std.bytes.Bytes.with_capacity(1024u64)
+    let arr_pool: Vec<Tok> = Vec.with_capacity(64u64)
+    let tj_out = std.bytes.Bytes.with_capacity(256u64)
     let pos: u64 = 0u64
     let ops_count: u64 = 0u64
     let max_ops: u64 = 500_000u64
@@ -500,29 +567,32 @@ pub fn interpret_content_stream(
             warnings.push("page $page_num: content stream operator limit reached")
             break
         }
-        let tok = next_tok(stream_bytes, mut pos, 0u64)
+        let tok = next_tok(stream_bytes, mut pos, mut str_pool, mut arr_pool, 0u64)
         match tok {
             .Eof => break,
             .Skip => {},
-            .Num(_) | .Name(_) | .Str(_) | .Arr(_) => {
+            .Num(_) | .Name(_, _) | .Str(_, _) | .Arr(_, _) => {
                 if operands.len() < 64u64 {
                     operands.push(tok)
                 }
             },
-            .Op(op) => {
+            .Op(os, oe) => {
                 ops_count += 1u64
-                if op == "BI" {
+                let olen = oe - os
+                if olen == 2u64 && stream_bytes[os] == 'B' && stream_bytes[os + 1u64] == 'I' {
                     skip_inline_image(stream_bytes, mut pos)
                     operands.clear()
+                    str_pool.clear()
+                    arr_pool.clear()
                     continue
                 }
-                match op {
-                    "q" => {
+                if olen == 1u64 {
+                    let c0 = stream_bytes[os]
+                    if c0 == 'q' {
                         if stack.len() < 64u64 {
                             stack.push(gs.clone_gs())
                         }
-                    },
-                    "Q" => {
+                    } else if c0 == 'Q' {
                         if (try stack.pop()) is .Ok(prev) {
                             let same_font = prev.font_name == gs.font_name
                             gs = move prev
@@ -533,34 +603,49 @@ pub fn interpret_content_stream(
                                 )
                             }
                         }
-                    },
-                    "cm" => {
-                        if operands.len() >= 6u64 {
+                    } else if c0 == '\'' {
+                        let m = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: -gs.text.leading }
+                        tlm = Matrix.mul(m, tlm)
+                        tm = tlm
+                        if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Str(ss, se) {
+                            emit_text_frag(fonts[active_font_idx], str_pool.view_of()[ss..se], gs, mut tm, mut frags)
+                        }
+                    } else if c0 == '"' {
+                        if operands.len() >= 3u64 {
                             let n = operands.len()
-                            if operands[n - 6u64] is .Num(a)
-                                && operands[n - 5u64] is .Num(b)
-                                && operands[n - 4u64] is .Num(c)
-                                && operands[n - 3u64] is .Num(d)
-                                && operands[n - 2u64] is .Num(e)
-                                && operands[n - 1u64] is .Num(f)
-                            {
-                                let m = Matrix { a, b, c, d, e, f }
-                                gs.ctm = Matrix.mul(m, gs.ctm)
+                            if operands[n - 3u64] is .Num(aw) { gs.text.word_space = aw }
+                            if operands[n - 2u64] is .Num(ac) { gs.text.char_space = ac }
+                            let m = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: -gs.text.leading }
+                            tlm = Matrix.mul(m, tlm)
+                            tm = tlm
+                            if operands[n - 1u64] is .Str(ss, se) {
+                                emit_text_frag(fonts[active_font_idx], str_pool.view_of()[ss..se], gs, mut tm, mut frags)
                             }
                         }
-                    },
-                    "BT" => {
-                        tm = Matrix.identity()
-                        tlm = Matrix.identity()
-                    },
-                    "ET" => {},
-                    "Tf" => {
+                    }
+                } else if olen == 2u64 {
+                    let c0 = stream_bytes[os]
+                    let c1 = stream_bytes[os + 1u64]
+                    if c0 == 'T' && c1 == 'J' {
+                        if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Arr(ab, ae) {
+                            emit_tj_array(
+                                fonts[active_font_idx], arr_pool.view_of()[ab..ae], str_pool.view_of(),
+                                gs, mut tm, mut frags, mut tj_out,
+                            )
+                        }
+                    } else if c0 == 'T' && c1 == 'j' {
+                        if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Str(ss, se) {
+                            emit_text_frag(fonts[active_font_idx], str_pool.view_of()[ss..se], gs, mut tm, mut frags)
+                        }
+                    } else if c0 == 'T' && c1 == 'f' {
                         if operands.len() >= 2u64 {
                             let n = operands.len()
-                            if operands[n - 2u64] is .Name(fname) && operands[n - 1u64] is .Num(fsize) {
-                                let same_font = fname == gs.font_name
+                            if operands[n - 2u64] is .Name(ns, ne) && operands[n - 1u64] is .Num(fsize) {
+                                let fn_bytes = str_pool.view_of()[ns..ne]
+                                let cur_bytes: [u8] = gs.font_name
+                                let same_font = fn_bytes.len() == cur_bytes.len() && op_eq(fn_bytes, 0u64, fn_bytes.len(), cur_bytes)
                                 if !same_font {
-                                    gs.font_name = fname.clone()
+                                    gs.font_name = (try std.text.from_utf8_slice(fn_bytes)).ok() ?? ""
                                     active_font_idx = get_or_load_font_idx(
                                         data, mut doc, res_opt, gs.font_name, mut fonts, mut font_indices,
                                         opts.limits.max_output_bytes, mut warned_fonts, mut warnings, page_num,
@@ -569,33 +654,7 @@ pub fn interpret_content_stream(
                                 gs.text.font_size = if fsize != 0.0 { fsize } else { 12.0 }
                             }
                         }
-                    },
-                    "TL" => {
-                        if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Num(v) {
-                            gs.text.leading = v
-                        }
-                    },
-                    "Tc" => {
-                        if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Num(v) {
-                            gs.text.char_space = v
-                        }
-                    },
-                    "Tw" => {
-                        if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Num(v) {
-                            gs.text.word_space = v
-                        }
-                    },
-                    "Tz" => {
-                        if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Num(v) {
-                            gs.text.h_scale = if v > 0.0 { v } else { 100.0 }
-                        }
-                    },
-                    "Ts" => {
-                        if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Num(v) {
-                            gs.text.rise = v
-                        }
-                    },
-                    "Tm" => {
+                    } else if c0 == 'T' && c1 == 'm' {
                         if operands.len() >= 6u64 {
                             let n = operands.len()
                             if operands[n - 6u64] is .Num(a)
@@ -610,8 +669,7 @@ pub fn interpret_content_stream(
                                 tlm = m
                             }
                         }
-                    },
-                    "Td" => {
+                    } else if c0 == 'T' && c1 == 'd' {
                         if operands.len() >= 2u64 {
                             let n = operands.len()
                             if operands[n - 2u64] is .Num(tx) && operands[n - 1u64] is .Num(ty) {
@@ -620,8 +678,7 @@ pub fn interpret_content_stream(
                                 tm = tlm
                             }
                         }
-                    },
-                    "TD" => {
+                    } else if c0 == 'T' && c1 == 'D' {
                         if operands.len() >= 2u64 {
                             let n = operands.len()
                             if operands[n - 2u64] is .Num(tx) && operands[n - 1u64] is .Num(ty) {
@@ -631,55 +688,61 @@ pub fn interpret_content_stream(
                                 tm = tlm
                             }
                         }
-                    },
-                    "T*" => {
+                    } else if c0 == 'T' && c1 == '*' {
                         let m = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: -gs.text.leading }
                         tlm = Matrix.mul(m, tlm)
                         tm = tlm
-                    },
-                    "Tj" => {
-                        if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Str(raw) {
-                            emit_text_frag(fonts[active_font_idx], raw.view_of(), gs, mut tm, mut frags)
+                    } else if c0 == 'T' && c1 == 'L' {
+                        if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Num(v) {
+                            gs.text.leading = v
                         }
-                    },
-                    "'" => {
-                        let m = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: -gs.text.leading }
-                        tlm = Matrix.mul(m, tlm)
-                        tm = tlm
-                        if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Str(raw) {
-                            emit_text_frag(fonts[active_font_idx], raw.view_of(), gs, mut tm, mut frags)
+                    } else if c0 == 'T' && c1 == 'c' {
+                        if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Num(v) {
+                            gs.text.char_space = v
                         }
-                    },
-                    "\"" => {
-                        if operands.len() >= 3u64 {
+                    } else if c0 == 'T' && c1 == 'w' {
+                        if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Num(v) {
+                            gs.text.word_space = v
+                        }
+                    } else if c0 == 'T' && c1 == 'z' {
+                        if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Num(v) {
+                            gs.text.h_scale = if v > 0.0 { v } else { 100.0 }
+                        }
+                    } else if c0 == 'T' && c1 == 's' {
+                        if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Num(v) {
+                            gs.text.rise = v
+                        }
+                    } else if c0 == 'B' && c1 == 'T' {
+                        tm = Matrix.identity()
+                        tlm = Matrix.identity()
+                    } else if c0 == 'c' && c1 == 'm' {
+                        if operands.len() >= 6u64 {
                             let n = operands.len()
-                            if operands[n - 3u64] is .Num(aw) { gs.text.word_space = aw }
-                            if operands[n - 2u64] is .Num(ac) { gs.text.char_space = ac }
-                            let m = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: -gs.text.leading }
-                            tlm = Matrix.mul(m, tlm)
-                            tm = tlm
-                            if operands[n - 1u64] is .Str(raw) {
-                                emit_text_frag(fonts[active_font_idx], raw.view_of(), gs, mut tm, mut frags)
+                            if operands[n - 6u64] is .Num(a)
+                                && operands[n - 5u64] is .Num(b)
+                                && operands[n - 4u64] is .Num(c)
+                                && operands[n - 3u64] is .Num(d)
+                                && operands[n - 2u64] is .Num(e)
+                                && operands[n - 1u64] is .Num(f)
+                            {
+                                let m = Matrix { a, b, c, d, e, f }
+                                gs.ctm = Matrix.mul(m, gs.ctm)
                             }
                         }
-                    },
-                    "TJ" => {
-                        if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Arr(elems) {
-                            emit_tj_array(fonts[active_font_idx], elems.view_of(), gs, mut tm, mut frags)
-                        }
-                    },
-                    "Do" => {
-                        if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Name(xname) {
+                    } else if c0 == 'D' && c1 == 'o' {
+                        if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Name(ns, ne) {
+                            let xname = (try std.text.from_utf8_slice(str_pool.view_of()[ns..ne])).ok() ?? ""
                             handle_do_xobject(
                                 data, mut doc, res_opt, xname, gs, page_num, opts,
                                 mut frags, mut images, mut warnings, mut img_stats,
                                 mut form_visited, form_depth,
                             )
                         }
-                    },
-                    _ => {},
+                    }
                 }
                 operands.clear()
+                str_pool.clear()
+                arr_pool.clear()
             },
         }
     }
@@ -711,11 +774,13 @@ priv fn emit_text_frag(
 priv fn emit_tj_array(
     font: FontInfo,
     elems: [Tok],
+    str_pool: [u8],
     gs: GraphicsState,
     mut tm: Matrix,
     mut frags: Vec<TextFragment>,
+    mut out: std.bytes.Bytes,
 ) {
-    let out = std.bytes.Bytes.new()
+    out.clear()
     let eff_start = Matrix.mul(tm, gs.ctm)
     let (start_x, start_y) = Matrix.apply(eff_start, 0.0, gs.text.rise)
     let scale_y = abs_f64(eff_start.d)
@@ -724,10 +789,11 @@ priv fn emit_tj_array(
 
     for el in elems {
         match el {
-            .Str(raw) => {
-                let s = decode_text_bytes(font, raw.view_of())
+            .Str(ss, se) => {
+                let raw = str_pool[ss..se]
+                let s = decode_text_bytes(font, raw)
                 out.push_str(s)
-                let adv = estimate_advance(font, raw.view_of(), gs.text)
+                let adv = estimate_advance(font, raw, gs.text)
                 let shift = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: adv, f: 0.0 }
                 tm = Matrix.mul(shift, tm)
             },
@@ -746,11 +812,13 @@ priv fn emit_tj_array(
             _ => {},
         }
     }
-    let text = (try out.to_str()).ok() ?? ""
-    if !text.is_empty() {
-        let eff_end = Matrix.mul(tm, gs.ctm)
-        let (end_x, _) = Matrix.apply(eff_end, 0.0, gs.text.rise)
-        frags.push(TextFragment { x: start_x, y: start_y, end_x, font_size: fs, text })
+    if out.len() > 0u64 {
+        let text = (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+        if !text.is_empty() {
+            let eff_end = Matrix.mul(tm, gs.ctm)
+            let (end_x, _) = Matrix.apply(eff_end, 0.0, gs.text.rise)
+            frags.push(TextFragment { x: start_x, y: start_y, end_x, font_size: fs, text })
+        }
     }
 }
 

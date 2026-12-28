@@ -333,7 +333,10 @@ priv fn parse_biff_unicode_str(payload: [u8], off: u64, is_biff5: bool) -> str {
 }
 
 priv fn parse_sheet_cells(data: [u8], start_off: u64, sst: [str], is_biff5: bool) -> Vec<CellValue> {
-    let cells: Vec<CellValue> = []
+    let rem = if start_off < data.len() { data.len() - start_off } else { 0u64 }
+    let est = rem / 24u64
+    let init_cap = if est > 16384u64 { 16384u64 } else { est }
+    let cells: Vec<CellValue> = Vec.with_capacity(init_cap)
     let pos = start_off
     let last_formula_row: u64 = 0u64
     let last_formula_col: u64 = 0u64
@@ -553,20 +556,23 @@ priv fn render_sheet_markdown(name: str, mut cells: Vec<CellValue>) -> str {
                 p = last_p + 1u64
             }
         }
-        out.push_str(" |\n")
+        out.push_str(" |")
 
         if is_first {
-            out.push_str("| ")
+            out.push_str("\n| ")
             for ci in 0..cols {
                 if ci > 0u64 {
                     out.push_str(" | ")
                 }
                 out.push_str("---")
             }
-            out.push_str(" |\n")
+            out.push_str(" |")
             is_first = false
+        }
+        if row_end < n {
+            out.push_byte(0x0Au8)
         }
         idx = row_end
     }
-    out.into_str_lossy().trim()
+    out.into_str_lossy()
 }
