@@ -1,0 +1,378 @@
+namespace autopsy.odf
+
+pub fn map_zip_err(err: zip.Error) -> autopsy.Error {
+    match err {
+        zip.Error.TooManyEntries { .. }
+        | zip.Error.ArchiveTooLarge { .. }
+        | zip.Error.EntryTooLarge { .. }
+        | zip.Error.AggregateTooLarge { .. }
+        | zip.Error.InflatedTooLarge { .. } => autopsy.Error.LimitExceeded,
+        _ => autopsy.Error.Malformed,
+    }
+}
+
+pub fn zip_options(opts: autopsy.Options) -> zip.Options {
+    let max_entry = if opts.limits.max_output_bytes > 0u64 {
+        opts.limits.max_output_bytes
+    } else {
+        zip.DEFAULT_MAX_ENTRY_BYTES
+    }
+    let max_entries = if opts.limits.max_zip_entries > 0u64 {
+        opts.limits.max_zip_entries
+    } else {
+        zip.DEFAULT_MAX_ENTRIES
+    }
+    let max_archive = if opts.limits.max_input_bytes > 0u64 {
+        opts.limits.max_input_bytes
+    } else {
+        zip.DEFAULT_MAX_ARCHIVE_BYTES
+    }
+    zip.Options {
+        max_entries: max_entries,
+        max_archive_bytes: max_archive,
+        max_entry_bytes: max_entry,
+        max_inflated_bytes: max_entry,
+        max_inflate_bytes: max_entry,
+    }
+}
+
+pub fn open_archive(data: [u8], opts: autopsy.Options) -> zip.Archive fails { autopsy.Error } {
+    let zopts = zip_options(opts)
+    try {
+        zip.Archive.from_bytes_with(data, zopts)?
+    } catch {
+        e => fail map_zip_err(e),
+    }
+}
+
+pub fn read_entry_opt(archive: zip.Archive, path: str, opts: autopsy.Options) -> Option<Vec<u8>> {
+    if archive.find(path).is_none() {
+        return .None
+    }
+    let zopts = zip_options(opts)
+    (try archive.bytes(path, zopts)).ok()
+}
+
+pub fn bytes_to_str(bs: [u8]) -> str {
+    (try std.text.from_utf8_slice(bs)).unwrap_or("")
+}
+
+pub fn check_odf_manifest_encrypted(archive: zip.Archive, opts: autopsy.Options) -> bool {
+    let .Some(manifest_bytes) = read_entry_opt(archive, "META-INF/manifest.xml", opts) else {
+        return false
+    }
+    let s = bytes_to_str(manifest_bytes.view_of())
+    s.contains("manifest:encryption-data") || s.contains(":encryption-data")
+}
+
+pub fn new_scanner(data: [u8]) -> xml.Scanner {
+    let opts = xml.Options.standard()
+    let sc = xml.Scanner.with_options(opts)
+    sc.push(data)
+    sc.finish()
+    sc
+}
+
+pub fn next_token(mut sc: xml.Scanner) -> Option<xml.Token> {
+    match (try sc.next()) {
+        .Ok(step) => match step {
+            xml.Step.Token { token } => .Some(token),
+            xml.Step.NeedMore | xml.Step.Eof => .None,
+        },
+        .Err(_) => .None,
+    }
+}
+
+pub fn attr_str(tok: xml.Token, buf: [u8], name: str) -> Option<str> {
+    if tok.attr_qualified(buf, name) is .Some(a) {
+        return .Some(a.value(buf))
+    }
+    if tok.attr(buf, name) is .Some(a) {
+        return .Some(a.value(buf))
+    }
+    .None
+}
+
+pub fn decode_text(tok: xml.Token, buf: [u8]) -> str {
+    xml.decode(tok.content(buf))
+}
+
+pub fn parse_u64_opt(s: str) -> Option<u64> {
+    (try std.num.parse_u64(s.trim())).ok()
+}
+
+pub fn parse_meta_xml(data: [u8]) -> autopsy.Metadata {
+    let meta = autopsy.Metadata.empty()
+    let sc = new_scanner(data)
+    let current_tag = ""
+    let text_buf = ""
+
+    loop {
+        let .Some(tok) = next_token(mut sc) else { break }
+        let buf = sc.buffer()
+        match tok.kind {
+            xml.TokenKind.StartTag => {
+                let name = bytes_to_str(tok.qualified(buf))
+                current_tag = name
+                text_buf = ""
+            },
+            xml.TokenKind.EmptyTag => {
+                let name = bytes_to_str(tok.qualified(buf))
+                if name == "meta:document-statistic" || name == "document-statistic" {
+                    if attr_str(tok, buf, "meta:page-count") is .Some(pc_s) {
+                        if parse_u64_opt(pc_s) is .Some(pc) {
+                            meta.page_count = .Some(pc)
+                        }
+                    }
+                }
+            },
+            xml.TokenKind.Text | xml.TokenKind.Cdata => {
+                if !current_tag.is_empty() {
+                    text_buf.push(decode_text(tok, buf))
+                }
+            },
+            xml.TokenKind.EndTag => {
+                let val = text_buf.trim()
+                if !val.is_empty() {
+                    match current_tag {
+                        "dc:title" | "title" => {
+                            if meta.title.is_none() {
+                                meta.title = .Some(val.clone())
+                            }
+                        },
+                        "dc:creator" | "creator" => {
+                            if meta.author.is_none() {
+                                meta.author = .Some(val.clone())
+                            }
+                        },
+                        "meta:initial-creator" | "initial-creator" => {
+                            if meta.creator.is_none() {
+                                meta.creator = .Some(val.clone())
+                            }
+                            if meta.author.is_none() {
+                                meta.author = .Some(val.clone())
+                            }
+                        },
+                        "dc:subject" | "subject" => {
+                            if meta.subject.is_none() {
+                                meta.subject = .Some(val.clone())
+                            }
+                        },
+                        "dc:description" | "description" => {
+                            meta.add_extra("description", val)
+                        },
+                        "dc:date" | "date" => {
+                            if meta.modified.is_none() {
+                                meta.modified = .Some(val.clone())
+                            }
+                        },
+                        "meta:creation-date" | "creation-date" => {
+                            if meta.created.is_none() {
+                                meta.created = .Some(val.clone())
+                            }
+                        },
+                        "dc:language" | "language" => {
+                            if meta.language.is_none() {
+                                meta.language = .Some(val.clone())
+                            }
+                        },
+                        "meta:generator" | "generator" => {
+                            if meta.producer.is_none() {
+                                meta.producer = .Some(val.clone())
+                            }
+                        },
+                        "meta:keyword" | "keyword" => {
+                            meta.add_extra("keyword", val)
+                        },
+                        _ => {},
+                    }
+                }
+                current_tag = ""
+                text_buf = ""
+            },
+            _ => {},
+        }
+    }
+    meta
+}
+
+pub fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed => s.clone() }
+}
+
+pub fn detect_image_format(path: str, data: [u8]) -> str {
+    let lp = lower_ascii(path)
+    if lp.ends_with(".jpg") || lp.ends_with(".jpeg") { return "jpeg" }
+    if lp.ends_with(".png") { return "png" }
+    if lp.ends_with(".webp") { return "webp" }
+    if lp.ends_with(".gif") { return "gif" }
+    if lp.ends_with(".tif") || lp.ends_with(".tiff") { return "tiff" }
+    if lp.ends_with(".bmp") { return "bmp" }
+    if lp.ends_with(".svg") { return "svg" }
+
+    if data.len() >= 3u64 && data[0] == 255u8 && data[1] == 216u8 && data[2] == 255u8 {
+        return "jpeg"
+    }
+    if data.len() >= 8u64 && data[0] == 137u8 && data[1] == 80u8 && data[2] == 78u8 && data[3] == 71u8 {
+        return "png"
+    }
+    if data.len() >= 6u64 && data[0] == 71u8 && data[1] == 73u8 && data[2] == 70u8 {
+        return "gif"
+    }
+    if data.len() >= 2u64 && data[0] == 66u8 && data[1] == 77u8 {
+        return "bmp"
+    }
+    if data.len() >= 4u64 && ((data[0] == 73u8 && data[1] == 73u8) || (data[0] == 77u8 && data[1] == 77u8)) {
+        return "tiff"
+    }
+    if data.len() >= 12u64 && data[0] == 82u8 && data[1] == 73u8 && data[8] == 87u8 && data[9] == 69u8 {
+        return "webp"
+    }
+    let head = if data.len() > 128u64 { data[0..128] } else { data }
+    let hs = bytes_to_str(head)
+    if hs.contains("<svg") {
+        return "svg"
+    }
+    "unknown"
+}
+
+pub fn build_extracted_image(
+    index: u64,
+    page: Option<u64>,
+    path: str,
+    data: Vec<u8>,
+) -> autopsy.ExtractedImage {
+    let fmt = detect_image_format(path, data.view_of())
+    let width: Option<u32> = .None
+    let height: Option<u32> = .None
+    if fmt == "svg" {
+        match (try svg.probe_svg_viewport(data.view_of(), 0u64, 0u64)) {
+            .Ok(vp) => {
+                if vp.width > 0u64 {
+                    width = .Some(vp.width.to_u32())
+                }
+                if vp.height > 0u64 {
+                    height = .Some(vp.height.to_u32())
+                }
+            },
+            .Err(_) => {},
+        }
+    } else {
+        if image.probe(data.view_of(), image.Caps.default()) is .Some(hdr) {
+            width = .Some(hdr.w)
+            height = .Some(hdr.h)
+        }
+    }
+    autopsy.ExtractedImage {
+        index: index,
+        page: page,
+        format: fmt,
+        width: width,
+        height: height,
+        colorspace: .None,
+        bits_per_component: .None,
+        is_mask: false,
+        bbox: .None,
+        data: data.clone(),
+    }
+}
+
+pub fn lookup_page_map(page_map: Vec<autopsy.MetaEntry>, path: str) -> Option<u64> {
+    for e in page_map.view_of() {
+        if e.key == path {
+            return parse_u64_opt(e.value)
+        }
+    }
+    .None
+}
+
+pub fn extract_pictures(
+    archive: zip.Archive,
+    opts: autopsy.Options,
+    page_map: Vec<autopsy.MetaEntry>,
+    mut warnings: Vec<str>,
+) -> Vec<autopsy.ExtractedImage> {
+    if !opts.extract_images {
+        return []
+    }
+    let out: Vec<autopsy.ExtractedImage> = []
+    let zopts = zip_options(opts)
+    for entry in archive.entries() {
+        if !entry.path.starts_with("Pictures/") {
+            continue
+        }
+        if entry.path.ends_with("/") {
+            continue
+        }
+        if out.len() >= opts.limits.max_images {
+            warnings.push("image extraction truncated: max_images limit reached")
+            break
+        }
+        if entry.uncompressed_size > opts.limits.max_image_bytes {
+            warnings.push("image skipped: exceeds max_image_bytes")
+            continue
+        }
+        match (try archive.bytes(entry.path, zopts)) {
+            .Ok(img_bytes) => {
+                if img_bytes.len() > opts.limits.max_image_bytes {
+                    warnings.push("image skipped: exceeds max_image_bytes")
+                    continue
+                }
+                let fmt = detect_image_format(entry.path, img_bytes.view_of())
+                if fmt == "unknown" {
+                    continue
+                }
+                let page_opt = lookup_page_map(page_map, entry.path)
+                let img = build_extracted_image(out.len(), page_opt, entry.path, img_bytes)
+                out.push(move img)
+            },
+            .Err(_) => {},
+        }
+    }
+    out
+}
+
+pub fn render_table(rows: Vec<Vec<str>>) -> str {
+    if rows.is_empty() {
+        return ""
+    }
+    let max_cols: u64 = 0
+    for r in rows.view_of() {
+        if r.len() > max_cols {
+            max_cols = r.len()
+        }
+    }
+    if max_cols == 0u64 {
+        return ""
+    }
+    let out = ""
+    let ri: u64 = 0
+    for r in rows.view_of() {
+        out.push("|")
+        for ci in 0..max_cols {
+            let cell = if ci < r.len() { r[ci].trim().replace("\n", " ").replace("|", "\\|") } else { "" }
+            out.push(" ")
+            out.push(cell)
+            out.push(" |")
+        }
+        out.push("\n")
+        if ri == 0u64 {
+            out.push("|")
+            for _ in 0..max_cols {
+                out.push(" --- |")
+            }
+            out.push("\n")
+        }
+        ri += 1u64
+    }
+    out
+}

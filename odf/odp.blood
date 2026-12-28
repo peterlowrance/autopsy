@@ -1,0 +1,173 @@
+namespace autopsy.odf
+
+pub fn extract_odp(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    let archive = open_archive(data, opts)?
+    if check_odf_manifest_encrypted(archive, opts) {
+        fail autopsy.Error.Encrypted
+    }
+    let metadata = if read_entry_opt(archive, "meta.xml", opts) is .Some(mb) {
+        parse_meta_xml(mb.view_of())
+    } else {
+        autopsy.Metadata.empty()
+    }
+    let warnings: Vec<str> = []
+    let pages: Vec<autopsy.Page> = []
+    let image_pages: Vec<autopsy.MetaEntry> = []
+
+    if read_entry_opt(archive, "content.xml", opts) is .Some(cb) {
+        let sc = new_scanner(cb.view_of())
+        let in_slide = false
+        let slide_num: u64 = 0
+        let slide_name = ""
+        let slide_text = ""
+        let in_notes = false
+        let in_table = false
+        let table_rows: Vec<Vec<str>> = []
+        let current_row: Vec<str> = []
+        let in_cell = false
+        let cell_text = ""
+        let current_para = ""
+        let in_para = false
+        let list_depth: u64 = 0
+
+        loop {
+            let .Some(tok) = next_token(mut sc) else { break }
+            let buf = sc.buffer()
+            match tok.kind {
+                xml.TokenKind.StartTag => {
+                    let name = bytes_to_str(tok.qualified(buf))
+                    if name == "draw:page" {
+                        if pages.len() >= opts.limits.max_pages {
+                            warnings.push("slide extraction truncated: max_pages limit reached")
+                            break
+                        }
+                        in_slide = true
+                        slide_num += 1u64
+                        slide_name = attr_str(tok, buf, "draw:name").unwrap_or("Slide $slide_num")
+                        slide_text = "## $slide_name\n\n"
+                    } else if name == "presentation:notes" && in_slide {
+                        in_notes = true
+                    } else if name == "text:list" && in_slide {
+                        list_depth += 1u64
+                    } else if (name == "text:p" || name == "text:h") && in_slide {
+                        in_para = true
+                        current_para = ""
+                    } else if name == "table:table" && in_slide {
+                        in_table = true
+                        table_rows.clear()
+                    } else if name == "table:table-row" && in_table {
+                        current_row.clear()
+                    } else if (name == "table:table-cell" || name == "table:covered-table-cell") && in_table {
+                        in_cell = true
+                        cell_text = ""
+                    } else if name == "draw:image" && in_slide {
+                        if attr_str(tok, buf, "xlink:href") is .Some(href) {
+                            let ps = std.text.show(slide_num)
+                            image_pages.push(autopsy.MetaEntry { key: href, value: ps })
+                        }
+                    }
+                },
+                xml.TokenKind.EmptyTag => {
+                    let name = bytes_to_str(tok.qualified(buf))
+                    if name == "draw:image" && in_slide {
+                        if attr_str(tok, buf, "xlink:href") is .Some(href) {
+                            let ps = std.text.show(slide_num)
+                            image_pages.push(autopsy.MetaEntry { key: href, value: ps })
+                        }
+                    } else if name == "text:s" && in_para {
+                        if in_cell { cell_text.push(" ") } else { current_para.push(" ") }
+                    } else if name == "text:tab" && in_para {
+                        if in_cell { cell_text.push("\t") } else { current_para.push("\t") }
+                    } else if name == "text:line-break" && in_para {
+                        if in_cell { cell_text.push(" ") } else { current_para.push("\n") }
+                    }
+                },
+                xml.TokenKind.Text | xml.TokenKind.Cdata => {
+                    if in_para {
+                        let t = decode_text(tok, buf)
+                        if in_cell {
+                            cell_text.push(t)
+                        } else {
+                            current_para.push(t)
+                        }
+                    }
+                },
+                xml.TokenKind.EndTag => {
+                    let name = bytes_to_str(tok.qualified(buf))
+                    if (name == "text:p" || name == "text:h") && in_para {
+                        in_para = false
+                        if in_cell {
+                            if !cell_text.is_empty() { cell_text.push(" ") }
+                        } else {
+                            let t = current_para.trim()
+                            if !t.is_empty() {
+                                if in_notes {
+                                    slide_text.push("> Notes: $t\n\n")
+                                } else if list_depth > 0u64 {
+                                    slide_text.push("- $t\n")
+                                } else {
+                                    slide_text.push("$t\n\n")
+                                }
+                            }
+                            current_para = ""
+                        }
+                    } else if name == "text:list" && list_depth > 0u64 {
+                        list_depth -= 1u64
+                        if list_depth == 0u64 { slide_text.push("\n") }
+                    } else if (name == "table:table-cell" || name == "table:covered-table-cell") && in_table {
+                        current_row.push(cell_text.trim())
+                        in_cell = false
+                        cell_text = ""
+                    } else if name == "table:table-row" && in_table {
+                        if !current_row.is_empty() {
+                            table_rows.push(current_row.clone())
+                        }
+                        current_row.clear()
+                    } else if name == "table:table" && in_table {
+                        let tbl_md = render_table(table_rows)
+                        if !tbl_md.is_empty() {
+                            slide_text.push(tbl_md)
+                            slide_text.push("\n")
+                        }
+                        table_rows.clear()
+                        in_table = false
+                    } else if name == "presentation:notes" {
+                        in_notes = false
+                    } else if name == "draw:page" && in_slide {
+                        pages.push(autopsy.Page {
+                            number: slide_num,
+                            content: slide_text.trim(),
+                            needs_ocr: false,
+                            width: .None,
+                            height: .None,
+                        })
+                        in_slide = false
+                        slide_text = ""
+                    }
+                },
+                _ => {},
+            }
+        }
+    } else {
+        warnings.push("missing content.xml")
+    }
+
+    let content = ""
+    for p in pages.view_of() {
+        if !p.content.is_empty() {
+            if !content.is_empty() { content.push("\n\n") }
+            content.push(p.content)
+        }
+    }
+
+    let images = extract_pictures(archive, opts, image_pages, mut warnings)
+    metadata.page_count = .Some(pages.len())
+
+    autopsy.ParseOutput {
+        metadata: metadata,
+        content: content,
+        pages: pages,
+        images: images,
+        warnings: warnings,
+    }
+}

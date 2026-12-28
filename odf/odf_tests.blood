@@ -1,0 +1,295 @@
+namespace autopsy.odf
+
+fn tiny_png() -> Vec<u8> {
+    // 1x1 transparent PNG
+    [
+        137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8,
+        0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8,
+        0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8,
+        8u8, 6u8, 0u8, 0u8, 0u8, 31u8, 21u8, 196u8,
+        137u8, 0u8, 0u8, 0u8, 10u8, 73u8, 68u8, 65u8,
+        84u8, 120u8, 156u8, 99u8, 0u8, 1u8, 0u8, 0u8,
+        5u8, 0u8, 1u8, 13u8, 10u8, 45u8, 180u8, 0u8,
+        0u8, 0u8, 0u8, 73u8, 69u8, 78u8, 68u8, 174u8,
+        66u8, 96u8, 130u8,
+    ]
+}
+
+test "synthetic ODT extraction with meta, headings, list, table, and image" {
+    let arch = zip.Archive.new()
+    arch.put("mimetype", std.bytes.of_str("application/vnd.oasis.opendocument.text").view_of(), zip.Method.Stored)?
+    let meta_xml = """
+<?xml version="1.0" encoding="UTF-8"?>
+<office:document-meta xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0">
+  <office:meta>
+    <dc:title>Quarterly Report</dc:title>
+    <dc:creator>Alice</dc:creator>
+    <dc:language>en</dc:language>
+    <meta:generator>LibreOffice/7.5</meta:generator>
+    <meta:document-statistic meta:page-count="2"/>
+  </office:meta>
+</office:document-meta>
+"""
+    arch.put("meta.xml", std.bytes.of_str(meta_xml).view_of(), zip.Method.Stored)?
+
+    let content_xml = """
+<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:xlink="http://www.w3.org/1999/xlink">
+  <office:body><office:text>
+    <text:h text:outline-level="1">Overview</text:h>
+    <text:p>Hello<text:s text:c="2"/>world <text:a xlink:href="https://example.com">link</text:a>.</text:p>
+    <text:list>
+      <text:list-item><text:p>First item</text:p></text:list-item>
+      <text:list-item><text:p>Second item</text:p></text:list-item>
+    </text:list>
+    <table:table>
+      <table:table-row>
+        <table:table-cell><text:p>Key</text:p></table:table-cell>
+        <table:table-cell><text:p>Value</text:p></table:table-cell>
+      </table:table-row>
+      <table:table-row>
+        <table:table-cell><text:p>Q4</text:p></table:table-cell>
+        <table:table-cell><text:p>100</text:p></table:table-cell>
+      </table:table-row>
+    </table:table>
+    <draw:frame><draw:image xlink:href="Pictures/logo.png"/></draw:frame>
+    <text:soft-page-break/>
+    <text:p>Page two text</text:p>
+  </office:text></office:body>
+</office:document-content>
+"""
+    arch.put("content.xml", std.bytes.of_str(content_xml).view_of(), zip.Method.Stored)?
+    arch.put("Pictures/logo.png", tiny_png().view_of(), zip.Method.Stored)?
+
+    let bytes = arch.to_bytes()
+    let out = extract(bytes.view_of(), "application/vnd.oasis.opendocument.text", autopsy.Options.default())?
+    assert out.metadata.title == .Some("Quarterly Report")
+    assert out.metadata.author == .Some("Alice")
+    assert out.metadata.language == .Some("en")
+    assert out.metadata.producer == .Some("LibreOffice/7.5")
+    assert out.metadata.page_count == .Some(2u64)
+    assert out.content.contains("# Overview")
+    assert out.content.contains("[link](https://example.com)")
+    assert out.content.contains("- First item")
+    assert out.content.contains("| Key | Value |")
+    assert out.content.contains("Page two text")
+    assert out.pages.len() == 2u64
+    assert out.images.len() == 1u64
+    assert out.images[0].format == "png"
+    assert out.images[0].width == .Some(1u32)
+    assert out.images[0].height == .Some(1u32)
+    assert out.images[0].page == .Some(1u64)
+}
+
+test "synthetic ODS extraction with multiple sheets and huge trailing repeat" {
+    let arch = zip.Archive.new()
+    arch.put("mimetype", std.bytes.of_str("application/vnd.oasis.opendocument.spreadsheet").view_of(), zip.Method.Stored)?
+    let content_xml = """
+<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0">
+  <office:body><office:spreadsheet>
+    <table:table table:name="Sales">
+      <table:table-row>
+        <table:table-cell><text:p>Region</text:p></table:table-cell>
+        <table:table-cell><text:p>Total</text:p></table:table-cell>
+        <table:table-cell table:number-columns-repeated="1024"/>
+      </table:table-row>
+      <table:table-row>
+        <table:table-cell><text:p>North</text:p></table:table-cell>
+        <table:table-cell><text:p>42</text:p></table:table-cell>
+      </table:table-row>
+      <table:table-row table:number-rows-repeated="1048576">
+        <table:table-cell table:number-columns-repeated="1024"/>
+      </table:table-row>
+    </table:table>
+    <table:table table:name="Summary">
+      <table:table-row>
+        <table:table-cell><text:p>Status</text:p></table:table-cell>
+        <table:table-cell><text:p>OK</text:p></table:table-cell>
+      </table:table-row>
+    </table:table>
+  </office:spreadsheet></office:body>
+</office:document-content>
+"""
+    arch.put("content.xml", std.bytes.of_str(content_xml).view_of(), zip.Method.Stored)?
+    let bytes = arch.to_bytes()
+    let out = extract(bytes.view_of(), "application/vnd.oasis.opendocument.spreadsheet", autopsy.Options.default())?
+    assert out.pages.len() == 2u64
+    assert out.pages[0].content.contains("## Sales")
+    assert out.pages[0].content.contains("| North | 42 |")
+    assert out.pages[1].content.contains("## Summary")
+    assert out.pages[1].content.contains("OK")
+}
+
+test "synthetic ODP extraction with slides, notes, and image attribution" {
+    let arch = zip.Archive.new()
+    arch.put("mimetype", std.bytes.of_str("application/vnd.oasis.opendocument.presentation").view_of(), zip.Method.Stored)?
+    let content_xml = """
+<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:presentation="urn:oasis:names:tc:opendocument:xmlns:presentation:1.0" xmlns:xlink="http://www.w3.org/1999/xlink">
+  <office:body><office:presentation>
+    <draw:page draw:name="Intro">
+      <draw:frame><draw:text-box><text:p>Welcome Slide</text:p></draw:text-box></draw:frame>
+      <presentation:notes><draw:frame><draw:text-box><text:p>Say hello</text:p></draw:text-box></draw:frame></presentation:notes>
+    </draw:page>
+    <draw:page draw:name="Data">
+      <draw:frame><draw:image xlink:href="Pictures/chart.png"/></draw:frame>
+      <draw:frame><draw:text-box><text:p>Chart details</text:p></draw:text-box></draw:frame>
+    </draw:page>
+  </office:presentation></office:body>
+</office:document-content>
+"""
+    arch.put("content.xml", std.bytes.of_str(content_xml).view_of(), zip.Method.Stored)?
+    arch.put("Pictures/chart.png", tiny_png().view_of(), zip.Method.Stored)?
+    let bytes = arch.to_bytes()
+    let out = extract(bytes.view_of(), "application/vnd.oasis.opendocument.presentation", autopsy.Options.default())?
+    assert out.pages.len() == 2u64
+    assert out.pages[0].content.contains("Welcome Slide")
+    assert out.pages[0].content.contains("> Notes: Say hello")
+    assert out.pages[1].content.contains("Chart details")
+    assert out.images.len() == 1u64
+    assert out.images[0].page == .Some(2u64)
+}
+
+test "synthetic EPUB extraction with container, OPF, spine order, and image" {
+    let arch = zip.Archive.new()
+    arch.put("mimetype", std.bytes.of_str("application/epub+zip").view_of(), zip.Method.Stored)?
+    let container_xml = """
+<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>
+"""
+    arch.put("META-INF/container.xml", std.bytes.of_str(container_xml).view_of(), zip.Method.Stored)?
+    let opf_xml = """
+<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>My Book</dc:title>
+    <dc:creator>Bob</dc:creator>
+    <dc:publisher>Acme Press</dc:publisher>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest>
+    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+    <item id="ch2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+    <item id="cover" href="images/cover.png" media-type="image/png"/>
+  </manifest>
+  <spine>
+    <itemref idref="ch2"/>
+    <itemref idref="ch1"/>
+  </spine>
+</package>
+"""
+    arch.put("OEBPS/content.opf", std.bytes.of_str(opf_xml).view_of(), zip.Method.Stored)?
+    let ch1 = "<html><body><h1>Chapter One</h1><p>First text.</p></body></html>"
+    let ch2 = "<html><body><h1>Chapter Two</h1><p>Second text.</p></body></html>"
+    arch.put("OEBPS/ch1.xhtml", std.bytes.of_str(ch1).view_of(), zip.Method.Stored)?
+    arch.put("OEBPS/ch2.xhtml", std.bytes.of_str(ch2).view_of(), zip.Method.Stored)?
+    arch.put("OEBPS/images/cover.png", tiny_png().view_of(), zip.Method.Stored)?
+
+    let bytes = arch.to_bytes()
+    let out = extract(bytes.view_of(), "application/epub+zip", autopsy.Options.default())?
+    assert out.metadata.title == .Some("My Book")
+    assert out.metadata.author == .Some("Bob")
+    assert out.metadata.producer == .Some("Acme Press")
+    assert out.pages.len() == 2u64
+    // Spine order puts ch2 before ch1
+    assert out.pages[0].content.contains("Chapter Two")
+    assert out.pages[1].content.contains("Chapter One")
+    assert out.images.len() == 1u64
+    assert out.images[0].format == "png"
+}
+
+test "encrypted ODF manifest returns Error.Encrypted" {
+    let arch = zip.Archive.new()
+    let manifest = """
+<?xml version="1.0" encoding="UTF-8"?>
+<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0">
+  <manifest:file-entry manifest:full-path="content.xml">
+    <manifest:encryption-data manifest:checksum="abc"/>
+  </manifest:file-entry>
+</manifest:manifest>
+"""
+    arch.put("META-INF/manifest.xml", std.bytes.of_str(manifest).view_of(), zip.Method.Stored)?
+    let bytes = arch.to_bytes()
+    assert (try extract(bytes.view_of(), "application/vnd.oasis.opendocument.text", autopsy.Options.default())) is .Err(autopsy.Error.Encrypted)
+}
+
+test "property fuzz arbitrary bytes never panics" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let data = random.bytes(256u64)
+    let opts = autopsy.Options.default()
+    let r1 = try extract(data.view_of(), "application/vnd.oasis.opendocument.text", opts)
+    let r2 = try extract(data.view_of(), "application/vnd.oasis.opendocument.spreadsheet", opts)
+    let r3 = try extract(data.view_of(), "application/vnd.oasis.opendocument.presentation", opts)
+    let r4 = try extract(data.view_of(), "application/epub+zip", opts)
+    assert r1.is_ok() || r1.is_err()
+    assert r2.is_ok() || r2.is_err()
+    assert r3.is_ok() || r3.is_err()
+    assert r4.is_ok() || r4.is_err()
+}
+
+test "real Tika ODT corpus files" {
+    let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-miscoffice-module/src/test/resources/test-documents"
+    let opts = autopsy.Options.default()
+    provide { std.sys.Host } {
+        let d1 = std.sys.Fs.read("$base/testStyles.odt")?
+        let o1 = extract(d1.view_of(), "application/vnd.oasis.opendocument.text", opts)?
+        assert !o1.content.is_empty()
+
+        let d2 = std.sys.Fs.read("$base/testFooter.odt")?
+        let o2 = extract(d2.view_of(), "application/vnd.oasis.opendocument.text", opts)?
+        assert o2.pages.len() >= 1u64
+
+        let d3 = std.sys.Fs.read("$base/versions/LibreOfficeWriter_odt_1.3.odt")?
+        let o3 = extract(d3.view_of(), "application/vnd.oasis.opendocument.text", opts)?
+        assert !o3.content.is_empty()
+
+        let enc = std.sys.Fs.read("$base/testODTEncrypted.odt")?
+        assert (try extract(enc.view_of(), "application/vnd.oasis.opendocument.text", opts)) is .Err(autopsy.Error.Encrypted)
+    }
+}
+
+test "real Tika ODS corpus files" {
+    let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-miscoffice-module/src/test/resources/test-documents"
+    let opts = autopsy.Options.default()
+    provide { std.sys.Host } {
+        let d1 = std.sys.Fs.read("$base/testFooter.ods")?
+        let o1 = extract(d1.view_of(), "application/vnd.oasis.opendocument.spreadsheet", opts)?
+        assert o1.pages.len() >= 1u64
+
+        let d2 = std.sys.Fs.read("$base/versions/LibreOfficeCalc_ods_1.3.ods")?
+        let o2 = extract(d2.view_of(), "application/vnd.oasis.opendocument.spreadsheet", opts)?
+        assert o2.pages.len() >= 1u64
+    }
+}
+
+test "real Tika ODP corpus files" {
+    let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-miscoffice-module/src/test/resources/test-documents"
+    let opts = autopsy.Options.default()
+    provide { std.sys.Host } {
+        let d1 = std.sys.Fs.read("$base/testMasterFooter.odp")?
+        let o1 = extract(d1.view_of(), "application/vnd.oasis.opendocument.presentation", opts)?
+        assert o1.pages.len() >= 1u64
+
+        let d2 = std.sys.Fs.read("$base/versions/LibreOfficeImpress_odp_1.3.odp")?
+        let o2 = extract(d2.view_of(), "application/vnd.oasis.opendocument.presentation", opts)?
+        assert o2.pages.len() >= 1u64
+    }
+}
+
+test "real Tika EPUB corpus files" {
+    let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-miscoffice-module/src/test/resources/test-documents"
+    let opts = autopsy.Options.default()
+    provide { std.sys.Host } {
+        let d1 = std.sys.Fs.read("$base/testEPUB.epub")?
+        let o1 = extract(d1.view_of(), "application/epub+zip", opts)?
+        assert o1.pages.len() >= 1u64
+        assert !o1.content.is_empty()
+
+        let d2 = std.sys.Fs.read("$base/testEPUB_multi-metadata-vals.epub")?
+        let o2 = extract(d2.view_of(), "application/epub+zip", opts)?
+        assert o2.pages.len() >= 1u64
+    }
+}
