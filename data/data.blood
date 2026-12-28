@@ -1,8 +1,28 @@
 namespace autopsy.data
 
 pub fn extract(data: [u8], mime: str, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
-    let _ = data
-    let _ = mime
-    let _ = opts
-    fail autopsy.Error.UnsupportedFormat
+    match mime {
+        "application/vnd.apache.parquet" =>
+            extract_parquet(data, opts)?,
+        "application/vnd.apache.arrow.file"
+        | "application/vnd.apache.arrow.stream" =>
+            extract_arrow(data, mime, opts)?,
+        "application/vnd.sqlite3" =>
+            extract_sqlite(data, opts)?,
+        "audio/flac"
+        | "audio/mpeg"
+        | "audio/ogg"
+        | "video/mp4"
+        | "audio/mp4"
+        | "audio/wav" =>
+            extract_media(data, mime, opts)?,
+        "application/x-elf"
+        | "application/x-mach-binary"
+        | "application/vnd.microsoft.portable-executable"
+        | "application/x-executable" =>
+            extract_binary(data, mime, opts)?,
+        "text/x-source-code" =>
+            extract_source(data, opts)?,
+        _ => fail autopsy.Error.UnsupportedFormat,
+    }
 }

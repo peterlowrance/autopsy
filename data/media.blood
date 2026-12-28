@@ -1,0 +1,548 @@
+namespace autopsy.data
+
+fn rd_u16_le(data: [u8], off: u64) -> u16 {
+    data[off].to_u16() | ((data[off + 1u64].to_u16()) << 8u16)
+}
+
+fn rd_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | ((data[off + 1u64].to_u32()) << 8u32)
+        | ((data[off + 2u64].to_u32()) << 16u32)
+        | ((data[off + 3u64].to_u32()) << 24u32)
+}
+
+fn match_ascii4(data: [u8], off: u64, tag: str) -> bool {
+    if off + 4u64 > data.len() || tag.len() != 4u64 {
+        return false
+    }
+    data[off] == tag.byte(0u64)
+        && data[off + 1u64] == tag.byte(1u64)
+        && data[off + 2u64] == tag.byte(2u64)
+        && data[off + 3u64] == tag.byte(3u64)
+}
+
+fn trim_nul_ascii(data: [u8]) -> str {
+    let end = data.len()
+    while end > 0u64 && (data[end - 1u64] == 0u8 || data[end - 1u64] == 32u8) {
+        end -= 1u64
+    }
+    let start: u64 = 0u64
+    while start < end && data[start] == 0u8 {
+        start += 1u64
+    }
+    decode_utf8_lossy(data[start..end])
+}
+
+fn sniff_img_format(bytes: [u8]) -> str {
+    if bytes.len() >= 3u64 && bytes[0] == 0xFFu8 && bytes[1] == 0xD8u8 && bytes[2] == 0xFFu8 {
+        return "jpeg"
+    }
+    if bytes.len() >= 8u64 && bytes[0] == 0x89u8 && bytes[1] == 0x50u8 && bytes[2] == 0x4Eu8 && bytes[3] == 0x47u8 {
+        return "png"
+    }
+    if bytes.len() >= 4u64 && bytes[0] == 0x47u8 && bytes[1] == 0x49u8 && bytes[2] == 0x46u8 {
+        return "gif"
+    }
+    if bytes.len() >= 12u64 && match_ascii4(bytes, 0u64, "RIFF") && match_ascii4(bytes, 8u64, "WEBP") {
+        return "webp"
+    }
+    "bin"
+}
+
+fn maybe_push_image(
+    mut images: Vec<autopsy.ExtractedImage>,
+    img_bytes: [u8],
+    opts: autopsy.Options,
+) {
+    if !opts.extract_images || img_bytes.is_empty() {
+        return
+    }
+    if images.len() >= opts.limits.max_images || img_bytes.len() > opts.limits.max_image_bytes {
+        return
+    }
+    let fmt = sniff_img_format(img_bytes)
+    let copied: Vec<u8> = Vec.with_capacity(img_bytes.len())
+    for b in img_bytes {
+        copied.push(b)
+    }
+    let idx = images.len()
+    images.push(autopsy.ExtractedImage {
+        index: idx,
+        page: .Some(1u64),
+        format: fmt,
+        width: .None,
+        height: .None,
+        colorspace: .None,
+        bits_per_component: .None,
+        is_mask: false,
+        bbox: .None,
+        data: copied,
+    })
+}
+
+fn parse_vorbis_comments(payload: [u8], mut meta: autopsy.Metadata) {
+    if payload.len() < 8u64 {
+        return
+    }
+    let vendor_len = rd_u32_le(payload, 0u64).to_u64()
+    if 4u64 + vendor_len + 4u64 > payload.len() {
+        return
+    }
+    let pos = 4u64 + vendor_len
+    let count = rd_u32_le(payload, pos).to_u64()
+    pos += 4u64
+    let lim = if count < 128u64 { count } else { 128u64 }
+    for _i in 0..lim {
+        if pos + 4u64 > payload.len() { break }
+        let clen = rd_u32_le(payload, pos).to_u64()
+        pos += 4u64
+        if pos + clen > payload.len() { break }
+        let entry = decode_utf8_lossy(payload[pos..pos + clen])
+        pos += clen
+        let eq = try { entry.find("=")? }
+        if eq is .Ok(idx) {
+            let k = entry[0..idx].clone()
+            let v = entry[idx + 1u64..entry.len()].clone()
+            if k == "TITLE" || k == "title" {
+                meta.title = .Some(v)
+            } else if k == "ARTIST" || k == "artist" {
+                meta.author = .Some(v)
+            } else if k == "ALBUM" || k == "album" {
+                meta.subject = .Some(v)
+            } else if k == "DATE" || k == "date" {
+                meta.created = .Some(v)
+            } else if k != "METADATA_BLOCK_PICTURE" && meta.extra.len() < 64u64 {
+                meta.add_extra(k, v)
+            }
+        }
+    }
+}
+
+fn finish_media_output(title: str, meta: autopsy.Metadata, images: Vec<autopsy.ExtractedImage>, opts: autopsy.Options) -> autopsy.ParseOutput {
+    let max_out = opts.limits.max_output_bytes
+    let trunc = false
+    let buf = std.bytes.Bytes.with_capacity(512u64)
+    trunc = push_bounded(mut buf, "# $title\n\n", max_out, trunc)
+    if meta.title is .Some(t) {
+        trunc = push_bounded(mut buf, "- **Title:** $t\n", max_out, trunc)
+    }
+    if meta.author is .Some(a) {
+        trunc = push_bounded(mut buf, "- **Artist:** $a\n", max_out, trunc)
+    }
+    if meta.subject is .Some(s) {
+        trunc = push_bounded(mut buf, "- **Album:** $s\n", max_out, trunc)
+    }
+    if meta.created is .Some(c) {
+        trunc = push_bounded(mut buf, "- **Date:** $c\n", max_out, trunc)
+    }
+    for e in meta.extra.view_of() {
+        if trunc { break }
+        trunc = push_bounded(mut buf, "- **${e.key}:** ${e.value}\n", max_out, trunc)
+    }
+    if !images.is_empty() && !trunc {
+        trunc = push_bounded(mut buf, "- **Embedded Images:** ${images.len()}\n", max_out, trunc)
+    }
+    let warnings: Vec<str> = []
+    if trunc {
+        warnings.push("output truncated at max_output_bytes")
+    }
+    let content = buf.to_str() catch { std.Malformed => "" }
+    let out_meta = meta.clone()
+    out_meta.page_count = .Some(1u64)
+    autopsy.ParseOutput {
+        metadata: out_meta,
+        content: content.clone(),
+        pages: [autopsy.Page { number: 1u64, content: content, needs_ocr: false, width: .None, height: .None }],
+        images: images.clone(),
+        warnings: warnings,
+    }
+}
+
+fn extract_flac(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    if data.len() < 4u64 || !match_ascii4(data, 0u64, "fLaC") {
+        fail autopsy.Error.Malformed
+    }
+    let meta = autopsy.Metadata.empty()
+    meta.add_extra("format", "FLAC")
+    let images: Vec<autopsy.ExtractedImage> = []
+
+    let probe_res = try { flac.probe(data)? }
+    if probe_res is .Ok(info) {
+        meta.add_extra("sample_rate", std.text.show(info.format.sample_rate))
+        meta.add_extra("channels", std.text.show(info.format.channels))
+        meta.add_extra("bits_per_sample", std.text.show(info.format.bits_per_sample))
+        if info.samples_per_channel > 0u64 && info.format.sample_rate > 0u32 {
+            let secs = info.samples_per_channel / info.format.sample_rate.to_u64()
+            meta.add_extra("duration_seconds", std.text.show(secs))
+        }
+    }
+
+    // Walk metadata blocks for VORBIS_COMMENT (4) and PICTURE (6)
+    let pos: u64 = 4u64
+    for _blk in 0..64u64 {
+        if pos + 4u64 > data.len() { break }
+        let hdr = data[pos]
+        let is_last = (hdr & 0x80u8) != 0u8
+        let btype = hdr & 0x7Fu8
+        let blen = (data[pos + 1u64].to_u64() << 16u64)
+            | (data[pos + 2u64].to_u64() << 8u64)
+            | data[pos + 3u64].to_u64()
+        pos += 4u64
+        if pos + blen > data.len() { break }
+        let payload = data[pos..pos + blen]
+        if btype == 4u8 {
+            parse_vorbis_comments(payload, mut meta)
+        } else if btype == 6u8 && blen >= 32u64 {
+            let mime_len = rd_u32_be(payload, 4u64).to_u64()
+            let desc_off = 8u64 + mime_len
+            if desc_off + 4u64 <= blen {
+                let desc_len = rd_u32_be(payload, desc_off).to_u64()
+                let img_len_off = desc_off + 4u64 + desc_len + 16u64
+                if img_len_off + 4u64 <= blen {
+                    let img_len = rd_u32_be(payload, img_len_off).to_u64()
+                    let img_off = img_len_off + 4u64
+                    if img_off + img_len <= blen {
+                        maybe_push_image(mut images, payload[img_off..img_off + img_len], opts)
+                    }
+                }
+            }
+        }
+        pos += blen
+        if is_last { break }
+    }
+
+    finish_media_output("FLAC Audio", meta, images, opts)
+}
+
+fn synchsafe_u32(data: [u8], off: u64) -> u64 {
+    ((data[off] & 0x7Fu8).to_u64() << 21u64)
+        | ((data[off + 1u64] & 0x7Fu8).to_u64() << 14u64)
+        | ((data[off + 2u64] & 0x7Fu8).to_u64() << 7u64)
+        | (data[off + 3u64] & 0x7Fu8).to_u64()
+}
+
+fn decode_id3_text(payload: [u8]) -> str {
+    if payload.is_empty() {
+        return ""
+    }
+    let enc = payload[0]
+    let body = payload[1u64..payload.len()]
+    if enc == 0u8 || enc == 3u8 {
+        return trim_nul_ascii(body)
+    }
+    // Simple UTF-16 BOM skip / ASCII fallback for UTF-16 frames
+    let start: u64 = 0u64
+    let le = true
+    if body.len() >= 2u64 && body[0] == 0xFFu8 && body[1] == 0xFEu8 {
+        start = 2u64
+        le = true
+    } else if body.len() >= 2u64 && body[0] == 0xFEu8 && body[1] == 0xFFu8 {
+        start = 2u64
+        le = false
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() / 2u64)
+    let i = start
+    while i + 1u64 < body.len() {
+        let code = if le { rd_u16_le(body, i) } else { rd_u16_be(body, i) }
+        if code == 0u16 { break }
+        if code < 128u16 {
+            out.push_byte(code.to_u8())
+        } else {
+            out.push_str("\u{FFFD}")
+        }
+        i += 2u64
+    }
+    out.to_str() catch { std.Malformed => "" }
+}
+
+fn extract_mp3(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
+    let meta = autopsy.Metadata.empty()
+    meta.add_extra("format", "MP3")
+    let images: Vec<autopsy.ExtractedImage> = []
+
+    if data.len() >= 10u64 && data[0] == 0x49u8 && data[1] == 0x44u8 && data[2] == 0x33u8 {
+        let ver = data[3]
+        let tag_size = synchsafe_u32(data, 6u64)
+        let tag_end = if 10u64 + tag_size < data.len() { 10u64 + tag_size } else { data.len() }
+        meta.add_extra("id3_version", "2.$ver")
+
+        let pos: u64 = 10u64
+        if ver == 2u8 {
+            while pos + 6u64 <= tag_end {
+                if data[pos] == 0u8 { break }
+                let id = decode_utf8_lossy(data[pos..pos + 3u64])
+                let fsz = (data[pos + 3u64].to_u64() << 16u64)
+                    | (data[pos + 4u64].to_u64() << 8u64)
+                    | data[pos + 5u64].to_u64()
+                pos += 6u64
+                if fsz == 0u64 || pos + fsz > tag_end { break }
+                let fp = data[pos..pos + fsz]
+                if id == "TT2" {
+                    meta.title = .Some(decode_id3_text(fp))
+                } else if id == "TP1" {
+                    meta.author = .Some(decode_id3_text(fp))
+                } else if id == "TAL" {
+                    meta.subject = .Some(decode_id3_text(fp))
+                } else if id == "TYE" {
+                    meta.created = .Some(decode_id3_text(fp))
+                }
+                pos += fsz
+            }
+        } else {
+            while pos + 10u64 <= tag_end {
+                if data[pos] == 0u8 { break }
+                let id = decode_utf8_lossy(data[pos..pos + 4u64])
+                let fsz = if ver == 4u8 {
+                    synchsafe_u32(data, pos + 4u64)
+                } else {
+                    rd_u32_be(data, pos + 4u64).to_u64()
+                }
+                pos += 10u64
+                if fsz == 0u64 || pos + fsz > tag_end { break }
+                let fp = data[pos..pos + fsz]
+                if id == "TIT2" {
+                    meta.title = .Some(decode_id3_text(fp))
+                } else if id == "TPE1" {
+                    meta.author = .Some(decode_id3_text(fp))
+                } else if id == "TALB" {
+                    meta.subject = .Some(decode_id3_text(fp))
+                } else if id == "TDRC" || id == "TYER" {
+                    meta.created = .Some(decode_id3_text(fp))
+                } else if id == "APIC" && fp.len() > 4u64 {
+                    let enc = fp[0]
+                    let p: u64 = 1u64
+                    while p < fp.len() && fp[p] != 0u8 { p += 1u64 } // skip mime
+                    p += 2u64 // skip NUL + picture type
+                    if enc == 1u8 || enc == 2u8 {
+                        while p + 1u64 < fp.len() && !(fp[p] == 0u8 && fp[p + 1u64] == 0u8) { p += 2u64 }
+                        p += 2u64
+                    } else {
+                        while p < fp.len() && fp[p] != 0u8 { p += 1u64 }
+                        p += 1u64
+                    }
+                    if p < fp.len() {
+                        maybe_push_image(mut images, fp[p..fp.len()], opts)
+                    }
+                }
+                pos += fsz
+            }
+        }
+    }
+
+    // ID3v1 fallback at end of file
+    if data.len() >= 128u64 {
+        let off = data.len() - 128u64
+        if data[off] == 0x54u8 && data[off + 1u64] == 0x41u8 && data[off + 2u64] == 0x47u8 {
+            if meta.title.is_none() {
+                let t = trim_nul_ascii(data[off + 3u64..off + 33u64])
+                if !t.is_empty() { meta.title = .Some(t) }
+            }
+            if meta.author.is_none() {
+                let a = trim_nul_ascii(data[off + 33u64..off + 63u64])
+                if !a.is_empty() { meta.author = .Some(a) }
+            }
+            if meta.subject.is_none() {
+                let al = trim_nul_ascii(data[off + 63u64..off + 93u64])
+                if !al.is_empty() { meta.subject = .Some(al) }
+            }
+            if meta.created.is_none() {
+                let y = trim_nul_ascii(data[off + 93u64..off + 97u64])
+                if !y.is_empty() { meta.created = .Some(y) }
+            }
+        }
+    }
+
+    finish_media_output("MP3 Audio", meta, images, opts)
+}
+
+fn extract_ogg(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    if data.len() < 27u64 || !match_ascii4(data, 0u64, "OggS") {
+        fail autopsy.Error.Malformed
+    }
+    let meta = autopsy.Metadata.empty()
+    meta.add_extra("format", "OGG")
+    let images: Vec<autopsy.ExtractedImage> = []
+
+    let pos: u64 = 0u64
+    for _pg in 0..8u64 {
+        if pos + 27u64 > data.len() || !match_ascii4(data, pos, "OggS") {
+            break
+        }
+        let nsegs = data[pos + 26u64].to_u64()
+        if pos + 27u64 + nsegs > data.len() { break }
+        let body_len: u64 = 0u64
+        for s in 0..nsegs {
+            body_len += data[pos + 27u64 + s].to_u64()
+        }
+        let body_off = pos + 27u64 + nsegs
+        if body_off + body_len > data.len() { break }
+        let body = data[body_off..body_off + body_len]
+        if body.len() >= 16u64 && body[0] == 1u8 && match_ascii4(body, 1u64, "vorb") {
+            let ch = body[11u64].to_u64()
+            let sr = rd_u32_le(body, 12u64)
+            meta.add_extra("codec", "Vorbis")
+            meta.add_extra("channels", std.text.show(ch))
+            meta.add_extra("sample_rate", std.text.show(sr))
+        } else if body.len() >= 7u64 && body[0] == 3u8 && match_ascii4(body, 1u64, "vorb") {
+            parse_vorbis_comments(body[7u64..body.len()], mut meta)
+        } else if body.len() >= 19u64 && match_ascii4(body, 0u64, "Opus") && match_ascii4(body, 4u64, "Head") {
+            meta.add_extra("codec", "Opus")
+            meta.add_extra("channels", std.text.show(body[9u64].to_u64()))
+            meta.add_extra("sample_rate", std.text.show(rd_u32_le(body, 12u64)))
+        } else if body.len() >= 8u64 && match_ascii4(body, 0u64, "Opus") && match_ascii4(body, 4u64, "Tags") {
+            parse_vorbis_comments(body[8u64..body.len()], mut meta)
+        }
+        pos = body_off + body_len
+    }
+
+    finish_media_output("OGG Audio", meta, images, opts)
+}
+
+fn scan_mp4_boxes(data: [u8], start: u64, end: u64, depth: u64, mut meta: autopsy.Metadata, mut images: Vec<autopsy.ExtractedImage>, opts: autopsy.Options) {
+    if depth > 6u64 {
+        return
+    }
+    let pos = start
+    while pos + 8u64 <= end && pos + 8u64 <= data.len() {
+        let sz32 = rd_u32_be(data, pos).to_u64()
+        let hdr_len: u64 = 8u64
+        let box_sz = sz32
+        if sz32 == 1u64 {
+            if pos + 16u64 > end || pos + 16u64 > data.len() { break }
+            box_sz = rd_u64_be(data, pos + 8u64)
+            hdr_len = 16u64
+        } else if sz32 == 0u64 {
+            box_sz = end - pos
+        }
+        if box_sz < hdr_len || pos + box_sz > end || pos + box_sz > data.len() {
+            break
+        }
+        let body_start = pos + hdr_len
+        let body_end = pos + box_sz
+        let btype = data[pos + 4u64..pos + 8u64]
+
+        if match_ascii4(data, pos + 4u64, "ftyp") && body_end - body_start >= 4u64 {
+            meta.add_extra("major_brand", decode_utf8_lossy(data[body_start..body_start + 4u64]))
+        } else if match_ascii4(data, pos + 4u64, "mvhd") && body_end - body_start >= 20u64 {
+            let ver = data[body_start]
+            if ver == 0u8 && body_end - body_start >= 20u64 {
+                let ts = rd_u32_be(data, body_start + 12u64).to_u64()
+                let dur = rd_u32_be(data, body_start + 16u64).to_u64()
+                if ts > 0u64 {
+                    meta.add_extra("duration_seconds", std.text.show(dur / ts))
+                }
+            }
+        } else if match_ascii4(data, pos + 4u64, "moov")
+            || match_ascii4(data, pos + 4u64, "udta")
+            || match_ascii4(data, pos + 4u64, "ilst") {
+            scan_mp4_boxes(data, body_start, body_end, depth + 1u64, mut meta, mut images, opts)
+        } else if match_ascii4(data, pos + 4u64, "meta") && body_end - body_start >= 4u64 {
+            scan_mp4_boxes(data, body_start + 4u64, body_end, depth + 1u64, mut meta, mut images, opts)
+        } else if match_ascii4(data, pos + 4u64, "covr") {
+            if body_end - body_start >= 16u64 && match_ascii4(data, body_start + 4u64, "data") {
+                let dsz = rd_u32_be(data, body_start).to_u64()
+                if dsz > 16u64 && body_start + dsz <= body_end {
+                    maybe_push_image(mut images, data[body_start + 16u64..body_start + dsz], opts)
+                }
+            }
+        } else if btype.len() == 4u64 && btype[0] == 0xA9u8 {
+            if body_end - body_start >= 16u64 && match_ascii4(data, body_start + 4u64, "data") {
+                let dsz = rd_u32_be(data, body_start).to_u64()
+                if dsz > 16u64 && body_start + dsz <= body_end {
+                    let val = decode_utf8_lossy(data[body_start + 16u64..body_start + dsz])
+                    if btype[1] == 0x6Eu8 && btype[2] == 0x61u8 && btype[3] == 0x6Du8 {
+                        meta.title = .Some(val)
+                    } else if btype[1] == 0x41u8 && btype[2] == 0x52u8 && btype[3] == 0x54u8 {
+                        meta.author = .Some(val)
+                    } else if btype[1] == 0x61u8 && btype[2] == 0x6Cu8 && btype[3] == 0x62u8 {
+                        meta.subject = .Some(val)
+                    } else if btype[1] == 0x64u8 && btype[2] == 0x61u8 && btype[3] == 0x79u8 {
+                        meta.created = .Some(val)
+                    } else if btype[1] == 0x74u8 && btype[2] == 0x6Fu8 && btype[3] == 0x6Fu8 {
+                        meta.producer = .Some(val)
+                    }
+                }
+            }
+        }
+        pos = body_end
+    }
+}
+
+fn extract_mp4(data: [u8], mime: str, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    if data.len() < 8u64 {
+        fail autopsy.Error.Malformed
+    }
+    let meta = autopsy.Metadata.empty()
+    meta.add_extra("format", if mime == "audio/mp4" { "M4A / MP4 Audio" } else { "MP4 Video" })
+    let images: Vec<autopsy.ExtractedImage> = []
+    scan_mp4_boxes(data, 0u64, data.len(), 0u64, mut meta, mut images, opts)
+    let title = if mime == "audio/mp4" { "MP4 Audio" } else { "MP4 Video" }
+    finish_media_output(title, meta, images, opts)
+}
+
+fn extract_wav(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    if data.len() < 12u64 || !match_ascii4(data, 0u64, "RIFF") || !match_ascii4(data, 8u64, "WAVE") {
+        fail autopsy.Error.Malformed
+    }
+    let meta = autopsy.Metadata.empty()
+    meta.add_extra("format", "WAV")
+    let byte_rate: u32 = 0u32
+    let data_bytes: u64 = 0u64
+
+    let pos: u64 = 12u64
+    while pos + 8u64 <= data.len() {
+        let csz = rd_u32_le(data, pos + 4u64).to_u64()
+        let cstart = pos + 8u64
+        let cend = if cstart + csz <= data.len() { cstart + csz } else { data.len() }
+        if match_ascii4(data, pos, "fmt ") && cend - cstart >= 16u64 {
+            let ch = rd_u16_le(data, cstart + 2u64)
+            let sr = rd_u32_le(data, cstart + 4u64)
+            byte_rate = rd_u32_le(data, cstart + 8u64)
+            let bps = rd_u16_le(data, cstart + 14u64)
+            meta.add_extra("channels", std.text.show(ch))
+            meta.add_extra("sample_rate", std.text.show(sr))
+            meta.add_extra("bits_per_sample", std.text.show(bps))
+        } else if match_ascii4(data, pos, "data") {
+            data_bytes = cend - cstart
+        } else if match_ascii4(data, pos, "LIST") && cend - cstart >= 4u64 && match_ascii4(data, cstart, "INFO") {
+            let ip = cstart + 4u64
+            while ip + 8u64 <= cend {
+                let isz = rd_u32_le(data, ip + 4u64).to_u64()
+                let istart = ip + 8u64
+                let iend = if istart + isz <= cend { istart + isz } else { cend }
+                let val = trim_nul_ascii(data[istart..iend])
+                if match_ascii4(data, ip, "INAM") {
+                    meta.title = .Some(val)
+                } else if match_ascii4(data, ip, "IART") {
+                    meta.author = .Some(val)
+                } else if match_ascii4(data, ip, "IPRD") {
+                    meta.subject = .Some(val)
+                } else if match_ascii4(data, ip, "ICRD") {
+                    meta.created = .Some(val)
+                } else if match_ascii4(data, ip, "ISFT") {
+                    meta.producer = .Some(val)
+                } else if match_ascii4(data, ip, "ICMT") && meta.extra.len() < 64u64 {
+                    meta.add_extra("comment", val)
+                }
+                ip = iend + (isz & 1u64)
+            }
+        }
+        pos = cend + (csz & 1u64)
+    }
+
+    if byte_rate > 0u32 && data_bytes > 0u64 {
+        meta.add_extra("duration_seconds", std.text.show(data_bytes / byte_rate.to_u64()))
+    }
+    finish_media_output("WAV Audio", meta, [], opts)
+}
+
+pub fn extract_media(data: [u8], mime: str, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    match mime {
+        "audio/flac" => extract_flac(data, opts)?,
+        "audio/mpeg" => extract_mp3(data, opts),
+        "audio/ogg" => extract_ogg(data, opts)?,
+        "video/mp4" | "audio/mp4" => extract_mp4(data, mime, opts)?,
+        "audio/wav" => extract_wav(data, opts)?,
+        _ => fail autopsy.Error.UnsupportedFormat,
+    }
+}
