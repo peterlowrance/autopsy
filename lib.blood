@@ -42,6 +42,10 @@ pub fn Metadata.empty() -> Metadata {
     }
 }
 
+pub fn Metadata.add_extra(mut m: Metadata, key: str, value: str) {
+    m.extra.push(MetaEntry { key: key.clone(), value: value.clone() })
+}
+
 pub fn Metadata.set_extra(m: Metadata, key: str, value: str) -> Metadata {
     let ex = m.extra.clone()
     ex.push(MetaEntry { key: key.clone(), value: value.clone() })
@@ -99,6 +103,39 @@ pub struct ExtractedImage {
     pub data: Vec<u8>
 }
 
+@derive(Eq, Show, std.Json)
+pub struct JsonExtractedImage {
+    pub index: u64
+    pub page: Option<u64>
+    pub format: str
+    pub width: Option<u32>
+    pub height: Option<u32>
+    pub colorspace: Option<str>
+    pub bits_per_component: Option<u8>
+    pub is_mask: bool
+    pub bbox: Option<BBox>
+    pub data_base64: str
+}
+
+@derive(Eq, Show)
+pub struct ParseOutput {
+    pub metadata: Metadata
+    pub content: str
+    pub pages: Vec<Page>
+    pub images: Vec<ExtractedImage>
+    pub warnings: Vec<str>
+}
+
+pub fn ParseOutput.empty() -> ParseOutput {
+    ParseOutput {
+        metadata: Metadata.empty(),
+        content: "",
+        pages: [],
+        images: [],
+        warnings: [],
+    }
+}
+
 @derive(Eq, Show)
 pub struct Document {
     pub mime_type: str
@@ -107,6 +144,17 @@ pub struct Document {
     pub content: str
     pub pages: Vec<Page>
     pub images: Vec<ExtractedImage>
+    pub warnings: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct JsonDocument {
+    pub mime_type: str
+    pub detection_confidence: f64
+    pub metadata: Metadata
+    pub content: str
+    pub pages: Vec<Page>
+    pub images: Vec<JsonExtractedImage>
     pub warnings: Vec<str>
 }
 
@@ -183,50 +231,88 @@ pub fn extract_with(data: [u8], opts: Options) -> Document fails { Error } {
     let det = detect(data, opts.filename_hint)
     let mime = if opts.mime_hint is .Some(m) { m.clone() } else { det.mime_type }
 
-    let (content, pages, metadata, images) = if mime == "application/pdf" {
-        let (c, p, m, imgs) = autopsy.pdf_ext.parse_pdf(data)
-        (c, p, m, imgs)
-    } else if mime == "application/zip" {
-        let (c, p, m) = autopsy.ooxml.parse_ooxml(data)
-        (c, p, m, Vec<ExtractedImage>.new())
-    } else {
-        let (c, p) = autopsy.text.parse_text(data, mime)?
-        (c, p, Metadata.empty(), Vec<ExtractedImage>.new())
+    let out = match mime {
+        "application/pdf" => autopsy.pdf_ext.extract(data, mime, opts)?,
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        | "application/vnd.openxmlformats-officedocument.presentationml.presentation" =>
+            autopsy.ooxml.extract(data, mime, opts)?,
+        "application/vnd.oasis.opendocument.text"
+        | "application/vnd.oasis.opendocument.spreadsheet"
+        | "application/vnd.oasis.opendocument.presentation"
+        | "application/epub+zip" =>
+            autopsy.odf.extract(data, mime, opts)?,
+        "application/msword"
+        | "application/vnd.ms-excel"
+        | "application/vnd.ms-powerpoint"
+        | "application/vnd.ms-outlook"
+        | "application/x-ole-storage" =>
+            autopsy.ole2.extract(data, mime, opts)?,
+        "image/jpeg"
+        | "image/png"
+        | "image/webp"
+        | "image/gif"
+        | "image/tiff"
+        | "image/bmp"
+        | "image/svg+xml" =>
+            autopsy.detect.extract_image(data, mime, opts)?,
+        "text/html"
+        | "application/xhtml+xml"
+        | "message/rfc822"
+        | "application/rtf"
+        | "text/rtf"
+        | "application/xml"
+        | "text/xml"
+        | "text/markdown"
+        | "text/csv"
+        | "text/tab-separated-values"
+        | "application/json"
+        | "application/yaml"
+        | "text/yaml"
+        | "application/toml"
+        | "text/plain" =>
+            autopsy.text.extract(data, mime, opts)?,
+        _ => fail Error.UnsupportedFormat,
     }
 
     Document {
         mime_type: mime,
         detection_confidence: det.confidence,
-        metadata: metadata,
-        content: content,
-        pages: pages,
-        images: images,
-        warnings: [],
+        metadata: out.metadata,
+        content: out.content,
+        pages: out.pages,
+        images: out.images,
+        warnings: out.warnings,
     }
 }
 
 pub fn to_json(doc: Document) -> str {
-    let sb = ""
-    sb.push("{")
-    sb.push("\"mime_type\": ")
-    sb.push("\"${doc.mime_type}\"")
-    sb.push(", \"detection_confidence\": ")
-    sb.push_u64(doc.detection_confidence.to_u64())
-    sb.push(", \"content\": ")
-    sb.push("\"${doc.content}\"")
-    sb.push(", \"images\": [")
-    let i = 0u64
+    let jimages: Vec<JsonExtractedImage> = []
     for img in doc.images.view_of() {
-        if i > 0u64 {
-            sb.push(", ")
-        }
-        i += 1u64
         let b64 = std.enc.base64_str(img.data.view_of(), std.enc.Base64.Standard)
-        sb.push("{\"index\": ${img.index}, \"format\": \"${img.format}\", \"data_base64\": \"${b64}\"}")
+        jimages.push(JsonExtractedImage {
+            index: img.index,
+            page: img.page,
+            format: img.format.clone(),
+            width: img.width,
+            height: img.height,
+            colorspace: img.colorspace.clone(),
+            bits_per_component: img.bits_per_component,
+            is_mask: img.is_mask,
+            bbox: img.bbox,
+            data_base64: b64,
+        })
     }
-    sb.push("]")
-    sb.push("}")
-    sb
+    let jdoc = JsonDocument {
+        mime_type: doc.mime_type.clone(),
+        detection_confidence: doc.detection_confidence,
+        metadata: doc.metadata.clone(),
+        content: doc.content.clone(),
+        pages: doc.pages.clone(),
+        images: jimages,
+        warnings: doc.warnings.clone(),
+    }
+    std.json.encode(jdoc)
 }
 
 test "limits and options default" {
@@ -240,7 +326,22 @@ test "empty input error" {
     assert (try extract([])) is .Err(Error.EmptyInput)
 }
 
-test "to_json base64 encoding" {
+test "to_json roundtrip escaping and full fields" {
+    let meta = Metadata.empty()
+    meta.add_extra("custom_key", "custom_value")
+    let meta = Metadata {
+        title: .Some("Report \"Q4\""),
+        author: .Some("Alice"),
+        subject: .None,
+        creator: .None,
+        producer: .None,
+        created: .None,
+        modified: .None,
+        language: .Some("en"),
+        page_count: .Some(2u64),
+        extra: meta.extra,
+    }
+    let bbox = BBox { x0: 10.0, y0: 20.0, x1: 110.0, y1: 120.0 }
     let img = ExtractedImage {
         index: 0u64,
         page: .Some(1u64),
@@ -250,21 +351,42 @@ test "to_json base64 encoding" {
         colorspace: .Some("rgb"),
         bits_per_component: .Some(8u8),
         is_mask: false,
-        bbox: .None,
+        bbox: .Some(bbox),
         data: [72u8, 101u8, 108u8, 108u8, 111u8],
+    }
+    let page = Page {
+        number: 1u64,
+        content: "Line 1\nLine \"2\" \\ end",
+        needs_ocr: false,
+        width: .Some(612.0),
+        height: .Some(792.0),
     }
     let doc = Document {
         mime_type: "text/plain",
-        detection_confidence: 1.0,
-        metadata: Metadata.empty(),
-        content: "Hello World",
-        pages: [],
+        detection_confidence: 0.95,
+        metadata: meta,
+        content: "Hello \"World\" \\ line1\nline2",
+        pages: [page],
         images: [img],
-        warnings: [],
+        warnings: ["minor warning"],
     }
     let json = to_json(doc)
     assert json.contains("data_base64")
     assert json.contains("SGVsbG8=")
+
+    let decoded = std.json.decode<JsonDocument>(json)?
+    assert decoded.mime_type == "text/plain"
+    assert decoded.detection_confidence == 0.95
+    assert decoded.content == "Hello \"World\" \\ line1\nline2"
+    assert decoded.metadata.title == .Some("Report \"Q4\"")
+    assert decoded.metadata.page_count == .Some(2u64)
+    assert decoded.metadata.extra.len() == 1u64
+    assert decoded.pages.len() == 1u64
+    assert decoded.pages[0].content == "Line 1\nLine \"2\" \\ end"
+    assert decoded.images.len() == 1u64
+    assert decoded.images[0].data_base64 == "SGVsbG8="
+    assert decoded.images[0].bbox == .Some(bbox)
+    assert decoded.warnings.len() == 1u64
 }
 
 test "corpus smoke test from tika" {
@@ -276,6 +398,12 @@ test "corpus smoke test from tika" {
             std.Malformed => "fallback test content",
         }
     }
-    let doc = extract(std.bytes.of_str(tika_readme).view_of())?
+    let opts = Options {
+        limits: Limits.default(),
+        extract_images: true,
+        filename_hint: .Some("README.md"),
+        mime_hint: .Some("text/plain"),
+    }
+    let doc = extract_with(std.bytes.of_str(tika_readme).view_of(), opts)?
     assert doc.content.len() > 0u64
 }

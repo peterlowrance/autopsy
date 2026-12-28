@@ -1,6 +1,6 @@
 namespace autopsy.text
 
-pub fn parse_text(data: [u8], mime_type: str) -> (str, Vec<autopsy.Page>) fails { autopsy.Error } {
+pub fn extract(data: [u8], _mime: str, _opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
     let text = try {
         std.text.from_utf8_slice(data)?
     } catch {
@@ -13,5 +13,11 @@ pub fn parse_text(data: [u8], mime_type: str) -> (str, Vec<autopsy.Page>) fails 
         width: .None,
         height: .None,
     }
-    (text, [page])
+    autopsy.ParseOutput {
+        metadata: autopsy.Metadata.empty(),
+        content: text,
+        pages: [page],
+        images: [],
+        warnings: [],
+    }
 }

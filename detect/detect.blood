@@ -8,7 +8,7 @@ pub fn detect_format(data: [u8], filename_hint: Option<str>) -> (str, f64, Optio
         return ("application/zip", 0.95, .Some("zip"))
     }
     if filename_hint is .Some(name) {
-        if name.ends_with(".txt") {
+        if name.ends_with(".txt") || name.ends_with(".md") {
             return ("text/plain", 0.90, .Some("txt"))
         }
         if name.ends_with(".html") || name.ends_with(".htm") {
@@ -22,4 +22,8 @@ pub fn detect_format(data: [u8], filename_hint: Option<str>) -> (str, f64, Optio
         }
     }
     ("application/octet-stream", 0.50, .None)
+}
+
+pub fn extract_image(_data: [u8], _mime: str, _opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    fail autopsy.Error.UnsupportedFormat
 }
