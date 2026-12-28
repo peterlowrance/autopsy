@@ -12,6 +12,8 @@ priv fn make_opts(mime: str) -> autopsy.Options {
         extract_images: true,
         filename_hint: .None,
         mime_hint: .Some(mime.clone()),
+        password: .None,
+        readability: false,
     }
 }
 

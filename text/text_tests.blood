@@ -48,6 +48,8 @@ test "html max_output_bytes truncation" {
         extract_images: true,
         filename_hint: .None,
         mime_hint: .None,
+        password: .None,
+        readability: false,
     }
     let out = extract(std.bytes.of_str(html_src).view_of(), "text/html", opts)?
     assert out.content.len() <= 10u64

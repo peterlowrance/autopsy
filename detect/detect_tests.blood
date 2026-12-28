@@ -132,6 +132,8 @@ test "extract_image respects limits" {
         extract_images: true,
         filename_hint: .None,
         mime_hint: .None,
+        password: .None,
+        readability: false,
     }
     let out = extract_image(svg.view_of(), "image/svg+xml", opts)?
     assert out.images.is_empty()
@@ -149,6 +151,8 @@ test "extract_image respects limits" {
         extract_images: true,
         filename_hint: .None,
         mime_hint: .None,
+        password: .None,
+        readability: false,
     }
     assert (try extract_image(svg.view_of(), "image/svg+xml", small_opts)) is .Err(autopsy.Error.LimitExceeded)
 }

@@ -185,6 +185,8 @@ pub struct Options {
     pub extract_images: bool
     pub filename_hint: Option<str>
     pub mime_hint: Option<str>
+    pub password: Option<str>
+    pub readability: bool
 }
 
 pub fn Options.default() -> Options {
@@ -193,6 +195,8 @@ pub fn Options.default() -> Options {
         extract_images: true,
         filename_hint: .None,
         mime_hint: .None,
+        password: .None,
+        readability: false,
     }
 }
 
@@ -235,8 +239,15 @@ pub fn extract_with(data: [u8], opts: Options) -> Document fails { Error } {
         "application/pdf" => autopsy.pdf_ext.extract(data, mime, opts)?,
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        | "application/vnd.openxmlformats-officedocument.presentationml.presentation" =>
+        | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        | "application/vnd.ms-excel.sheet.binary.macroenabled.12"
+        | "application/vnd.ms-visio.drawing.main+xml"
+        | "application/vnd.ms-xpsdocument" =>
             autopsy.ooxml.extract(data, mime, opts)?,
+        "application/vnd.apple.pages"
+        | "application/vnd.apple.numbers"
+        | "application/vnd.apple.keynote" =>
+            autopsy.iwork.extract(data, mime, opts)?,
         "application/vnd.oasis.opendocument.text"
         | "application/vnd.oasis.opendocument.spreadsheet"
         | "application/vnd.oasis.opendocument.presentation"
@@ -246,7 +257,11 @@ pub fn extract_with(data: [u8], opts: Options) -> Document fails { Error } {
         | "application/vnd.ms-excel"
         | "application/vnd.ms-powerpoint"
         | "application/vnd.ms-outlook"
-        | "application/x-ole-storage" =>
+        | "application/x-ole-storage"
+        | "application/onenote"
+        | "application/x-mspublisher"
+        | "application/vnd.visio"
+        | "application/vnd.ms-outlook-pst" =>
             autopsy.ole2.extract(data, mime, opts)?,
         "image/jpeg"
         | "image/png"
@@ -254,8 +269,50 @@ pub fn extract_with(data: [u8], opts: Options) -> Document fails { Error } {
         | "image/gif"
         | "image/tiff"
         | "image/bmp"
-        | "image/svg+xml" =>
+        | "image/svg+xml"
+        | "image/heic"
+        | "image/heif"
+        | "image/avif"
+        | "image/jxl"
+        | "image/vnd.adobe.photoshop"
+        | "image/x-icon" =>
             autopsy.detect.extract_image(data, mime, opts)?,
+        "application/x-ipynb+json"
+        | "application/mbox"
+        | "application/vnd.ms-tnef"
+        | "text/calendar"
+        | "text/vcard"
+        | "application/vnd.wordperfect"
+        | "application/x-hwp"
+        | "application/vnd.ms-htmlhelp"
+        | "application/x-mobipocket-ebook"
+        | "application/x-fictionbook+xml"
+        | "application/vnd.oasis.opendocument.text-flat-xml"
+        | "application/vnd.oasis.opendocument.spreadsheet-flat-xml"
+        | "application/vnd.oasis.opendocument.presentation-flat-xml"
+        | "application/rss+xml"
+        | "application/atom+xml"
+        | "application/x-subrip"
+        | "text/vtt"
+        | "application/warc"
+        | "application/wacz" =>
+            autopsy.formats.extract(data, mime, opts)?,
+        "application/vnd.apache.parquet"
+        | "application/vnd.apache.arrow.file"
+        | "application/vnd.apache.arrow.stream"
+        | "application/vnd.sqlite3"
+        | "audio/flac"
+        | "audio/mpeg"
+        | "audio/ogg"
+        | "video/mp4"
+        | "audio/mp4"
+        | "audio/wav"
+        | "application/x-elf"
+        | "application/x-mach-binary"
+        | "application/vnd.microsoft.portable-executable"
+        | "application/x-executable"
+        | "text/x-source-code" =>
+            autopsy.data.extract(data, mime, opts)?,
         "text/html"
         | "application/xhtml+xml"
         | "message/rfc822"
@@ -403,6 +460,8 @@ test "corpus smoke test from tika" {
         extract_images: true,
         filename_hint: .Some("README.md"),
         mime_hint: .Some("text/plain"),
+        password: .None,
+        readability: false,
     }
     let doc = extract_with(std.bytes.of_str(tika_readme).view_of(), opts)?
     assert doc.content.len() > 0u64

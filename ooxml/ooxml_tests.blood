@@ -85,6 +85,8 @@ test "docx synthetic headings lists hyperlinks tables pages core props and media
         extract_images: false,
         filename_hint: .None,
         mime_hint: .None,
+        password: .None,
+        readability: false,
     }
     let out2 = extract(bytes.view_of(), DOCX_MIME, opts_no_img)?
     assert out2.images.is_empty()

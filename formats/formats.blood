@@ -1,0 +1,8 @@
+namespace autopsy.formats
+
+pub fn extract(data: [u8], mime: str, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    let _ = data
+    let _ = mime
+    let _ = opts
+    fail autopsy.Error.UnsupportedFormat
+}
