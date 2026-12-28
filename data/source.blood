@@ -1,0 +1,165 @@
+namespace autopsy.data
+
+fn ext_to_syntax_name(filename: str) -> str {
+    let dot_pos = filename.len()
+    let i = filename.len()
+    while i > 0u64 {
+        i -= 1u64
+        if filename.byte(i) == 46u8 { // '.'
+            dot_pos = i
+            break
+        }
+        if filename.byte(i) == 47u8 || filename.byte(i) == 92u8 { // '/' or '\'
+            break
+        }
+    }
+    if dot_pos == filename.len() {
+        return "generic"
+    }
+    let ext = filename[dot_pos + 1u64..filename.len()]
+    match ext {
+        "blood" => "blood",
+        "rs" => "rust",
+        "swift" => "swift",
+        "kt" | "kts" => "kotlin",
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => "typescript",
+        "py" | "pyi" => "python",
+        "sh" | "bash" | "zsh" => "shell",
+        "json" => "json",
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" => "c",
+        "sql" => "sql",
+        "yaml" | "yml" => "yaml",
+        "toml" => "toml",
+        "diff" | "patch" => "diff",
+        _ => "generic",
+    }
+}
+
+fn lang_label(lang: syntax.Lang) -> str {
+    match lang {
+        .Blood => "blood",
+        .Rust => "rust",
+        .Swift => "swift",
+        .Kotlin => "kotlin",
+        .WebScript => "typescript",
+        .Python => "python",
+        .Shell => "sh",
+        .Json => "json",
+        .C => "c",
+        .Sql => "sql",
+        .Config => "yaml",
+        .Diff => "diff",
+        .Generic => "text",
+        .Plain => "text",
+    }
+}
+
+fn decode_utf8_lossy(data: [u8]) -> str {
+    let res = try { std.text.from_utf8_slice(data)? }
+    match res {
+        .Ok(s) => s,
+        .Err(_) => {
+            let out = std.bytes.Bytes.with_capacity(data.len())
+            let i: u64 = 0u64
+            while i < data.len() {
+                let b = data[i]
+                if b < 128u8 {
+                    out.push_byte(b)
+                    i += 1u64
+                } else {
+                    out.push_str("\u{FFFD}")
+                    i += 1u64
+                }
+            }
+            match try { out.to_str()? } {
+                .Ok(s) => s,
+                .Err(_) => "\u{FFFD}",
+            }
+        }
+    }
+}
+
+fn bytes_to_str(buf: std.bytes.Bytes) -> str {
+    decode_utf8_lossy(buf.view_of())
+}
+
+pub fn extract_source(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
+    let hint = match opts.filename_hint {
+        .Some(h) => ext_to_syntax_name(h),
+        .None => "generic",
+    }
+    let lang = syntax.lang_from_name(hint)
+    let label = lang_label(lang)
+    let text = decode_utf8_lossy(data)
+
+    let lexer = syntax.start(hint)
+    let line_count: u64 = 0u64
+    let token_count: u64 = 0u64
+    let comment_count: u64 = 0u64
+    let spans: Vec<syntax.Span> = []
+
+    let lines = text.lines()
+    for line in lines.view_of() {
+        line_count += 1u64
+        spans.clear()
+        syntax.lex_line(mut lexer, line, mut spans)
+        for sp in spans.view_of() {
+            if sp.tone != .Plain {
+                token_count += 1u64
+            }
+            if sp.tone == .Comment {
+                comment_count += 1u64
+            }
+        }
+    }
+
+    let meta = autopsy.Metadata.empty()
+    meta.language = .Some(label.clone())
+    meta.page_count = .Some(1u64)
+    if opts.filename_hint is .Some(h) {
+        meta.title = .Some(h.clone())
+    }
+    meta.add_extra("lines", std.text.show(line_count))
+    meta.add_extra("tokens", std.text.show(token_count))
+    meta.add_extra("comments", std.text.show(comment_count))
+
+    let max_out = opts.limits.max_output_bytes
+    let warnings: Vec<str> = []
+    let buf = std.bytes.Bytes.with_capacity(if text.len() + 32u64 < max_out { text.len() + 32u64 } else { max_out })
+    buf.push_str("```")
+    buf.push_str(label)
+    buf.push_str("\n")
+    let body_budget = if max_out > buf.len() + 5u64 { max_out - buf.len() - 5u64 } else { 0u64 }
+    if text.len() <= body_budget {
+        buf.push_str(text)
+    } else {
+        let cut = text.floor_char_boundary(body_budget)
+        buf.push_str(text[0..cut])
+        warnings.push("output truncated at max_output_bytes")
+    }
+    if buf.len() > 0u64 {
+        let v = buf.view_of()
+        if v[v.len() - 1u64] != 10u8 {
+            buf.push_str("\n")
+        }
+    }
+    buf.push_str("```\n")
+    let content = bytes_to_str(buf)
+
+    let pages: Vec<autopsy.Page> = [
+        autopsy.Page {
+            number: 1u64,
+            content: content.clone(),
+            needs_ocr: false,
+            width: .None,
+            height: .None,
+        }
+    ]
+    autopsy.ParseOutput {
+        metadata: meta,
+        content: content,
+        pages: pages,
+        images: [],
+        warnings: warnings,
+    }
+}

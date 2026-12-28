@@ -1,0 +1,109 @@
+namespace autopsy.data
+
+fn arrow_type_name(dt: arrow.DataType) -> str {
+    match dt {
+        .Null => "Null",
+        .Boolean => "Boolean",
+        .Int8 => "Int8",
+        .Int16 => "Int16",
+        .Int32 => "Int32",
+        .Int64 => "Int64",
+        .UInt8 => "UInt8",
+        .UInt16 => "UInt16",
+        .UInt32 => "UInt32",
+        .UInt64 => "UInt64",
+        .Float32 => "Float32",
+        .Float64 => "Float64",
+        .Utf8 => "Utf8",
+        .LargeUtf8 => "LargeUtf8",
+        .Binary => "Binary",
+        .LargeBinary => "LargeBinary",
+        .FixedSizeBinary { byte_width } => "FixedSizeBinary($byte_width)",
+        .Date32 => "Date32",
+        .Date64 => "Date64",
+        .Time32 { .. } => "Time32",
+        .Time64 { .. } => "Time64",
+        .Timestamp { .. } => "Timestamp",
+        .Duration { .. } => "Duration",
+        .Decimal128 { precision, scale } => "Decimal128($precision, $scale)",
+        .List { .. } => "List",
+        .LargeList { .. } => "LargeList",
+        .FixedSizeList { .. } => "FixedSizeList",
+        .Struct { .. } => "Struct",
+        .Dictionary { .. } => "Dictionary",
+    }
+}
+
+pub fn extract_arrow(data: [u8], mime: str, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    let is_file = mime == "application/vnd.apache.arrow.file"
+    let read_res = if is_file {
+        try { arrow.read_file(data)? }
+    } else {
+        try { arrow.read_stream(data)? }
+    }
+    let .Ok((schema, batches)) = read_res else {
+        fail autopsy.Error.Malformed
+    }
+
+    let total_rows: u64 = 0u64
+    for b in batches.view_of() {
+        total_rows += b.num_rows()
+    }
+
+    let meta = autopsy.Metadata.empty()
+    meta.add_extra("format", if is_file { "Arrow IPC File" } else { "Arrow IPC Stream" })
+    meta.add_extra("columns", std.text.show(schema.fields.len()))
+    meta.add_extra("batches", std.text.show(batches.len()))
+    meta.add_extra("rows", std.text.show(total_rows))
+    meta.page_count = .Some(1u64)
+
+    for kv in schema.metadata.view_of() {
+        if meta.extra.len() < 64u64 {
+            meta.add_extra(kv.key, kv.value)
+        }
+    }
+
+    let max_out = opts.limits.max_output_bytes
+    let trunc = false
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    let title = if is_file { "# Apache Arrow IPC File\n\n" } else { "# Apache Arrow IPC Stream\n\n" }
+    trunc = push_bounded(mut buf, title, max_out, trunc)
+    trunc = push_bounded(mut buf, "- **Columns:** ${schema.fields.len()}\n", max_out, trunc)
+    trunc = push_bounded(mut buf, "- **Batches:** ${batches.len()}\n", max_out, trunc)
+    trunc = push_bounded(mut buf, "- **Total Rows:** $total_rows\n", max_out, trunc)
+
+    if !schema.fields.is_empty() && !trunc {
+        trunc = push_bounded(mut buf, "\n## Schema\n\n| # | Name | Type | Nullable |\n|---|---|---|---|\n", max_out, trunc)
+        let lim = if schema.fields.len() < 256u64 { schema.fields.len() } else { 256u64 }
+        for i in 0..lim {
+            if trunc { break }
+            let f = schema.fields[i]
+            let tn = arrow_type_name(f.data_type)
+            let nb = if f.nullable { "yes" } else { "no" }
+            trunc = push_bounded(mut buf, "| $i | `${f.name}` | $tn | $nb |\n", max_out, trunc)
+        }
+    }
+
+    if !batches.is_empty() && !trunc {
+        trunc = push_bounded(mut buf, "\n## Record Batches\n\n| # | Rows | Columns |\n|---|---|---|\n", max_out, trunc)
+        let lim_b = if batches.len() < 128u64 { batches.len() } else { 128u64 }
+        for i in 0..lim_b {
+            if trunc { break }
+            let b = batches[i]
+            trunc = push_bounded(mut buf, "| $i | ${b.num_rows()} | ${b.num_columns()} |\n", max_out, trunc)
+        }
+    }
+
+    let warnings: Vec<str> = []
+    if trunc {
+        warnings.push("output truncated at max_output_bytes")
+    }
+    let content = bytes_to_str(buf)
+    autopsy.ParseOutput {
+        metadata: meta,
+        content: content.clone(),
+        pages: [autopsy.Page { number: 1u64, content: content, needs_ocr: false, width: .None, height: .None }],
+        images: [],
+        warnings: warnings,
+    }
+}

@@ -1,0 +1,98 @@
+namespace autopsy.data
+
+fn parquet_phys_type_name(t: parquet.PhysicalType) -> str {
+    match t {
+        .Boolean => "BOOLEAN",
+        .Int32 => "INT32",
+        .Int64 => "INT64",
+        .Int96 => "INT96",
+        .Float => "FLOAT",
+        .Double => "DOUBLE",
+        .ByteArray => "BYTE_ARRAY",
+        .FixedLenByteArray => "FIXED_LEN_BYTE_ARRAY",
+    }
+}
+
+fn parquet_rep_name(r: parquet.RepetitionType) -> str {
+    match r {
+        .Required => "REQUIRED",
+        .Optional => "OPTIONAL",
+        .Repeated => "REPEATED",
+    }
+}
+
+pub fn extract_parquet(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    let meta_res = try { parquet.read_metadata_slice(data)? }
+    let .Ok(pmeta) = meta_res else {
+        fail autopsy.Error.Malformed
+    }
+
+    let meta = autopsy.Metadata.empty()
+    if pmeta.created_by is .Some(cb) {
+        meta.producer = .Some(cb.clone())
+    }
+    meta.add_extra("format", "Parquet")
+    meta.add_extra("version", std.text.show(pmeta.version))
+    meta.add_extra("rows", std.text.show(pmeta.num_rows))
+    meta.add_extra("columns", std.text.show(pmeta.leaves.len()))
+    meta.add_extra("row_groups", std.text.show(pmeta.row_groups.len()))
+    meta.page_count = .Some(1u64)
+
+    for kv in pmeta.key_value_metadata.view_of() {
+        if kv.value is .Some(v) {
+            if meta.extra.len() < 64u64 {
+                meta.add_extra(kv.key, v)
+            }
+        }
+    }
+
+    let max_out = opts.limits.max_output_bytes
+    let trunc = false
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    trunc = push_bounded(mut buf, "# Apache Parquet\n\n", max_out, trunc)
+    trunc = push_bounded(mut buf, "- **Version:** ${pmeta.version}\n", max_out, trunc)
+    trunc = push_bounded(mut buf, "- **Rows:** ${pmeta.num_rows}\n", max_out, trunc)
+    trunc = push_bounded(mut buf, "- **Columns:** ${pmeta.leaves.len()}\n", max_out, trunc)
+    trunc = push_bounded(mut buf, "- **Row Groups:** ${pmeta.row_groups.len()}\n", max_out, trunc)
+    if pmeta.created_by is .Some(cb) {
+        trunc = push_bounded(mut buf, "- **Created By:** $cb\n", max_out, trunc)
+    }
+
+    if !pmeta.leaves.is_empty() && !trunc {
+        trunc = push_bounded(mut buf, "\n## Schema\n\n| # | Name | Type | Repetition |\n|---|---|---|---|\n", max_out, trunc)
+        let lim_cols = if pmeta.leaves.len() < 256u64 { pmeta.leaves.len() } else { 256u64 }
+        for i in 0..lim_cols {
+            if trunc { break }
+            let leaf = pmeta.leaves[i]
+            let tn = parquet_phys_type_name(leaf.phys_type)
+            let rn = parquet_rep_name(leaf.repetition)
+            trunc = push_bounded(mut buf, "| $i | `${leaf.name}` | $tn | $rn |\n", max_out, trunc)
+        }
+        if pmeta.leaves.len() > lim_cols && !trunc {
+            trunc = push_bounded(mut buf, "\n*(schema truncated)*\n", max_out, trunc)
+        }
+    }
+
+    if !pmeta.row_groups.is_empty() && !trunc {
+        trunc = push_bounded(mut buf, "\n## Row Groups\n\n| # | Rows | Total Byte Size |\n|---|---|---|\n", max_out, trunc)
+        let lim_rg = if pmeta.row_groups.len() < 128u64 { pmeta.row_groups.len() } else { 128u64 }
+        for i in 0..lim_rg {
+            if trunc { break }
+            let rg = pmeta.row_groups[i]
+            trunc = push_bounded(mut buf, "| $i | ${rg.num_rows} | ${rg.total_byte_size} |\n", max_out, trunc)
+        }
+    }
+
+    let warnings: Vec<str> = []
+    if trunc {
+        warnings.push("output truncated at max_output_bytes")
+    }
+    let content = bytes_to_str(buf)
+    autopsy.ParseOutput {
+        metadata: meta,
+        content: content.clone(),
+        pages: [autopsy.Page { number: 1u64, content: content, needs_ocr: false, width: .None, height: .None }],
+        images: [],
+        warnings: warnings,
+    }
+}

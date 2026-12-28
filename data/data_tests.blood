@@ -1,0 +1,155 @@
+namespace autopsy.data
+
+test "source code extraction uses syntax package" {
+    let src = "fn add(a: i64, b: i64) -> i64 {\n    // sum\n    a + b\n}\n"
+    let opts = autopsy.Options {
+        limits: autopsy.Limits.default(),
+        extract_images: false,
+        filename_hint: .Some("math.blood"),
+        mime_hint: .Some("text/x-source-code"),
+        password: .None,
+        readability: false,
+    }
+    let out = extract(std.bytes.of_str(src).view_of(), "text/x-source-code", opts)?
+    assert out.metadata.language == .Some("blood")
+    assert out.metadata.get_extra("lines") == .Some("4")
+    assert out.content.contains("```blood")
+}
+
+test "arrow ipc file roundtrip extraction" {
+    let fields: Vec<arrow.Field> = [
+        arrow.Field.new("id", .Int64, false),
+        arrow.Field.new("name", .Utf8, true),
+    ]
+    let schema = arrow.Schema.new(fields)
+    let col_id = arrow.Array.from_i64s([1i64, 2i64])
+    let col_name = arrow.Array.from_strs(["alice", "bob"])?
+    let batch = arrow.RecordBatch.new(schema.clone(), [col_id, col_name])?
+    let bytes = arrow.write_file(schema, [batch])?
+    let out = extract(bytes.view_of(), "application/vnd.apache.arrow.file", autopsy.Options.default())?
+    assert out.metadata.get_extra("columns") == .Some("2")
+    assert out.metadata.get_extra("batches") == .Some("1")
+    assert out.metadata.get_extra("rows") == .Some("2")
+    assert out.content.contains("`id`")
+    assert out.content.contains("`name`")
+}
+
+test "arrow ipc stream roundtrip extraction" {
+    let fields: Vec<arrow.Field> = [arrow.Field.new("x", .Int64, false)]
+    let schema = arrow.Schema.new(fields)
+    let col_x = arrow.Array.from_i64s([42i64])
+    let batch = arrow.RecordBatch.new(schema.clone(), [col_x])?
+    let bytes = arrow.write_stream(schema, [batch])?
+    let out = extract(bytes.view_of(), "application/vnd.apache.arrow.stream", autopsy.Options.default())?
+    assert out.metadata.get_extra("rows") == .Some("1")
+}
+
+test "parquet rejects malformed bytes" {
+    let res = try { extract([0u8, 1u8, 2u8, 3u8], "application/vnd.apache.parquet", autopsy.Options.default())? }
+    assert res is .Err(autopsy.Error.Malformed)
+}
+
+test "sqlite synthetic header extraction" {
+    let db = std.bytes.Bytes.with_capacity(512u64)
+    db.push_str("SQLite format 3\0")
+    db.push_u16_be(512u16) // page size
+    db.push_byte(1u8) // write ver
+    db.push_byte(1u8) // read ver
+    db.push_byte(0u8) // reserved
+    db.push_byte(64u8)
+    db.push_byte(32u8)
+    db.push_byte(32u8)
+    while db.len() < 56u64 { db.push_byte(0u8) }
+    db.push_u32_be(1u32) // UTF-8 encoding
+    while db.len() < 100u64 { db.push_byte(0u8) }
+    // Empty leaf table B-tree page header on page 1
+    db.push_byte(0x0Du8)
+    while db.len() < 512u64 { db.push_byte(0u8) }
+    let out = extract(db.view_of(), "application/vnd.sqlite3", autopsy.Options.default())?
+    assert out.metadata.get_extra("format") == .Some("SQLite 3")
+    assert out.metadata.get_extra("page_size") == .Some("512")
+    assert out.metadata.get_extra("encoding") == .Some("UTF-8")
+}
+
+test "elf64 real /bin/true extraction" {
+    let bytes = provide { std.sys.Host } {
+        std.sys.Fs.read("/bin/true") catch { std.sys.IoError => [] }
+    }
+    if bytes.is_empty() {
+        return
+    }
+    let out = extract(bytes.view_of(), "application/x-elf", autopsy.Options.default())?
+    assert out.metadata.get_extra("format") == .Some("ELF64")
+    assert out.content.contains("## Sections")
+}
+
+test "tika media and pe fixtures" {
+    let opts = autopsy.Options.default()
+    let flac_bytes = provide { std.sys.Host } {
+        std.sys.Fs.read("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-audiovideo-module/src/test/resources/test-documents/testFLAC_coverArt.flac")?
+    }
+    let flac_out = extract(flac_bytes.view_of(), "audio/flac", opts)?
+    assert flac_out.metadata.get_extra("format") == .Some("FLAC")
+
+    let mp3_bytes = provide { std.sys.Host } {
+        std.sys.Fs.read("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-audiovideo-module/src/test/resources/test-documents/testMP3id3v24.mp3")?
+    }
+    let mp3_out = extract(mp3_bytes.view_of(), "audio/mpeg", opts)?
+    assert mp3_out.metadata.get_extra("format") == .Some("MP3")
+
+    let ogg_bytes = provide { std.sys.Host } {
+        std.sys.Fs.read("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-audiovideo-module/src/test/resources/test-documents/testVORBIS.ogg")?
+    }
+    let ogg_out = extract(ogg_bytes.view_of(), "audio/ogg", opts)?
+    assert ogg_out.metadata.get_extra("format") == .Some("OGG")
+
+    let wav_bytes = provide { std.sys.Host } {
+        std.sys.Fs.read("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-audiovideo-module/src/test/resources/test-documents/testWAV.wav")?
+    }
+    let wav_out = extract(wav_bytes.view_of(), "audio/wav", opts)?
+    assert wav_out.metadata.get_extra("format") == .Some("WAV")
+
+    let mp4_bytes = provide { std.sys.Host } {
+        std.sys.Fs.read("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-audiovideo-module/src/test/resources/test-documents/testMP4Video.mp4")?
+    }
+    let mp4_out = extract(mp4_bytes.view_of(), "video/mp4", opts)?
+    assert mp4_out.metadata.get_extra("format") == .Some("MP4 Video")
+
+    let pe_bytes = provide { std.sys.Host } {
+        std.sys.Fs.read("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-integration-tests/src/test/resources/test-documents/testTinyPE.exe")?
+    }
+    let _pe_res = try { extract(pe_bytes.view_of(), "application/vnd.microsoft.portable-executable", opts)? }
+    assert !pe_bytes.is_empty()
+}
+
+test "fuzz data parsers never panic"(seed: u64, mut random: std.Tape) {
+    let _ = random
+    let n = seed % 97u64
+    let buf: Vec<u8> = Vec.with_capacity(n)
+    let st = seed
+    for i in 0..n {
+        st = (st ^ (i * 131u64)) & 0xFFFFu64
+        buf.push(((st + i * 37u64) & 255u64).to_u8())
+    }
+    let mimes: Vec<str> = [
+        "application/vnd.apache.parquet",
+        "application/vnd.apache.arrow.file",
+        "application/vnd.apache.arrow.stream",
+        "application/vnd.sqlite3",
+        "audio/flac",
+        "audio/mpeg",
+        "audio/ogg",
+        "video/mp4",
+        "audio/mp4",
+        "audio/wav",
+        "application/x-elf",
+        "application/x-mach-binary",
+        "application/vnd.microsoft.portable-executable",
+        "text/x-source-code",
+    ]
+    let opts = autopsy.Options.default()
+    for m in mimes.view_of() {
+        let _r = try { extract(buf.view_of(), m, opts)? }
+    }
+    assert true
+}

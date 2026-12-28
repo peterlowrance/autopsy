@@ -1,0 +1,298 @@
+namespace autopsy.data
+
+fn fmt_hex_u64(v: u64) -> str {
+    let hex = "0123456789abcdef"
+    if v == 0u64 {
+        return "0x0"
+    }
+    let tmp: Vec<u8> = []
+    let n = v
+    while n > 0u64 {
+        let d = n & 15u64
+        tmp.push(hex.byte(d))
+        n = n >> 4u64
+    }
+    let out = std.bytes.Bytes.with_capacity(tmp.len() + 2u64)
+    out.push_str("0x")
+    let i = tmp.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(tmp[i])
+    }
+    out.to_str() catch { std.Malformed => "0x0" }
+}
+
+fn elf_machine_name(m: u16) -> str {
+    match m {
+        3u16 => "x86",
+        40u16 => "ARM",
+        62u16 => "x86-64",
+        183u16 => "AArch64",
+        243u16 => "RISC-V",
+        8u16 => "MIPS",
+        20u16 => "PowerPC",
+        21u16 => "PowerPC64",
+        _ => "unknown",
+    }
+}
+
+fn elf_type_name(t: u16) -> str {
+    match t {
+        1u16 => "REL",
+        2u16 => "EXEC",
+        3u16 => "DYN",
+        4u16 => "CORE",
+        _ => "unknown",
+    }
+}
+
+fn macho_cpu_name(c: u32) -> str {
+    match c {
+        0x01000007u32 => "x86-64",
+        0x0100000Cu32 => "ARM64",
+        7u32 => "x86",
+        12u32 => "ARM",
+        _ => "unknown",
+    }
+}
+
+fn pe_machine_name(m: u16) -> str {
+    match m {
+        0x8664u16 => "x86-64",
+        0x014Cu16 => "x86",
+        0xAA64u16 => "ARM64",
+        0x01C0u16 => "ARM",
+        _ => "unknown",
+    }
+}
+
+fn push_bounded(mut out: std.bytes.Bytes, s: str, max_bytes: u64, truncated: bool) -> bool {
+    if truncated {
+        return true
+    }
+    if out.len() + s.len() <= max_bytes {
+        out.push_str(s)
+        false
+    } else {
+        let rem = if max_bytes > out.len() { max_bytes - out.len() } else { 0u64 }
+        let cut = s.floor_char_boundary(rem)
+        out.push_str(s[0..cut])
+        true
+    }
+}
+
+fn extract_elf64(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    let .Some(elf) = binfmt.parse_elf64(data) else {
+        fail autopsy.Error.Malformed
+    }
+    let meta = autopsy.Metadata.empty()
+    let arch = elf_machine_name(elf.ehdr.e_machine)
+    let etype = elf_type_name(elf.ehdr.e_type)
+    let entry = fmt_hex_u64(elf.ehdr.e_entry)
+    meta.add_extra("format", "ELF64")
+    meta.add_extra("architecture", arch)
+    meta.add_extra("type", etype)
+    meta.add_extra("entry_point", entry)
+    meta.add_extra("sections", std.text.show(elf.shdrs.len()))
+    meta.add_extra("segments", std.text.show(elf.phdrs.len()))
+    if binfmt.interp(data, elf) is .Some(interp_str) {
+        meta.add_extra("interpreter", interp_str)
+    }
+
+    let max_out = opts.limits.max_output_bytes
+    let trunc = false
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    trunc = push_bounded(mut buf, "# ELF64 Binary\n\n", max_out, trunc)
+    trunc = push_bounded(mut buf, "- **Architecture:** $arch\n", max_out, trunc)
+    trunc = push_bounded(mut buf, "- **Type:** $etype\n", max_out, trunc)
+    trunc = push_bounded(mut buf, "- **Entry Point:** `$entry`\n", max_out, trunc)
+    trunc = push_bounded(mut buf, "- **Segments:** ${elf.phdrs.len()}\n", max_out, trunc)
+    trunc = push_bounded(mut buf, "- **Sections:** ${elf.shdrs.len()}\n", max_out, trunc)
+    if binfmt.interp(data, elf) is .Some(interp_str) {
+        trunc = push_bounded(mut buf, "- **Interpreter:** `$interp_str`\n", max_out, trunc)
+    }
+
+    if !elf.shdrs.is_empty() && !trunc {
+        trunc = push_bounded(mut buf, "\n## Sections\n\n| # | Name | Offset | Size | Flags |\n|---|---|---|---|---|\n", max_out, trunc)
+        let limit_sec = if elf.shdrs.len() < 256u64 { elf.shdrs.len() } else { 256u64 }
+        for i in 0..limit_sec {
+            if trunc { break }
+            let sh = elf.shdrs[i]
+            let sname = binfmt.section_name(data, elf, i) ?? ""
+            let off_s = fmt_hex_u64(sh.sh_offset)
+            let sz_s = std.text.show(sh.sh_size)
+            let fl_s = fmt_hex_u64(sh.sh_flags)
+            trunc = push_bounded(mut buf, "| $i | `$sname` | `$off_s` | $sz_s | `$fl_s` |\n", max_out, trunc)
+        }
+    }
+
+    let warnings: Vec<str> = []
+    if trunc {
+        warnings.push("output truncated at max_output_bytes")
+    }
+    let content = bytes_to_str(buf)
+    meta.page_count = .Some(1u64)
+    autopsy.ParseOutput {
+        metadata: meta,
+        content: content.clone(),
+        pages: [autopsy.Page { number: 1u64, content: content, needs_ocr: false, width: .None, height: .None }],
+        images: [],
+        warnings: warnings,
+    }
+}
+
+fn extract_macho64(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    let .Some(mach) = binfmt.parse_macho64(data) else {
+        fail autopsy.Error.Malformed
+    }
+    let meta = autopsy.Metadata.empty()
+    let arch = macho_cpu_name(mach.header.cputype)
+    meta.add_extra("format", "Mach-O 64")
+    meta.add_extra("architecture", arch)
+    meta.add_extra("segments", std.text.show(mach.segments.len()))
+    meta.add_extra("sections", std.text.show(mach.sections.len()))
+    if mach.entryoff is .Some(eo) {
+        meta.add_extra("entry_point", fmt_hex_u64(eo))
+    }
+
+    let dylibs = binfmt.linked_dylibs(mach)
+    meta.add_extra("dylibs", std.text.show(dylibs.len()))
+
+    let max_out = opts.limits.max_output_bytes
+    let trunc = false
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    trunc = push_bounded(mut buf, "# Mach-O 64 Binary\n\n", max_out, trunc)
+    trunc = push_bounded(mut buf, "- **Architecture:** $arch\n", max_out, trunc)
+    trunc = push_bounded(mut buf, "- **Segments:** ${mach.segments.len()}\n", max_out, trunc)
+    trunc = push_bounded(mut buf, "- **Sections:** ${mach.sections.len()}\n", max_out, trunc)
+    trunc = push_bounded(mut buf, "- **Linked Dylibs:** ${dylibs.len()}\n", max_out, trunc)
+    if mach.entryoff is .Some(eo) {
+        let eo_s = fmt_hex_u64(eo)
+        trunc = push_bounded(mut buf, "- **Entry Offset:** `$eo_s`\n", max_out, trunc)
+    }
+
+    if !mach.segments.is_empty() && !trunc {
+        trunc = push_bounded(mut buf, "\n## Segments\n\n| Name | VM Size | File Size |\n|---|---|---|\n", max_out, trunc)
+        for seg in mach.segments.view_of() {
+            if trunc { break }
+            let sn = seg.name()
+            let vms = fmt_hex_u64(seg.vmsize)
+            let fsz = std.text.show(seg.filesize)
+            trunc = push_bounded(mut buf, "| `$sn` | `$vms` | $fsz |\n", max_out, trunc)
+        }
+    }
+
+    if !dylibs.is_empty() && !trunc {
+        trunc = push_bounded(mut buf, "\n## Linked Libraries\n\n", max_out, trunc)
+        let lim = if dylibs.len() < 128u64 { dylibs.len() } else { 128u64 }
+        for i in 0..lim {
+            if trunc { break }
+            trunc = push_bounded(mut buf, "- `${dylibs[i]}`\n", max_out, trunc)
+        }
+    }
+
+    let warnings: Vec<str> = []
+    if trunc {
+        warnings.push("output truncated at max_output_bytes")
+    }
+    let content = bytes_to_str(buf)
+    meta.page_count = .Some(1u64)
+    autopsy.ParseOutput {
+        metadata: meta,
+        content: content.clone(),
+        pages: [autopsy.Page { number: 1u64, content: content, needs_ocr: false, width: .None, height: .None }],
+        images: [],
+        warnings: warnings,
+    }
+}
+
+fn extract_pe(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    let .Some(pe) = binfmt.parse_pe(data) else {
+        fail autopsy.Error.Malformed
+    }
+    let meta = autopsy.Metadata.empty()
+    let fmt_name = if pe.header.pe32_plus { "PE32+" } else { "PE32" }
+    let arch = pe_machine_name(pe.header.machine)
+    let entry = fmt_hex_u64(pe.header.address_of_entry_point.to_u64())
+    meta.add_extra("format", fmt_name)
+    meta.add_extra("architecture", arch)
+    meta.add_extra("entry_point", entry)
+    meta.add_extra("sections", std.text.show(pe.sections.len()))
+    let dlls = binfmt.try_imported_dlls(data, pe) ?? []
+    meta.add_extra("imports", std.text.show(dlls.len()))
+
+    let max_out = opts.limits.max_output_bytes
+    let trunc = false
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    trunc = push_bounded(mut buf, "# $fmt_name Binary\n\n", max_out, trunc)
+    trunc = push_bounded(mut buf, "- **Architecture:** $arch\n", max_out, trunc)
+    trunc = push_bounded(mut buf, "- **Entry Point RVA:** `$entry`\n", max_out, trunc)
+    trunc = push_bounded(mut buf, "- **Sections:** ${pe.sections.len()}\n", max_out, trunc)
+    trunc = push_bounded(mut buf, "- **Imported DLLs:** ${dlls.len()}\n", max_out, trunc)
+
+    if !pe.sections.is_empty() && !trunc {
+        trunc = push_bounded(mut buf, "\n## Sections\n\n| Name | RVA | Virtual Size | Raw Size |\n|---|---|---|---|\n", max_out, trunc)
+        let lim = if pe.sections.len() < 128u64 { pe.sections.len() } else { 128u64 }
+        for i in 0..lim {
+            if trunc { break }
+            let sec = pe.sections[i]
+            let sn = sec.name()
+            let rva_s = fmt_hex_u64(sec.virtual_address.to_u64())
+            trunc = push_bounded(mut buf, "| `$sn` | `$rva_s` | ${sec.virtual_size} | ${sec.size_of_raw_data} |\n", max_out, trunc)
+        }
+    }
+
+    if !dlls.is_empty() && !trunc {
+        trunc = push_bounded(mut buf, "\n## Imported DLLs\n\n", max_out, trunc)
+        let lim = if dlls.len() < 128u64 { dlls.len() } else { 128u64 }
+        for i in 0..lim {
+            if trunc { break }
+            trunc = push_bounded(mut buf, "- `${dlls[i]}`\n", max_out, trunc)
+        }
+    }
+
+    let warnings: Vec<str> = []
+    if trunc {
+        warnings.push("output truncated at max_output_bytes")
+    }
+    let content = bytes_to_str(buf)
+    meta.page_count = .Some(1u64)
+    autopsy.ParseOutput {
+        metadata: meta,
+        content: content.clone(),
+        pages: [autopsy.Page { number: 1u64, content: content, needs_ocr: false, width: .None, height: .None }],
+        images: [],
+        warnings: warnings,
+    }
+}
+
+pub fn extract_binary(data: [u8], mime: str, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    if mime == "application/x-elf" {
+        return extract_elf64(data, opts)?
+    }
+    if mime == "application/x-mach-binary" {
+        return extract_macho64(data, opts)?
+    }
+    if mime == "application/vnd.microsoft.portable-executable" {
+        return extract_pe(data, opts)?
+    }
+    // Generic executable: sniff magic
+    if data.len() >= 4u64 && data[0] == 0x7Fu8 && data[1] == 0x45u8 && data[2] == 0x4Cu8 && data[3] == 0x46u8 {
+        return extract_elf64(data, opts)?
+    }
+    if data.len() >= 2u64 && data[0] == 0x4Du8 && data[1] == 0x5Au8 {
+        return extract_pe(data, opts)?
+    }
+    if data.len() >= 4u64 {
+        let m0 = data[0]
+        let m1 = data[1]
+        let m2 = data[2]
+        let m3 = data[3]
+        if (m0 == 0xCFu8 && m1 == 0xFAu8 && m2 == 0xEDu8 && m3 == 0xFEu8)
+            || (m0 == 0xFEu8 && m1 == 0xEDu8 && m2 == 0xFAu8 && m3 == 0xCFu8)
+            || (m0 == 0xCAu8 && m1 == 0xFEu8 && m2 == 0xBAu8 && m3 == 0xBEu8) {
+            return extract_macho64(data, opts)?
+        }
+    }
+    fail autopsy.Error.UnsupportedFormat
+}
