@@ -1,0 +1,178 @@
+namespace autopsy.odf
+
+pub fn row_is_empty(row: Vec<str>) -> bool {
+    for c in row.view_of() {
+        if !c.trim().is_empty() {
+            return false
+        }
+    }
+    true
+}
+
+pub fn extract_ods(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    let archive = open_archive(data, opts)?
+    if check_odf_manifest_encrypted(archive, opts) {
+        fail autopsy.Error.Encrypted
+    }
+    let metadata = if read_entry_opt(archive, "meta.xml", opts) is .Some(mb) {
+        parse_meta_xml(mb.view_of())
+    } else {
+        autopsy.Metadata.empty()
+    }
+    let warnings: Vec<str> = []
+    let pages: Vec<autopsy.Page> = []
+
+    if read_entry_opt(archive, "content.xml", opts) is .Some(cb) {
+        let sc = new_scanner(cb.view_of())
+        let in_sheet = false
+        let sheet_name = ""
+        let rows: Vec<Vec<str>> = []
+        let current_row: Vec<str> = []
+        let row_repeat: u64 = 1
+        let in_cell = false
+        let cell_text = ""
+        let cell_repeat: u64 = 1
+        let in_text_p = false
+        let sheet_num: u64 = 1
+
+        loop {
+            let .Some(tok) = next_token(mut sc) else { break }
+            let buf = sc.buffer()
+            match tok.kind {
+                xml.TokenKind.StartTag => {
+                    let name = bytes_to_str(tok.qualified(buf))
+                    if name == "table:table" {
+                        if pages.len() >= opts.limits.max_pages {
+                            warnings.push("sheet extraction truncated: max_pages limit reached")
+                            break
+                        }
+                        in_sheet = true
+                        sheet_name = attr_str(tok, buf, "table:name").unwrap_or("Sheet$sheet_num")
+                        rows.clear()
+                    } else if name == "table:table-row" && in_sheet {
+                        current_row.clear()
+                        row_repeat = 1u64
+                        if attr_str(tok, buf, "table:number-rows-repeated") is .Some(rr_s) {
+                            if parse_u64_opt(rr_s) is .Some(rr) {
+                                row_repeat = if rr > 100u64 { 100u64 } else { rr }
+                            }
+                        }
+                    } else if (name == "table:table-cell" || name == "table:covered-table-cell") && in_sheet {
+                        in_cell = true
+                        cell_text = ""
+                        cell_repeat = 1u64
+                        if attr_str(tok, buf, "table:number-columns-repeated") is .Some(cr_s) {
+                            if parse_u64_opt(cr_s) is .Some(cr) {
+                                cell_repeat = if cr > 256u64 { 256u64 } else { cr }
+                            }
+                        }
+                    } else if name == "text:p" && in_cell {
+                        in_text_p = true
+                    }
+                },
+                xml.TokenKind.EmptyTag => {
+                    let name = bytes_to_str(tok.qualified(buf))
+                    if (name == "table:table-cell" || name == "table:covered-table-cell") && in_sheet {
+                        let rep: u64 = 1
+                        if attr_str(tok, buf, "table:number-columns-repeated") is .Some(cr_s) {
+                            if parse_u64_opt(cr_s) is .Some(cr) {
+                                // Only cap trailing empty repeats; avoid blowing up on 1024+ empty cells
+                                rep = if cr > 256u64 { 0u64 } else { cr }
+                            }
+                        }
+                        if rep > 0u64 && current_row.len() < 256u64 {
+                            let to_push = if current_row.len() + rep > 256u64 { 256u64 - current_row.len() } else { rep }
+                            for _ in 0..to_push {
+                                current_row.push("")
+                            }
+                        }
+                    } else if name == "text:s" && in_text_p {
+                        cell_text.push(" ")
+                    } else if name == "text:tab" && in_text_p {
+                        cell_text.push("\t")
+                    }
+                },
+                xml.TokenKind.Text | xml.TokenKind.Cdata => {
+                    if in_text_p {
+                        cell_text.push(decode_text(tok, buf))
+                    }
+                },
+                xml.TokenKind.EndTag => {
+                    let name = bytes_to_str(tok.qualified(buf))
+                    if name == "text:p" && in_text_p {
+                        in_text_p = false
+                        if !cell_text.is_empty() {
+                            cell_text.push(" ")
+                        }
+                    } else if (name == "table:table-cell" || name == "table:covered-table-cell") && in_sheet {
+                        let trimmed = cell_text.trim()
+                        if !trimmed.is_empty() {
+                            let to_push = if cell_repeat > 64u64 { 64u64 } else { cell_repeat }
+                            for _ in 0..to_push {
+                                current_row.push(trimmed.clone())
+                            }
+                        } else if current_row.len() < 256u64 {
+                            let to_push = if current_row.len() + cell_repeat > 256u64 { 256u64 - current_row.len() } else { cell_repeat }
+                            for _ in 0..to_push {
+                                current_row.push("")
+                            }
+                        }
+                        in_cell = false
+                        cell_text = ""
+                        cell_repeat = 1u64
+                    } else if name == "table:table-row" && in_sheet {
+                        while !current_row.is_empty() && current_row[current_row.len() - 1u64].trim().is_empty() {
+                            if (try current_row.pop()).is_err() { break }
+                        }
+                        if !current_row.is_empty() && !row_is_empty(current_row) {
+                            let rr = if row_repeat > 100u64 { 100u64 } else { row_repeat }
+                            for _ in 0..rr {
+                                rows.push(current_row.clone())
+                            }
+                        }
+                        current_row.clear()
+                        row_repeat = 1u64
+                    } else if name == "table:table" && in_sheet {
+                        let sheet_md = "## $sheet_name\n\n"
+                        let tbl_md = render_table(rows)
+                        if !tbl_md.is_empty() {
+                            sheet_md.push(tbl_md)
+                        }
+                        pages.push(autopsy.Page {
+                            number: sheet_num,
+                            content: sheet_md.trim(),
+                            needs_ocr: false,
+                            width: .None,
+                            height: .None,
+                        })
+                        sheet_num += 1u64
+                        rows.clear()
+                        in_sheet = false
+                    }
+                },
+                _ => {},
+            }
+        }
+    } else {
+        warnings.push("missing content.xml")
+    }
+
+    let content = ""
+    for p in pages.view_of() {
+        if !p.content.is_empty() {
+            if !content.is_empty() { content.push("\n\n") }
+            content.push(p.content)
+        }
+    }
+
+    let images = extract_pictures(archive, opts, [], mut warnings)
+    metadata.page_count = .Some(pages.len())
+
+    autopsy.ParseOutput {
+        metadata: metadata,
+        content: content,
+        pages: pages,
+        images: images,
+        warnings: warnings,
+    }
+}

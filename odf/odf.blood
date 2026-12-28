@@ -1,5 +1,11 @@
 namespace autopsy.odf
 
-pub fn extract(_data: [u8], _mime: str, _opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
-    fail autopsy.Error.UnsupportedFormat
+pub fn extract(data: [u8], mime: str, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    match mime {
+        "application/vnd.oasis.opendocument.text" => extract_odt(data, opts)?,
+        "application/vnd.oasis.opendocument.spreadsheet" => extract_ods(data, opts)?,
+        "application/vnd.oasis.opendocument.presentation" => extract_odp(data, opts)?,
+        "application/epub+zip" => extract_epub(data, opts)?,
+        _ => fail autopsy.Error.UnsupportedFormat,
+    }
 }

@@ -1,0 +1,243 @@
+namespace autopsy.odf
+
+struct ManifestItem {
+    id: str
+    href: str
+    media_type: str
+}
+
+fn dir_of_path(path: str) -> str {
+    let last_slash: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 {
+            last_slash = .Some(i)
+        }
+    }
+    if last_slash is .Some(idx) {
+        path[0..idx]
+    } else {
+        ""
+    }
+}
+
+fn resolve_relative(base_dir: str, href: str) -> str {
+    if href.starts_with("/") {
+        return href[1..href.len()]
+    }
+    if base_dir.is_empty() {
+        return href.clone()
+    }
+    "$base_dir/$href"
+}
+
+fn find_opf_path(container_xml: [u8]) -> Option<str> {
+    let sc = new_scanner(container_xml)
+    loop {
+        let .Some(tok) = next_token(mut sc) else { break }
+        let buf = sc.buffer()
+        if tok.kind is .EmptyTag || tok.kind is .StartTag {
+            let name = bytes_to_str(tok.local(buf))
+            if name == "rootfile" {
+                if attr_str(tok, buf, "full-path") is .Some(fp) {
+                    if !fp.is_empty() {
+                        return .Some(fp)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn find_manifest_item(items: Vec<ManifestItem>, id: str) -> Option<ManifestItem> {
+    for it in items.view_of() {
+        if it.id == id {
+            return .Some(it.clone())
+        }
+    }
+    .None
+}
+
+pub fn extract_epub(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    let archive = open_archive(data, opts)?
+    let warnings: Vec<str> = []
+
+    if read_entry_opt(archive, "META-INF/encryption.xml", opts) is .Some(enc_bytes) {
+        let es = bytes_to_str(enc_bytes.view_of())
+        if es.contains("EncryptedData") && !es.contains("font-obfuscation") {
+            warnings.push("EPUB contains META-INF/encryption.xml; content may be DRM-protected")
+        }
+    }
+
+    let opf_path = if read_entry_opt(archive, "META-INF/container.xml", opts) is .Some(cb) {
+        find_opf_path(cb.view_of()).unwrap_or("")
+    } else {
+        ""
+    }
+    if opf_path.is_empty() {
+        fail autopsy.Error.Malformed
+    }
+    let opf_dir = dir_of_path(opf_path)
+
+    let .Some(opf_bytes) = read_entry_opt(archive, opf_path, opts) else {
+        fail autopsy.Error.Malformed
+    }
+
+    let metadata = autopsy.Metadata.empty()
+    let manifest: Vec<ManifestItem> = []
+    let spine: Vec<str> = []
+
+    let sc = new_scanner(opf_bytes.view_of())
+    let current_meta_tag = ""
+    let meta_text = ""
+
+    loop {
+        let .Some(tok) = next_token(mut sc) else { break }
+        let buf = sc.buffer()
+        match tok.kind {
+            xml.TokenKind.StartTag => {
+                let local = bytes_to_str(tok.local(buf))
+                let qual = bytes_to_str(tok.qualified(buf))
+                if local == "item" {
+                    let id = attr_str(tok, buf, "id").unwrap_or("")
+                    let href = attr_str(tok, buf, "href").unwrap_or("")
+                    let mt = attr_str(tok, buf, "media-type").unwrap_or("")
+                    if !id.is_empty() && !href.is_empty() {
+                        manifest.push(ManifestItem { id: id, href: href, media_type: mt })
+                    }
+                } else if local == "itemref" {
+                    if attr_str(tok, buf, "idref") is .Some(idref) {
+                        spine.push(idref)
+                    }
+                } else if qual.starts_with("dc:") {
+                    current_meta_tag = qual
+                    meta_text = ""
+                }
+            },
+            xml.TokenKind.EmptyTag => {
+                let local = bytes_to_str(tok.local(buf))
+                if local == "item" {
+                    let id = attr_str(tok, buf, "id").unwrap_or("")
+                    let href = attr_str(tok, buf, "href").unwrap_or("")
+                    let mt = attr_str(tok, buf, "media-type").unwrap_or("")
+                    if !id.is_empty() && !href.is_empty() {
+                        manifest.push(ManifestItem { id: id, href: href, media_type: mt })
+                    }
+                } else if local == "itemref" {
+                    if attr_str(tok, buf, "idref") is .Some(idref) {
+                        spine.push(idref)
+                    }
+                }
+            },
+            xml.TokenKind.Text | xml.TokenKind.Cdata => {
+                if !current_meta_tag.is_empty() {
+                    meta_text.push(decode_text(tok, buf))
+                }
+            },
+            xml.TokenKind.EndTag => {
+                let qual = bytes_to_str(tok.qualified(buf))
+                if qual == current_meta_tag && !current_meta_tag.is_empty() {
+                    let val = meta_text.trim()
+                    if !val.is_empty() {
+                        match current_meta_tag {
+                            "dc:title" => {
+                                if metadata.title.is_none() { metadata.title = .Some(val.clone()) }
+                            },
+                            "dc:creator" => {
+                                if metadata.author.is_none() { metadata.author = .Some(val.clone()) }
+                            },
+                            "dc:subject" => {
+                                if metadata.subject.is_none() { metadata.subject = .Some(val.clone()) }
+                            },
+                            "dc:description" => {
+                                metadata.add_extra("description", val)
+                            },
+                            "dc:publisher" => {
+                                if metadata.producer.is_none() { metadata.producer = .Some(val.clone()) }
+                            },
+                            "dc:date" => {
+                                if metadata.created.is_none() { metadata.created = .Some(val.clone()) }
+                            },
+                            "dc:language" => {
+                                if metadata.language.is_none() { metadata.language = .Some(val.clone()) }
+                            },
+                            "dc:identifier" => {
+                                metadata.add_extra("identifier", val)
+                            },
+                            _ => {},
+                        }
+                    }
+                    current_meta_tag = ""
+                    meta_text = ""
+                }
+            },
+            _ => {},
+        }
+    }
+
+    let pages: Vec<autopsy.Page> = []
+    let page_num: u64 = 1
+    for idref in spine.view_of() {
+        if pages.len() >= opts.limits.max_pages {
+            warnings.push("EPUB chapter extraction truncated: max_pages limit reached")
+            break
+        }
+        let .Some(item) = find_manifest_item(manifest, idref) else { continue }
+        let full_path = resolve_relative(opf_dir, item.href)
+        let .Some(ch_bytes) = read_entry_opt(archive, full_path, opts) else { continue }
+        let ch_text = match (try autopsy.text.extract(ch_bytes.view_of(), "application/xhtml+xml", opts)) {
+            .Ok(out) => out.content,
+            .Err(_) => bytes_to_str(ch_bytes.view_of()),
+        }
+        pages.push(autopsy.Page {
+            number: page_num,
+            content: ch_text.trim(),
+            needs_ocr: false,
+            width: .None,
+            height: .None,
+        })
+        page_num += 1u64
+    }
+
+    let content = ""
+    for p in pages.view_of() {
+        if !p.content.is_empty() {
+            if !content.is_empty() { content.push("\n\n") }
+            content.push(p.content)
+        }
+    }
+
+    let images: Vec<autopsy.ExtractedImage> = []
+    if opts.extract_images {
+        let zopts = zip_options(opts)
+        for item in manifest.view_of() {
+            if !item.media_type.starts_with("image/") { continue }
+            if images.len() >= opts.limits.max_images {
+                warnings.push("image extraction truncated: max_images limit reached")
+                break
+            }
+            let full_path = resolve_relative(opf_dir, item.href)
+            match (try archive.bytes(full_path, zopts)) {
+                .Ok(img_bytes) => {
+                    if img_bytes.len() > opts.limits.max_image_bytes {
+                        warnings.push("image skipped: exceeds max_image_bytes")
+                        continue
+                    }
+                    let img = build_extracted_image(images.len(), .None, full_path, img_bytes)
+                    images.push(move img)
+                },
+                .Err(_) => {},
+            }
+        }
+    }
+
+    metadata.page_count = .Some(pages.len())
+
+    autopsy.ParseOutput {
+        metadata: metadata,
+        content: content,
+        pages: pages,
+        images: images,
+        warnings: warnings,
+    }
+}
