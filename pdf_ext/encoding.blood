@@ -1,0 +1,451 @@
+namespace autopsy.pdf_ext
+
+/// 256-entry single-byte encoding table mapping byte `0x00..=0xFF` to UTF-8 strings.
+pub struct EncodingTable {
+    pub map: Vec<str>
+}
+
+pub fn EncodingTable.new_empty() -> EncodingTable {
+    let m: Vec<str> = Vec.with_capacity(256u64)
+    for _ in 0u64..256u64 {
+        m.push("")
+    }
+    EncodingTable { map: m }
+}
+
+pub fn push_unicode_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        // Avoid emitting lone UTF-16 surrogates.
+        if cp >= 0xD800u32 && cp <= 0xDFFFu32 {
+            return
+        }
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+pub fn unicode_to_str(cp: u32) -> str {
+    if cp == 0u32 {
+        return ""
+    }
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    push_unicode_scalar(mut b, cp)
+    (try b.to_str()).ok() ?? ""
+}
+
+/// PDFDocEncoding codepoints for bytes 0x80..=0xFF (ISO 32000-1 Annex D.2).
+priv const PDFDOC_HIGH: [u32; 128] = [
+    0x2022, 0x2020, 0x2021, 0x2026, 0x2014, 0x2013, 0x0192, 0x2044, // 80-87
+    0x2039, 0x203A, 0x2212, 0x2030, 0x201E, 0x201C, 0x201D, 0x2018, // 88-8F
+    0x2019, 0x201A, 0x2122, 0xFB01, 0xFB02, 0x0141, 0x0152, 0x0160, // 90-97
+    0x0178, 0x017D, 0x0131, 0x0142, 0x0153, 0x0161, 0x017E, 0x0000, // 98-9F
+    0x20AC, 0x00A1, 0x00A2, 0x00A3, 0x00A4, 0x00A5, 0x00A6, 0x00A7, // A0-A7
+    0x00A8, 0x00A9, 0x00AA, 0x00AB, 0x00AC, 0x0000, 0x00AE, 0x00AF, // A8-AF
+    0x00B0, 0x00B1, 0x00B2, 0x00B3, 0x00B4, 0x00B5, 0x00B6, 0x00B7, // B0-B7
+    0x00B8, 0x00B9, 0x00BA, 0x00BB, 0x00BC, 0x00BD, 0x00BE, 0x00BF, // B8-BF
+    0x00C0, 0x00C1, 0x00C2, 0x00C3, 0x00C4, 0x00C5, 0x00C6, 0x00C7, // C0-C7
+    0x00C8, 0x00C9, 0x00CA, 0x00CB, 0x00CC, 0x00CD, 0x00CE, 0x00CF, // C8-CF
+    0x00D0, 0x00D1, 0x00D2, 0x00D3, 0x00D4, 0x00D5, 0x00D6, 0x00D7, // D0-D7
+    0x00D8, 0x00D9, 0x00DA, 0x00DB, 0x00DC, 0x00DD, 0x00DE, 0x00DF, // D8-DF
+    0x00E0, 0x00E1, 0x00E2, 0x00E3, 0x00E4, 0x00E5, 0x00E6, 0x00E7, // E0-E7
+    0x00E8, 0x00E9, 0x00EA, 0x00EB, 0x00EC, 0x00ED, 0x00EE, 0x00EF, // E8-EF
+    0x00F0, 0x00F1, 0x00F2, 0x00F3, 0x00F4, 0x00F5, 0x00F6, 0x00F7, // F0-F7
+    0x00F8, 0x00F9, 0x00FA, 0x00FB, 0x00FC, 0x00FD, 0x00FE, 0x00FF, // F8-FF
+]
+
+/// WinAnsiEncoding (Windows-1252) codepoints for bytes 0x80..=0xFF.
+priv const WINANSI_HIGH: [u32; 128] = [
+    0x20AC, 0x0000, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, // 80-87
+    0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x0000, 0x017D, 0x0000, // 88-8F
+    0x0000, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, // 90-97
+    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x0000, 0x017E, 0x0178, // 98-9F
+    0x00A0, 0x00A1, 0x00A2, 0x00A3, 0x00A4, 0x00A5, 0x00A6, 0x00A7, // A0-A7
+    0x00A8, 0x00A9, 0x00AA, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x00AF, // A8-AF
+    0x00B0, 0x00B1, 0x00B2, 0x00B3, 0x00B4, 0x00B5, 0x00B6, 0x00B7, // B0-B7
+    0x00B8, 0x00B9, 0x00BA, 0x00BB, 0x00BC, 0x00BD, 0x00BE, 0x00BF, // B8-BF
+    0x00C0, 0x00C1, 0x00C2, 0x00C3, 0x00C4, 0x00C5, 0x00C6, 0x00C7, // C0-C7
+    0x00C8, 0x00C9, 0x00CA, 0x00CB, 0x00CC, 0x00CD, 0x00CE, 0x00CF, // C8-CF
+    0x00D0, 0x00D1, 0x00D2, 0x00D3, 0x00D4, 0x00D5, 0x00D6, 0x00D7, // D0-D7
+    0x00D8, 0x00D9, 0x00DA, 0x00DB, 0x00DC, 0x00DD, 0x00DE, 0x00DF, // D8-DF
+    0x00E0, 0x00E1, 0x00E2, 0x00E3, 0x00E4, 0x00E5, 0x00E6, 0x00E7, // E0-E7
+    0x00E8, 0x00E9, 0x00EA, 0x00EB, 0x00EC, 0x00ED, 0x00EE, 0x00EF, // E8-EF
+    0x00F0, 0x00F1, 0x00F2, 0x00F3, 0x00F4, 0x00F5, 0x00F6, 0x00F7, // F0-F7
+    0x00F8, 0x00F9, 0x00FA, 0x00FB, 0x00FC, 0x00FD, 0x00FE, 0x00FF, // F8-FF
+]
+
+/// MacRomanEncoding codepoints for bytes 0x80..=0xFF.
+priv const MACROMAN_HIGH: [u32; 128] = [
+    0x00C4, 0x00C5, 0x00C7, 0x00C9, 0x00D1, 0x00D6, 0x00DC, 0x00E1, // 80-87
+    0x00E0, 0x00E2, 0x00E4, 0x00E3, 0x00E5, 0x00E7, 0x00E9, 0x00E8, // 88-8F
+    0x00EA, 0x00EB, 0x00ED, 0x00EC, 0x00EE, 0x00EF, 0x00F1, 0x00F3, // 90-97
+    0x00F2, 0x00F4, 0x00F6, 0x00F5, 0x00FA, 0x00F9, 0x00FB, 0x00FC, // 98-9F
+    0x2020, 0x00B0, 0x00A2, 0x00A3, 0x00A7, 0x2022, 0x00B6, 0x00DF, // A0-A7
+    0x00AE, 0x00A9, 0x2122, 0x00B4, 0x00A8, 0x2260, 0x00C6, 0x00D8, // A8-AF
+    0x221E, 0x00B1, 0x2264, 0x2265, 0x00A5, 0x00B5, 0x2202, 0x2211, // B0-B7
+    0x220F, 0x03C0, 0x222B, 0x00AA, 0x00BA, 0x2126, 0x00E6, 0x00F8, // B8-BF
+    0x00BF, 0x00A1, 0x00AC, 0x221A, 0x0192, 0x2248, 0x2206, 0x00AB, // C0-C7
+    0x00BB, 0x2026, 0x00A0, 0x00C0, 0x00C3, 0x00D5, 0x0152, 0x0153, // C8-CF
+    0x2013, 0x2014, 0x201C, 0x201D, 0x2018, 0x2019, 0x00F7, 0x25CA, // D0-D7
+    0x00FF, 0x0178, 0x2044, 0x20AC, 0x2039, 0x203A, 0xFB01, 0xFB02, // D8-DF
+    0x2021, 0x00B7, 0x201A, 0x201E, 0x2030, 0x00C2, 0x00CA, 0x00C1, // E0-E7
+    0x00CB, 0x00C8, 0x00CD, 0x00CE, 0x00CF, 0x00CC, 0x00D3, 0x00D4, // E8-EF
+    0xF8FF, 0x00D2, 0x00DA, 0x00DB, 0x00D9, 0x0131, 0x02C6, 0x02DC, // F0-F7
+    0x00AF, 0x02D8, 0x02D9, 0x02DA, 0x00B8, 0x02DD, 0x02DB, 0x02C7, // F8-FF
+]
+
+/// StandardEncoding codepoints for bytes 0x80..=0xFF.
+priv const STANDARD_HIGH: [u32; 128] = [
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, // 80-87
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, // 88-8F
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, // 90-97
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, // 98-9F
+    0x0000, 0x00A1, 0x00A2, 0x00A3, 0x2044, 0x00A5, 0x0192, 0x00A7, // A0-A7
+    0x00A4, 0x0027, 0x201C, 0x00AB, 0x2039, 0x203A, 0xFB01, 0xFB02, // A8-AF
+    0x0000, 0x2013, 0x2020, 0x2021, 0x00B7, 0x0000, 0x00B6, 0x2022, // B0-B7
+    0x201A, 0x201E, 0x201D, 0x00BB, 0x2026, 0x2030, 0x0000, 0x00BF, // B8-BF
+    0x0000, 0x0060, 0x00B4, 0x02C6, 0x02DC, 0x00AF, 0x02D8, 0x02D9, // C0-C7
+    0x00A8, 0x0000, 0x02DA, 0x00B8, 0x0000, 0x02DD, 0x02DB, 0x02C7, // C8-CF
+    0x2014, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, // D0-D7
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, // D8-DF
+    0x0000, 0x00C6, 0x0000, 0x00AA, 0x0000, 0x0000, 0x0000, 0x0000, // E0-E7
+    0x0141, 0x00D8, 0x0152, 0x00BA, 0x0000, 0x0000, 0x0000, 0x0000, // E8-EF
+    0x0000, 0x00E6, 0x0000, 0x0000, 0x0000, 0x0131, 0x0000, 0x0000, // F0-F7
+    0x0142, 0x00F8, 0x0153, 0x00DF, 0x0000, 0x0000, 0x0000, 0x0000, // F8-FF
+]
+
+pub fn pdfdoc_byte_to_unicode(b: u8) -> u32 {
+    if b < 0x80u8 {
+        b.to_u32()
+    } else {
+        PDFDOC_HIGH[(b - 0x80u8).to_u64()]
+    }
+}
+
+pub fn encoding_from_name(name: str) -> EncodingTable {
+    let m: Vec<str> = Vec.with_capacity(256u64)
+    for i in 0u64..128u64 {
+        m.push(unicode_to_str(i.to_u32()))
+    }
+    match name {
+        "WinAnsiEncoding" => {
+            for i in 0u64..128u64 {
+                m.push(unicode_to_str(WINANSI_HIGH[i]))
+            }
+        },
+        "MacRomanEncoding" => {
+            for i in 0u64..128u64 {
+                m.push(unicode_to_str(MACROMAN_HIGH[i]))
+            }
+        },
+        "StandardEncoding" => {
+            for i in 0u64..128u64 {
+                m.push(unicode_to_str(STANDARD_HIGH[i]))
+            }
+        },
+        "PDFDocEncoding" => {
+            for i in 0u64..128u64 {
+                m.push(unicode_to_str(PDFDOC_HIGH[i]))
+            }
+        },
+        _ => {
+            // Default to WinAnsiEncoding for unknown base encodings.
+            for i in 0u64..128u64 {
+                m.push(unicode_to_str(WINANSI_HIGH[i]))
+            }
+        },
+    }
+    // Standard PDF single-byte quirk: 0x27/0x60 in StandardEncoding
+    if name == "StandardEncoding" {
+        m[0x27u64] = "\u{2019}"
+        m[0x60u64] = "\u{2018}"
+    }
+    EncodingTable { map: m }
+}
+
+priv fn hex_digit_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A').to_u32() + 10u32)
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a').to_u32() + 10u32)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_hex_u32(s: [u8]) -> Option<u32> {
+    if s.is_empty() || s.len() > 6u64 {
+        return .None
+    }
+    let acc: u32 = 0u32
+    for i in 0u64..s.len() {
+        let .Some(d) = hex_digit_val(s[i]) else { return .None }
+        acc = (acc << 4u32) | d
+    }
+    .Some(acc)
+}
+
+/// Maps common Adobe Glyph List names (ligatures, punctuation, accents, symbols)
+/// and `uniXXXX` / `uXXXX` names to UTF-8 strings.
+pub fn glyph_name_to_utf8(name: str) -> Option<str> {
+    if name.is_empty() || name == ".notdef" {
+        return .None
+    }
+    if name.len() == 1u64 {
+        return .Some(name.clone())
+    }
+    // Fast match on common glyph names
+    match name {
+        "space" | "nbspace" | "nonbreakingspace" => return .Some(" "),
+        "exclam" => return .Some("!"),
+        "quotedbl" => return .Some("\""),
+        "numbersign" => return .Some("#"),
+        "dollar" => return .Some("$"),
+        "percent" => return .Some("%"),
+        "ampersand" => return .Some("&"),
+        "quotesingle" => return .Some("'"),
+        "parenleft" => return .Some("("),
+        "parenright" => return .Some(")"),
+        "asterisk" => return .Some("*"),
+        "plus" => return .Some("+"),
+        "comma" => return .Some(","),
+        "hyphen" | "sfthyphen" => return .Some("-"),
+        "period" => return .Some("."),
+        "slash" => return .Some("/"),
+        "zero" => return .Some("0"),
+        "one" => return .Some("1"),
+        "two" => return .Some("2"),
+        "three" => return .Some("3"),
+        "four" => return .Some("4"),
+        "five" => return .Some("5"),
+        "six" => return .Some("6"),
+        "seven" => return .Some("7"),
+        "eight" => return .Some("8"),
+        "nine" => return .Some("9"),
+        "colon" => return .Some(":"),
+        "semicolon" => return .Some(";"),
+        "less" => return .Some("<"),
+        "equal" => return .Some("="),
+        "greater" => return .Some(">"),
+        "question" => return .Some("?"),
+        "at" => return .Some("@"),
+        "bracketleft" => return .Some("["),
+        "backslash" => return .Some("\\"),
+        "bracketright" => return .Some("]"),
+        "asciicircum" => return .Some("^"),
+        "underscore" => return .Some("_"),
+        "grave" => return .Some("`"),
+        "braceleft" => return .Some("{"),
+        "bar" => return .Some("|"),
+        "braceright" => return .Some("}"),
+        "asciitilde" => return .Some("~"),
+        // Ligatures
+        "fi" => return .Some("fi"),
+        "fl" => return .Some("fl"),
+        "ff" => return .Some("ff"),
+        "ffi" => return .Some("ffi"),
+        "ffl" => return .Some("ffl"),
+        // Punctuation & symbols
+        "endash" => return .Some("\u{2013}"),
+        "emdash" => return .Some("\u{2014}"),
+        "minus" => return .Some("\u{2212}"),
+        "quoteleft" => return .Some("\u{2018}"),
+        "quoteright" => return .Some("\u{2019}"),
+        "quotedblleft" => return .Some("\u{201C}"),
+        "quotedblright" => return .Some("\u{201D}"),
+        "quotesinglbase" => return .Some("\u{201A}"),
+        "quotedblbase" => return .Some("\u{201E}"),
+        "guilsinglleft" => return .Some("\u{2039}"),
+        "guilsinglright" => return .Some("\u{203A}"),
+        "guillemotleft" => return .Some("\u{00AB}"),
+        "guillemotright" => return .Some("\u{00BB}"),
+        "bullet" => return .Some("\u{2022}"),
+        "ellipsis" => return .Some("\u{2026}"),
+        "dagger" => return .Some("\u{2020}"),
+        "daggerdbl" => return .Some("\u{2021}"),
+        "perthousand" => return .Some("\u{2030}"),
+        "Euro" | "euro" => return .Some("\u{20AC}"),
+        "sterling" => return .Some("\u{00A3}"),
+        "yen" => return .Some("\u{00A5}"),
+        "cent" => return .Some("\u{00A2}"),
+        "currency" => return .Some("\u{00A4}"),
+        "section" => return .Some("\u{00A7}"),
+        "paragraph" => return .Some("\u{00B6}"),
+        "copyright" => return .Some("\u{00A9}"),
+        "registered" => return .Some("\u{00AE}"),
+        "trademark" => return .Some("\u{2122}"),
+        "degree" => return .Some("\u{00B0}"),
+        "plusminus" => return .Some("\u{00B1}"),
+        "multiply" => return .Some("\u{00D7}"),
+        "divide" => return .Some("\u{00F7}"),
+        "fraction" => return .Some("\u{2044}"),
+        "exclamdown" => return .Some("\u{00A1}"),
+        "questiondown" => return .Some("\u{00BF}"),
+        "periodcentered" | "middot" => return .Some("\u{00B7}"),
+        "florin" => return .Some("\u{0192}"),
+        "mu" => return .Some("\u{00B5}"),
+        "onequarter" => return .Some("\u{00BC}"),
+        "onehalf" => return .Some("\u{00BD}"),
+        "threequarters" => return .Some("\u{00BE}"),
+        "onesuperior" => return .Some("\u{00B9}"),
+        "twosuperior" => return .Some("\u{00B2}"),
+        "threesuperior" => return .Some("\u{00B3}"),
+        "ordfeminine" => return .Some("\u{00AA}"),
+        "ordmasculine" => return .Some("\u{00BA}"),
+        "logicalnot" => return .Some("\u{00AC}"),
+        "brokenbar" => return .Some("\u{00A6}"),
+        // Accented Latin & special letters
+        "Agrave" => return .Some("\u{00C0}"),
+        "Aacute" => return .Some("\u{00C1}"),
+        "Acircumflex" => return .Some("\u{00C2}"),
+        "Atilde" => return .Some("\u{00C3}"),
+        "Adieresis" => return .Some("\u{00C4}"),
+        "Aring" => return .Some("\u{00C5}"),
+        "AE" => return .Some("\u{00C6}"),
+        "Ccedilla" => return .Some("\u{00C7}"),
+        "Egrave" => return .Some("\u{00C8}"),
+        "Eacute" => return .Some("\u{00C9}"),
+        "Ecircumflex" => return .Some("\u{00CA}"),
+        "Edieresis" => return .Some("\u{00CB}"),
+        "Igrave" => return .Some("\u{00CC}"),
+        "Iacute" => return .Some("\u{00CD}"),
+        "Icircumflex" => return .Some("\u{00CE}"),
+        "Idieresis" => return .Some("\u{00CF}"),
+        "Eth" => return .Some("\u{00D0}"),
+        "Ntilde" => return .Some("\u{00D1}"),
+        "Ograve" => return .Some("\u{00D2}"),
+        "Oacute" => return .Some("\u{00D3}"),
+        "Ocircumflex" => return .Some("\u{00D4}"),
+        "Otilde" => return .Some("\u{00D5}"),
+        "Odieresis" => return .Some("\u{00D6}"),
+        "Oslash" => return .Some("\u{00D8}"),
+        "Ugrave" => return .Some("\u{00D9}"),
+        "Uacute" => return .Some("\u{00DA}"),
+        "Ucircumflex" => return .Some("\u{00DB}"),
+        "Udieresis" => return .Some("\u{00DC}"),
+        "Yacute" => return .Some("\u{00DD}"),
+        "Thorn" => return .Some("\u{00DE}"),
+        "germandbls" => return .Some("\u{00DF}"),
+        "agrave" => return .Some("\u{00E0}"),
+        "aacute" => return .Some("\u{00E1}"),
+        "acircumflex" => return .Some("\u{00E2}"),
+        "atilde" => return .Some("\u{00E3}"),
+        "adieresis" => return .Some("\u{00E4}"),
+        "aring" => return .Some("\u{00E5}"),
+        "ae" => return .Some("\u{00E6}"),
+        "ccedilla" => return .Some("\u{00E7}"),
+        "egrave" => return .Some("\u{00E8}"),
+        "eacute" => return .Some("\u{00E9}"),
+        "ecircumflex" => return .Some("\u{00EA}"),
+        "edieresis" => return .Some("\u{00EB}"),
+        "igrave" => return .Some("\u{00EC}"),
+        "iacute" => return .Some("\u{00ED}"),
+        "icircumflex" => return .Some("\u{00EE}"),
+        "idieresis" => return .Some("\u{00EF}"),
+        "eth" => return .Some("\u{00F0}"),
+        "ntilde" => return .Some("\u{00F1}"),
+        "ograve" => return .Some("\u{00F2}"),
+        "oacute" => return .Some("\u{00F3}"),
+        "ocircumflex" => return .Some("\u{00F4}"),
+        "otilde" => return .Some("\u{00F5}"),
+        "odieresis" => return .Some("\u{00F6}"),
+        "oslash" => return .Some("\u{00F8}"),
+        "ugrave" => return .Some("\u{00F9}"),
+        "uacute" => return .Some("\u{00FA}"),
+        "ucircumflex" => return .Some("\u{00FB}"),
+        "udieresis" => return .Some("\u{00FC}"),
+        "yacute" => return .Some("\u{00FD}"),
+        "thorn" => return .Some("\u{00FE}"),
+        "ydieresis" => return .Some("\u{00FF}"),
+        "OE" => return .Some("\u{0152}"),
+        "oe" => return .Some("\u{0153}"),
+        "Scaron" => return .Some("\u{0160}"),
+        "scaron" => return .Some("\u{0161}"),
+        "Ydieresis" => return .Some("\u{0178}"),
+        "Zcaron" => return .Some("\u{017D}"),
+        "zcaron" => return .Some("\u{017E}"),
+        "Lslash" => return .Some("\u{0141}"),
+        "lslash" => return .Some("\u{0142}"),
+        "dotlessi" => return .Some("\u{0131}"),
+        "circumflex" => return .Some("\u{02C6}"),
+        "tilde" => return .Some("\u{02DC}"),
+        "dieresis" => return .Some("\u{00A8}"),
+        "acute" => return .Some("\u{00B4}"),
+        "cedilla" => return .Some("\u{00B8}"),
+        "macron" => return .Some("\u{00AF}"),
+        "breve" => return .Some("\u{02D8}"),
+        "dotaccent" => return .Some("\u{02D9}"),
+        "ring" => return .Some("\u{02DA}"),
+        "hungarumlaut" => return .Some("\u{02DD}"),
+        "ogonek" => return .Some("\u{02DB}"),
+        "caron" => return .Some("\u{02C7}"),
+        "minus_sign" => return .Some("\u{2212}"),
+        "infinity" => return .Some("\u{221E}"),
+        "lessequal" => return .Some("\u{2264}"),
+        "greaterequal" => return .Some("\u{2265}"),
+        "notequal" => return .Some("\u{2260}"),
+        "approxequal" => return .Some("\u{2248}"),
+        "partialdiff" => return .Some("\u{2202}"),
+        "summation" => return .Some("\u{2211}"),
+        "product" => return .Some("\u{220F}"),
+        "radical" => return .Some("\u{221A}"),
+        "integral" => return .Some("\u{222B}"),
+        _ => {},
+    }
+    // uniXXXX (multiple of 4 hex digits)
+    if name.starts_with("uni") && name.len() >= 7u64 && (name.len() - 3u64) % 4u64 == 0u64 {
+        let out = std.bytes.Bytes.with_capacity(8u64)
+        let i: u64 = 3u64
+        let ok = true
+        while i + 4u64 <= name.len() {
+            if parse_hex_u32(name[i..i + 4u64]) is .Some(cp) {
+                push_unicode_scalar(mut out, cp)
+            } else {
+                ok = false
+                break
+            }
+            i += 4u64
+        }
+        if ok && out.len() > 0u64 {
+            return .Some(out.to_str() catch { std.Malformed { .. } => return .None })
+        }
+    }
+    // uXXXX / uXXXXX
+    if name.starts_with("u") && name.len() >= 5u64 && name.len() <= 7u64 {
+        if parse_hex_u32(name[1u64..name.len()]) is .Some(cp) {
+            let s = unicode_to_str(cp)
+            if !s.is_empty() {
+                return .Some(s)
+            }
+        }
+    }
+    .None
+}
+
+pub fn EncodingTable.decode_bytes(tbl: EncodingTable, raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        let s = tbl.map[b.to_u64()]
+        if !s.is_empty() {
+            out.push_str(s)
+        } else if b >= 0x20u8 && b < 0x7Fu8 {
+            out.push_byte(b)
+        } else if b == '\n' || b == '\r' || b == '\t' {
+            out.push_byte(b)
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}

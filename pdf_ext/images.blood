@@ -1,0 +1,510 @@
+namespace autopsy.pdf_ext
+
+/// 2D affine matrix `[a b c d e f]` mapping `(x, y) -> (a*x + c*y + e, b*x + d*y + f)`.
+@derive(Copy, Eq, Show)
+pub struct Matrix {
+    pub a: f64
+    pub b: f64
+    pub c: f64
+    pub d: f64
+    pub e: f64
+    pub f: f64
+}
+
+pub fn Matrix.identity() -> Matrix {
+    Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+}
+
+/// Multiply `m1 * m2` (applying `m1` first, then `m2`, matching PDF `cm` semantics).
+pub fn Matrix.mul(m1: Matrix, m2: Matrix) -> Matrix {
+    Matrix {
+        a: m1.a * m2.a + m1.b * m2.c,
+        b: m1.a * m2.b + m1.b * m2.d,
+        c: m1.c * m2.a + m1.d * m2.c,
+        d: m1.c * m2.b + m1.d * m2.d,
+        e: m1.e * m2.a + m1.f * m2.c + m2.e,
+        f: m1.e * m2.b + m1.f * m2.d + m2.f,
+    }
+}
+
+pub fn Matrix.apply(m: Matrix, x: f64, y: f64) -> (f64, f64) {
+    (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f)
+}
+
+/// Compute page-space bounding box of an image XObject by transforming the unit
+/// square `(0,0), (1,0), (0,1), (1,1)` through the current `CTM`.
+pub fn image_bbox_from_ctm(ctm: Matrix) -> autopsy.BBox {
+    let (x0, y0) = Matrix.apply(ctm, 0.0, 0.0)
+    let (x1, y1) = Matrix.apply(ctm, 1.0, 0.0)
+    let (x2, y2) = Matrix.apply(ctm, 0.0, 1.0)
+    let (x3, y3) = Matrix.apply(ctm, 1.0, 1.0)
+    let min_x = min_f64(min_f64(x0, x1), min_f64(x2, x3))
+    let max_x = max_f64(max_f64(x0, x1), max_f64(x2, x3))
+    let min_y = min_f64(min_f64(y0, y1), min_f64(y2, y3))
+    let max_y = max_f64(max_f64(y0, y1), max_f64(y2, y3))
+    autopsy.BBox { x0: min_x, y0: min_y, x1: max_x, y1: max_y }
+}
+
+priv fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+/// Per-page image accounting for the `needs_ocr` heuristic.
+@derive(Copy)
+pub struct PageImageStats {
+    pub non_mask_count: u64
+    pub max_img_area: f64
+    pub total_img_area: f64
+    pub has_large_px_image: bool
+}
+
+pub fn PageImageStats.new() -> PageImageStats {
+    PageImageStats {
+        non_mask_count: 0u64,
+        max_img_area: 0.0,
+        total_img_area: 0.0,
+        has_large_px_image: false,
+    }
+}
+
+/// Parsed color space descriptor for image pixel conversion.
+@derive(Eq, Show)
+priv enum ColorSpec {
+    Gray
+    Rgb
+    Cmyk
+    Indexed { base_channels: u8, palette: Vec<u8> }
+    Unknown { channels: u8 }
+}
+
+priv fn resolve_colorspace(data: [u8], mut doc: pdf.Doc, cs_opt: Option<pdf.ObjId>, stream_limit: u64) -> ColorSpec {
+    let .Some(cs_ref) = cs_opt else { return .Gray }
+    let cs_id = match try pdf.resolve_obj(data, mut doc, cs_ref) { .Ok(v) => v, .Err(_) => return .Rgb }
+    let os = doc.objstm_pool.view_of()
+    let pool = doc.arena.pool()
+    match pdf.arena_get(doc.arena, cs_id) {
+        .Name(sp) => {
+            let name = pdf.span_to_str_lossy(data, pool, os, sp)
+            match name {
+                "DeviceGray" | "G" | "CalGray" => .Gray,
+                "DeviceRGB" | "RGB" | "CalRGB" => .Rgb,
+                "DeviceCMYK" | "CMYK" => .Cmyk,
+                _ => .Rgb,
+            }
+        },
+        .Array { start, len } => {
+            if len == 0u32 { return .Rgb }
+            let s = start.to_u64()
+            let nlen = len.to_u64()
+            let raw_items = doc.arena.items()
+            if s >= raw_items.len() || nlen > raw_items.len() - s { return .Rgb }
+            let items = raw_items[s..s + nlen].to_vec()
+            let head_id = match try pdf.resolve_obj(data, mut doc, items[0u64]) { .Ok(v) => v, .Err(_) => return .Rgb }
+            let head = obj_name_str(data, doc, head_id) ?? ""
+            if head == "CalGray" { return .Gray }
+            if head == "CalRGB" || head == "Lab" { return .Rgb }
+            if head == "ICCBased" && len >= 2u32 {
+                let icc_id = match try pdf.resolve_obj(data, mut doc, items[1u64]) { .Ok(v) => v, .Err(_) => return .Rgb }
+                let n = match pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), icc_id, "N") {
+                    .Some(nid) => match pdf.arena_get(doc.arena, nid) {
+                        .Int(v) => v,
+                        _ => 3i64,
+                    },
+                    .None => 3i64,
+                }
+                if n == 1i64 { return .Gray }
+                if n == 4i64 { return .Cmyk }
+                return .Rgb
+            }
+            if head == "Indexed" || head == "I" {
+                if len >= 4u32 {
+                    let base_spec = resolve_colorspace(data, mut doc, .Some(items[1u64]), stream_limit)
+                    let base_ch: u8 = match base_spec {
+                        .Gray => 1u8,
+                        .Rgb => 3u8,
+                        .Cmyk => 4u8,
+                        _ => 3u8,
+                    }
+                    let lookup_id = match try pdf.resolve_obj(data, mut doc, items[3u64]) { .Ok(v) => v, .Err(_) => return .Unknown { channels: 1u8 } }
+                    let pal: Vec<u8> = match pdf.arena_get(doc.arena, lookup_id) {
+                        .Str(sp) => {
+                            let sl = span_bytes(data, doc.arena.pool(), doc.objstm_pool.view_of(), sp)
+                            let v: Vec<u8> = Vec.with_capacity(sl.len())
+                            v.push_bytes(sl)
+                            v
+                        },
+                        .Stream { dict, data_src, data_start, data_len } => {
+                            let raw = stream_raw_bytes(data, doc.arena.pool(), doc.objstm_pool.view_of(), data_src, data_start, data_len)
+                            (try decode_stream(data, doc, dict, raw, std.num.min<u64>(stream_limit, 65536u64))).ok() ?? []
+                        },
+                        _ => [],
+                    }
+                    return .Indexed { base_channels: base_ch, palette: pal }
+                }
+            }
+            .Rgb
+        },
+        _ => .Rgb,
+    }
+}
+
+priv fn colorspace_label(spec: ColorSpec) -> str {
+    match spec {
+        .Gray => "gray",
+        .Rgb => "rgb",
+        .Cmyk => "cmyk",
+        .Indexed { .. } => "indexed",
+        .Unknown { .. } => "unknown",
+    }
+}
+
+priv fn dict_bool_or(data: [u8], mut doc: pdf.Doc, dict_id: pdf.ObjId, key: [u8], def: bool) -> bool {
+    let os = doc.objstm_pool.view_of()
+    let .Some(vid) = pdf.dict_get(data, doc.arena, os, dict_id, key) else { return def }
+    let r = match try pdf.resolve_obj(data, mut doc, vid) { .Ok(v) => v, .Err(_) => return def }
+    match pdf.arena_get(doc.arena, r) {
+        .Bool(b) => b,
+        _ => def,
+    }
+}
+
+priv fn dict_u64_opt(data: [u8], mut doc: pdf.Doc, dict_id: pdf.ObjId, key: [u8]) -> Option<u64> {
+    let os = doc.objstm_pool.view_of()
+    let .Some(vid) = pdf.dict_get(data, doc.arena, os, dict_id, key) else { return .None }
+    let r = match try pdf.resolve_obj(data, mut doc, vid) { .Ok(v) => v, .Err(_) => return .None }
+    match pdf.arena_get(doc.arena, r) {
+        .Int(v) => if v >= 0i64 { .Some(v.to_u64()) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Extract an embedded `/Subtype /Image` XObject, update `stats` for `needs_ocr`,
+/// and append to `images` respecting `opts.extract_images`, `max_images`, and `max_image_bytes`.
+pub fn extract_image_xobject(
+    data: [u8],
+    mut doc: pdf.Doc,
+    dict_id: pdf.ObjId,
+    data_src: pdf.SpanSrc,
+    data_start: u64,
+    data_len: u64,
+    ctm: Matrix,
+    page_num: u64,
+    opts: autopsy.Options,
+    mut images: Vec<autopsy.ExtractedImage>,
+    mut warnings: Vec<str>,
+    mut stats: PageImageStats,
+) {
+    let w_opt = dict_u64_opt(data, mut doc, dict_id, "Width")
+    let h_opt = dict_u64_opt(data, mut doc, dict_id, "Height")
+    let width: u32 = match w_opt {
+        .Some(v) => if v <= 0xFFFF_FFFFu64 { v.to_u32() } else { 0u32 },
+        .None => 0u32,
+    }
+    let height: u32 = match h_opt {
+        .Some(v) => if v <= 0xFFFF_FFFFu64 { v.to_u32() } else { 0u32 },
+        .None => 0u32,
+    }
+    let is_mask = dict_bool_or(data, mut doc, dict_id, "ImageMask", false)
+    let bbox = image_bbox_from_ctm(ctm)
+
+    // Always count non-mask image geometry toward `needs_ocr`.
+    if !is_mask && width > 0u32 && height > 0u32 {
+        stats.non_mask_count += 1u64
+        let bw = bbox.x1 - bbox.x0
+        let bh = bbox.y1 - bbox.y0
+        let area = if bw > 0.0 && bh > 0.0 { bw * bh } else { 0.0 }
+        stats.total_img_area += area
+        if area > stats.max_img_area {
+            stats.max_img_area = area
+        }
+        if width >= 200u32 && height >= 200u32 {
+            stats.has_large_px_image = true
+        }
+    }
+
+    if !opts.extract_images {
+        return
+    }
+    if images.len() >= opts.limits.max_images {
+        return
+    }
+    if width == 0u32 || height == 0u32 {
+        return
+    }
+
+    let bpc_u64 = dict_u64_opt(data, mut doc, dict_id, "BitsPerComponent") ?? (if is_mask { 1u64 } else { 8u64 })
+    let bpc: u8 = if bpc_u64 <= 255u64 { bpc_u64.to_u8() } else { 8u8 }
+    let cs_spec: ColorSpec = if is_mask {
+        .Gray
+    } else {
+        let cs_opt = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict_id, "ColorSpace")
+        resolve_colorspace(data, mut doc, cs_opt, opts.limits.max_image_bytes)
+    }
+    let cs_str = colorspace_label(cs_spec)
+
+    let filters = get_filter_names(data, doc, dict_id)
+    let raw = stream_raw_bytes(data, doc.arena.pool(), doc.objstm_pool.view_of(), data_src, data_start, data_len)
+
+    let last_filter = if !filters.is_empty() { filters[filters.len() - 1u64] } else { "" }
+
+    // 1. Native DCTDecode (JPEG) passthrough — ZERO re-encoding!
+    if is_dct_filter(last_filter) {
+        let payload = if filters.len() == 1u64 {
+            if raw.len() > opts.limits.max_image_bytes {
+                warnings.push("page $page_num: skipped JPEG image exceeding max_image_bytes")
+                return
+            }
+            let v: Vec<u8> = Vec.with_capacity(raw.len())
+            v.push_bytes(raw)
+            v
+        } else {
+            match try decode_filter_chain(data, doc, dict_id, filters.view_of(), raw, filters.len() - 1u64, opts.limits.max_image_bytes) {
+                .Ok(v) => v,
+                .Err(_) => {
+                    warnings.push("page $page_num: failed to unwrap pre-filter before DCTDecode")
+                    return
+                },
+            }
+        }
+        let idx = images.len()
+        images.push(autopsy.ExtractedImage {
+            index: idx,
+            page: .Some(page_num),
+            format: "jpeg",
+            width: .Some(width),
+            height: .Some(height),
+            colorspace: .Some(cs_str),
+            bits_per_component: .Some(bpc),
+            is_mask,
+            bbox: .Some(bbox),
+            data: payload,
+        })
+        return
+    }
+
+    // 2. Native JPXDecode (JPEG 2000) passthrough!
+    if is_jpx_filter(last_filter) {
+        let payload = if filters.len() == 1u64 {
+            if raw.len() > opts.limits.max_image_bytes {
+                warnings.push("page $page_num: skipped JPX image exceeding max_image_bytes")
+                return
+            }
+            let v: Vec<u8> = Vec.with_capacity(raw.len())
+            v.push_bytes(raw)
+            v
+        } else {
+            match try decode_filter_chain(data, doc, dict_id, filters.view_of(), raw, filters.len() - 1u64, opts.limits.max_image_bytes) {
+                .Ok(v) => v,
+                .Err(_) => {
+                    warnings.push("page $page_num: failed to unwrap pre-filter before JPXDecode")
+                    return
+                },
+            }
+        }
+        let idx = images.len()
+        images.push(autopsy.ExtractedImage {
+            index: idx,
+            page: .Some(page_num),
+            format: "jp2",
+            width: .Some(width),
+            height: .Some(height),
+            colorspace: .Some(cs_str),
+            bits_per_component: .Some(bpc),
+            is_mask,
+            bbox: .Some(bbox),
+            data: payload,
+        })
+        return
+    }
+
+    // 3. Unsupported image codecs (CCITTFaxDecode / JBIG2Decode): warn & skip.
+    if is_unsupported_image_filter(last_filter) {
+        warnings.push("page $page_num: unsupported image codec /$last_filter (${width}x${height})")
+        return
+    }
+
+    // 4. Raw / Flate / ASCII85 / LZW / RunLength decoded samples -> RGBA8 -> PNG.
+    let pixel_count = width.to_u64() * height.to_u64()
+    if pixel_count == 0u64 || pixel_count > 16_000_000u64 {
+        warnings.push("page $page_num: skipped oversized image (${width}x${height})")
+        return
+    }
+    let decoded = match try decode_stream(data, doc, dict_id, raw, opts.limits.max_image_bytes) {
+        .Ok(v) => v,
+        .Err(_) => {
+            warnings.push("page $page_num: failed to decode image stream")
+            return
+        },
+    }
+    let rgba_opt = samples_to_rgba8(decoded.view_of(), width.to_u64(), height.to_u64(), bpc, cs_spec)
+    let .Some(rgba) = rgba_opt else {
+        warnings.push("page $page_num: unsupported image pixel layout ($cs_str ${bpc}bpc)")
+        return
+    }
+    let img = image.Image { w: width, h: height, pixels: rgba }
+    let png_bytes = match try image.png_encode(img) {
+        .Ok(v) => v,
+        .Err(_) => {
+            warnings.push("page $page_num: PNG encoding failed")
+            return
+        },
+    }
+    if png_bytes.len() > opts.limits.max_image_bytes {
+        warnings.push("page $page_num: skipped PNG image exceeding max_image_bytes")
+        return
+    }
+    let idx = images.len()
+    images.push(autopsy.ExtractedImage {
+        index: idx,
+        page: .Some(page_num),
+        format: "png",
+        width: .Some(width),
+        height: .Some(height),
+        colorspace: .Some(cs_str),
+        bits_per_component: .Some(bpc),
+        is_mask,
+        bbox: .Some(bbox),
+        data: png_bytes,
+    })
+}
+
+priv fn samples_to_rgba8(src: [u8], w: u64, h: u64, bpc: u8, cs: ColorSpec) -> Option<Vec<u8>> {
+    let npix = w * h
+    let out: Vec<u8> = Vec.filled(npix * 4u64, 255u8)
+    match cs {
+        .Gray => {
+            if bpc == 8u8 {
+                if src.len() < npix { return .None }
+                for i in 0u64..npix {
+                    let g = src[i]
+                    let o = i * 4u64
+                    out[o] = g; out[o + 1u64] = g; out[o + 2u64] = g; out[o + 3u64] = 255u8
+                }
+                return .Some(out)
+            }
+            if bpc == 1u8 {
+                let row_bytes = (w + 7u64) / 8u64
+                if src.len() < row_bytes * h { return .None }
+                for y in 0u64..h {
+                    for x in 0u64..w {
+                        let byte_val = src[y * row_bytes + (x / 8u64)]
+                        let bit = (byte_val >> (7u8 - (x % 8u64).to_u8())) & 1u8
+                        let g: u8 = if bit != 0u8 { 255u8 } else { 0u8 }
+                        let o = (y * w + x) * 4u64
+                        out[o] = g; out[o + 1u64] = g; out[o + 2u64] = g; out[o + 3u64] = 255u8
+                    }
+                }
+                return .Some(out)
+            }
+            if bpc == 4u8 {
+                let row_bytes = (w + 1u64) / 2u64
+                if src.len() < row_bytes * h { return .None }
+                for y in 0u64..h {
+                    for x in 0u64..w {
+                        let byte_val = src[y * row_bytes + (x / 2u64)]
+                        let nib = if (x % 2u64) == 0u64 { (byte_val >> 4u8) & 0x0Fu8 } else { byte_val & 0x0Fu8 }
+                        let g = nib * 17u8
+                        let o = (y * w + x) * 4u64
+                        out[o] = g; out[o + 1u64] = g; out[o + 2u64] = g; out[o + 3u64] = 255u8
+                    }
+                }
+                return .Some(out)
+            }
+            .None
+        },
+        .Rgb => {
+            if bpc == 8u8 {
+                if src.len() < npix * 3u64 { return .None }
+                for i in 0u64..npix {
+                    let s = i * 3u64
+                    let o = i * 4u64
+                    out[o] = src[s]; out[o + 1u64] = src[s + 1u64]; out[o + 2u64] = src[s + 2u64]; out[o + 3u64] = 255u8
+                }
+                return .Some(out)
+            }
+            .None
+        },
+        .Cmyk => {
+            if bpc == 8u8 {
+                if src.len() < npix * 4u64 { return .None }
+                for i in 0u64..npix {
+                    let s = i * 4u64
+                    let c = 255u32 - src[s].to_u32()
+                    let m = 255u32 - src[s + 1u64].to_u32()
+                    let y = 255u32 - src[s + 2u64].to_u32()
+                    let k = 255u32 - src[s + 3u64].to_u32()
+                    let o = i * 4u64
+                    out[o] = ((c * k) / 255u32).to_u8()
+                    out[o + 1u64] = ((m * k) / 255u32).to_u8()
+                    out[o + 2u64] = ((y * k) / 255u32).to_u8()
+                    out[o + 3u64] = 255u8
+                }
+                return .Some(out)
+            }
+            .None
+        },
+        .Indexed { base_channels, palette } => {
+            if bpc == 8u8 {
+                if src.len() < npix { return .None }
+                let bch = base_channels.to_u64()
+                for i in 0u64..npix {
+                    let idx = src[i].to_u64()
+                    let pbase = idx * bch
+                    let o = i * 4u64
+                    if bch == 3u64 && pbase + 3u64 <= palette.len() {
+                        out[o] = palette[pbase]; out[o + 1u64] = palette[pbase + 1u64]; out[o + 2u64] = palette[pbase + 2u64]
+                    } else if bch == 1u64 && pbase + 1u64 <= palette.len() {
+                        let g = palette[pbase]
+                        out[o] = g; out[o + 1u64] = g; out[o + 2u64] = g
+                    } else if bch == 4u64 && pbase + 4u64 <= palette.len() {
+                        let c = 255u32 - palette[pbase].to_u32()
+                        let m = 255u32 - palette[pbase + 1u64].to_u32()
+                        let y = 255u32 - palette[pbase + 2u64].to_u32()
+                        let k = 255u32 - palette[pbase + 3u64].to_u32()
+                        out[o] = ((c * k) / 255u32).to_u8()
+                        out[o + 1u64] = ((m * k) / 255u32).to_u8()
+                        out[o + 2u64] = ((y * k) / 255u32).to_u8()
+                    }
+                    out[o + 3u64] = 255u8
+                }
+                return .Some(out)
+            }
+            .None
+        },
+        .Unknown { .. } => .None,
+    }
+}
+
+/// Determine whether a page should be flagged `needs_ocr: true`.
+pub fn compute_needs_ocr(stats: PageImageStats, page_w: Option<f64>, page_h: Option<f64>, text: str) -> bool {
+    if stats.non_mask_count == 0u64 {
+        return false
+    }
+    let non_ws: u64 = 0u64
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+            non_ws += 1u64
+            if non_ws >= 20u64 {
+                return false
+            }
+        }
+    }
+    if non_ws == 0u64 {
+        return true
+    }
+    if stats.has_large_px_image {
+        return true
+    }
+    if page_w is .Some(pw) && page_h is .Some(ph) {
+        let page_area = pw * ph
+        if page_area > 0.0 && stats.total_img_area >= page_area * 0.5 {
+            return true
+        }
+    }
+    false
+}

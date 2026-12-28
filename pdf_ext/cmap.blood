@@ -1,0 +1,562 @@
+namespace autopsy.pdf_ext
+
+@derive(Copy, Eq, Show)
+pub struct BfRange {
+    pub start: u32
+    pub end: u32
+    pub code_len: u8
+    pub dst_start: u32
+}
+
+pub struct ToUnicodeMap {
+    /// Allowed byte lengths for source codes (from `begincodespacerange`).
+    pub code_lens: Vec<u8>
+    pub bfchar_1: Map<u32, str>
+    pub bfchar_2: Map<u32, str>
+    pub bfchar_other: Map<u32, str>
+    pub ranges: Vec<BfRange>
+    pub default_code_len: u8
+}
+
+pub fn ToUnicodeMap.new() -> ToUnicodeMap {
+    ToUnicodeMap {
+        code_lens: [],
+        bfchar_1: Map.new(),
+        bfchar_2: Map.new(),
+        bfchar_other: Map.new(),
+        ranges: [],
+        default_code_len: 1u8,
+    }
+}
+
+pub struct FontInfo {
+    pub is_cid: bool
+    pub is_identity: bool
+    pub to_unicode: Option<ToUnicodeMap>
+    pub encoding: Option<EncodingTable>
+    pub widths: Map<u32, f64>
+    pub default_width: f64
+    pub missing_unicode_warn: bool
+}
+
+pub fn FontInfo.fallback() -> FontInfo {
+    FontInfo {
+        is_cid: false,
+        is_identity: false,
+        to_unicode: .None,
+        encoding: .Some(encoding_from_name("WinAnsiEncoding")),
+        widths: Map.new(),
+        default_width: 500.0,
+        missing_unicode_warn: false,
+    }
+}
+
+priv fn cmap_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0Cu8 || b == 0u8
+}
+
+priv fn cmap_hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else { .None }
+}
+
+priv fn cmap_parse_hex_bytes(hex: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity((hex.len() + 1u64) / 2u64)
+    let have_hi = false
+    let hi: u8 = 0u8
+    for i in 0u64..hex.len() {
+        let b = hex[i]
+        if cmap_is_ws(b) { continue }
+        let .Some(v) = cmap_hex_nibble(b) else { continue }
+        if !have_hi {
+            hi = v
+            have_hi = true
+        } else {
+            out.push((hi << 4u8) | v)
+            have_hi = false
+        }
+    }
+    if have_hi {
+        out.push(hi << 4u8)
+    }
+    out
+}
+
+priv fn bytes_to_u32_be(b: [u8]) -> u32 {
+    let acc: u32 = 0u32
+    let n = std.num.min<u64>(b.len(), 4u64)
+    for i in 0u64..n {
+        acc = (acc << 8u32) | b[i].to_u32()
+    }
+    acc
+}
+
+priv fn decode_cmap_dst(dst: [u8]) -> str {
+    if dst.is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(dst.len() * 2u64)
+    if dst.len() == 1u64 {
+        let cp = dst[0].to_u32()
+        if cp != 0u32 { push_unicode_scalar(mut out, cp) }
+    } else {
+        decode_utf16be_into(dst, mut out)
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+@derive(Eq, Show)
+priv enum CmapTok {
+    Hex(Vec<u8>)
+    Word(str)
+    ArrStart
+    ArrEnd
+    Eof
+}
+
+priv fn next_cmap_tok(src: [u8], mut pos: u64) -> CmapTok {
+    let n = src.len()
+    loop {
+        while pos < n && cmap_is_ws(src[pos]) {
+            pos += 1u64
+        }
+        if pos >= n { return .Eof }
+        let b = src[pos]
+        if b == '%' {
+            while pos < n && src[pos] != '\n' && src[pos] != '\r' {
+                pos += 1u64
+            }
+            continue
+        }
+        if b == '<' {
+            if pos + 1u64 < n && src[pos + 1u64] == '<' {
+                pos += 2u64
+                return .Word("<<")
+            }
+            pos += 1u64
+            let start = pos
+            while pos < n && src[pos] != '>' {
+                pos += 1u64
+            }
+            let bytes = cmap_parse_hex_bytes(src[start..pos])
+            if pos < n { pos += 1u64 }
+            return .Hex(bytes)
+        }
+        if b == '>' {
+            if pos + 1u64 < n && src[pos + 1u64] == '>' {
+                pos += 2u64
+                return .Word(">>")
+            }
+            pos += 1u64
+            continue
+        }
+        if b == '[' { pos += 1u64; return .ArrStart }
+        if b == ']' { pos += 1u64; return .ArrEnd }
+        if b == '(' {
+            // Skip literal string
+            pos += 1u64
+            let depth: u64 = 1u64
+            while pos < n && depth > 0u64 {
+                let c = src[pos]
+                pos += 1u64
+                if c == '\\' && pos < n { pos += 1u64 }
+                else if c == '(' { depth += 1u64 }
+                else if c == ')' { depth -= 1u64 }
+            }
+            continue
+        }
+        let start = pos
+        while pos < n && !cmap_is_ws(src[pos]) && src[pos] != '<' && src[pos] != '>' && src[pos] != '[' && src[pos] != ']' && src[pos] != '%' && src[pos] != '(' {
+            pos += 1u64
+        }
+        if pos == start { pos += 1u64; continue }
+        let w = (try std.text.from_utf8_slice(src[start..pos])).ok() ?? ""
+        return .Word(w)
+    }
+}
+
+priv fn insert_bfchar(mut cm: ToUnicodeMap, src_bytes: [u8], dst_str: str) {
+    let clen = src_bytes.len()
+    let code = bytes_to_u32_be(src_bytes)
+    if clen == 1u64 {
+        cm.bfchar_1.insert(code, dst_str.clone())
+    } else if clen == 2u64 {
+        cm.bfchar_2.insert(code, dst_str.clone())
+    } else if clen > 0u64 {
+        cm.bfchar_other.insert(code, dst_str.clone())
+    }
+}
+
+priv fn record_code_len(mut cm: ToUnicodeMap, clen: u8) {
+    if clen == 0u8 || clen > 4u8 { return }
+    for x in cm.code_lens.view_of() {
+        if x == clen { return }
+    }
+    cm.code_lens.push(clen)
+    if cm.code_lens.len() == 1u64 {
+        cm.default_code_len = clen
+    }
+}
+
+/// Parse a PDF `/ToUnicode` CMap stream into a `ToUnicodeMap`.
+pub fn parse_to_unicode(src: [u8]) -> ToUnicodeMap {
+    let cm = ToUnicodeMap.new()
+    let pos: u64 = 0u64
+    let mode: u8 = 0u8 // 0=none, 1=codespace, 2=bfchar, 3=bfrange
+
+    loop {
+        let tok = next_cmap_tok(src, mut pos)
+        match tok {
+            .Eof => break,
+            .Word(w) => {
+                if w == "begincodespacerange" { mode = 1u8 }
+                else if w == "endcodespacerange" { mode = 0u8 }
+                else if w == "beginbfchar" { mode = 2u8 }
+                else if w == "endbfchar" { mode = 0u8 }
+                else if w == "beginbfrange" { mode = 3u8 }
+                else if w == "endbfrange" { mode = 0u8 }
+            },
+            .Hex(h1) => {
+                if mode == 1u8 {
+                    record_code_len(mut cm, h1.len().to_u8())
+                    let _ = next_cmap_tok(src, mut pos) // end of codespace range
+                } else if mode == 2u8 {
+                    if next_cmap_tok(src, mut pos) is .Hex(dst) {
+                        let dstr = decode_cmap_dst(dst.view_of())
+                        insert_bfchar(mut cm, h1.view_of(), dstr)
+                    }
+                } else if mode == 3u8 {
+                    if next_cmap_tok(src, mut pos) is .Hex(h2) {
+                        let clen = h1.len().to_u8()
+                        let start_c = bytes_to_u32_be(h1.view_of())
+                        let end_c = bytes_to_u32_be(h2.view_of())
+                        let third = next_cmap_tok(src, mut pos)
+                        match third {
+                            .Hex(dst_bytes) => {
+                                if end_c >= start_c && (end_c - start_c) <= 65536u32 {
+                                    if dst_bytes.len() == 2u64 || dst_bytes.len() == 1u64 {
+                                        let dst_start = bytes_to_u32_be(dst_bytes.view_of())
+                                        cm.ranges.push(BfRange {
+                                            start: start_c,
+                                            end: end_c,
+                                            code_len: clen,
+                                            dst_start,
+                                        })
+                                    } else {
+                                        // Multi-codepoint / surrogate base destination: expand bounded entries
+                                        let span = std.num.min<u32>(end_c - start_c, 256u32)
+                                        let base_cp = if dst_bytes.len() == 4u64 {
+                                            let u1 = (dst_bytes[0].to_u32() << 8u32) | dst_bytes[1].to_u32()
+                                            let u2 = (dst_bytes[2].to_u32() << 8u32) | dst_bytes[3].to_u32()
+                                            if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 && u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 {
+                                                0x10000u32 + ((u1 - 0xD800u32) << 10u32) + (u2 - 0xDC00u32)
+                                            } else {
+                                                0u32
+                                            }
+                                        } else { 0u32 }
+                                        if base_cp > 0u32 {
+                                            for off in 0u32..=span {
+                                                let code = start_c + off
+                                                let s = unicode_to_str(base_cp + off)
+                                                if clen == 1u8 { cm.bfchar_1.insert(code, s) }
+                                                else if clen == 2u8 { cm.bfchar_2.insert(code, s) }
+                                                else { cm.bfchar_other.insert(code, s) }
+                                            }
+                                        } else {
+                                            let s = decode_cmap_dst(dst_bytes.view_of())
+                                            insert_bfchar(mut cm, h1.view_of(), s)
+                                        }
+                                    }
+                                }
+                            },
+                            .ArrStart => {
+                                let idx: u32 = 0u32
+                                loop {
+                                    let el = next_cmap_tok(src, mut pos)
+                                    match el {
+                                        .Hex(dst_bytes) => {
+                                            let code = start_c + idx
+                                            if code <= end_c {
+                                                let s = decode_cmap_dst(dst_bytes.view_of())
+                                                if clen == 1u8 { cm.bfchar_1.insert(code, s) }
+                                                else if clen == 2u8 { cm.bfchar_2.insert(code, s) }
+                                                else { cm.bfchar_other.insert(code, s) }
+                                            }
+                                            idx += 1u32
+                                        },
+                                        .ArrEnd | .Eof => break,
+                                        _ => {},
+                                    }
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    // Infer default code length from populated maps if codespacerange was omitted.
+    if cm.code_lens.is_empty() {
+        if cm.bfchar_2.len() > 0u64 {
+            cm.default_code_len = 2u8
+            cm.code_lens.push(2u8)
+        } else {
+            cm.default_code_len = 1u8
+            cm.code_lens.push(1u8)
+        }
+    }
+    cm
+}
+
+priv fn lookup_cmap(cm: ToUnicodeMap, code: u32, clen: u8) -> Option<str> {
+    if clen == 1u8 {
+        if cm.bfchar_1.lookup(code) is .Some(s) { return .Some(s) }
+    } else if clen == 2u8 {
+        if cm.bfchar_2.lookup(code) is .Some(s) { return .Some(s) }
+    } else {
+        if cm.bfchar_other.lookup(code) is .Some(s) { return .Some(s) }
+    }
+    // Check ranges (linear scan, typically small).
+    for r in cm.ranges.view_of() {
+        if r.code_len == clen && code >= r.start && code <= r.end {
+            let cp = r.dst_start + (code - r.start)
+            return .Some(unicode_to_str(cp))
+        }
+    }
+    .None
+}
+
+/// Decode content-stream string bytes using the active `FontInfo`.
+pub fn decode_text_bytes(font: FontInfo, raw: [u8]) -> str {
+    if raw.is_empty() { return "" }
+
+    if font.to_unicode is .Some(cm) {
+        let out = std.bytes.Bytes.with_capacity(raw.len() * 2u64)
+        let i: u64 = 0u64
+        let n = raw.len()
+        while i < n {
+            let matched = false
+            // Try longest configured code length first (2 bytes then 1 byte, or vice versa).
+            let try_lens: [u8; 2] = if font.is_cid || cm.default_code_len == 2u8 {
+                [2u8, 1u8]
+            } else {
+                [1u8, 2u8]
+            }
+            for k in 0u64..2u64 {
+                let cl = try_lens[k]
+                let clu = cl.to_u64()
+                if i + clu <= n {
+                    let code = bytes_to_u32_be(raw[i..i + clu])
+                    if lookup_cmap(cm, code, cl) is .Some(s) {
+                        out.push_str(s)
+                        i += clu
+                        matched = true
+                        break
+                    }
+                }
+            }
+            if !matched {
+                if (font.is_cid || cm.default_code_len == 2u8) && i + 2u64 <= n {
+                    let code = (raw[i].to_u32() << 8u32) | raw[i + 1u64].to_u32()
+                    if font.is_identity && code >= 0x20u32 && code <= 0xD7FFu32 {
+                        push_unicode_scalar(mut out, code)
+                    } else if code >= 0x20u32 && code < 0x7Fu32 {
+                        out.push_byte(code.to_u8())
+                    }
+                    i += 2u64
+                } else {
+                    let b = raw[i]
+                    if font.encoding is .Some(tbl) {
+                        let s = tbl.map[b.to_u64()]
+                        if !s.is_empty() { out.push_str(s) }
+                        else if b >= 0x20u8 && b < 0x7Fu8 { out.push_byte(b) }
+                    } else if b >= 0x20u8 && b < 0x7Fu8 {
+                        out.push_byte(b)
+                    }
+                    i += 1u64
+                }
+            }
+        }
+        return (try out.to_str()).ok() ?? ""
+    }
+
+    if font.is_cid {
+        let out = std.bytes.Bytes.with_capacity(raw.len())
+        if font.is_identity {
+            decode_utf16be_into(raw, mut out)
+        } else {
+            let i: u64 = 0u64
+            while i + 1u64 < raw.len() {
+                let code = (raw[i].to_u32() << 8u32) | raw[i + 1u64].to_u32()
+                if code >= 0x20u32 && code < 0x7Fu32 {
+                    out.push_byte(code.to_u8())
+                }
+                i += 2u64
+            }
+        }
+        return (try out.to_str()).ok() ?? ""
+    }
+
+    if font.encoding is .Some(tbl) {
+        return tbl.decode_bytes(raw)
+    }
+
+    decode_pdf_text_string(raw)
+}
+
+/// Load a font dictionary (Type0, Type1, TrueType, Type3) into a `FontInfo`.
+pub fn load_font_info(
+    data: [u8],
+    mut doc: pdf.Doc,
+    font_id: pdf.ObjId,
+    stream_limit: u64,
+) -> FontInfo {
+    let resolved = match try pdf.resolve_obj(data, mut doc, font_id) { .Ok(v) => v, .Err(_) => return FontInfo.fallback() }
+
+    let subtype = match pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), resolved, "Subtype") {
+        .Some(sid) => obj_name_str(data, doc, (try pdf.resolve_obj(data, mut doc, sid)).ok() ?? sid) ?? "",
+        .None => "",
+    }
+    let is_cid = subtype == "Type0"
+    let is_identity = false
+
+    if is_cid {
+        if pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), resolved, "Encoding") is .Some(eid) {
+            let er = (try pdf.resolve_obj(data, mut doc, eid)).ok() ?? eid
+            if obj_name_str(data, doc, er) is .Some(ename) {
+                if ename == "Identity-H" || ename == "Identity-V" {
+                    is_identity = true
+                }
+            }
+        }
+    }
+
+    // Load /ToUnicode CMap stream if present.
+    let to_unicode: Option<ToUnicodeMap> = .None
+    if pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), resolved, "ToUnicode") is .Some(tu_ref) {
+        if (try pdf.resolve_obj(data, mut doc, tu_ref)) is .Ok(tu_id) {
+            if pdf.arena_get(doc.arena, tu_id) is .Stream { dict, data_src, data_start, data_len } {
+                let raw = stream_raw_bytes(data, doc.arena.pool(), doc.objstm_pool.view_of(), data_src, data_start, data_len)
+                let tu_cap = std.num.min<u64>(stream_limit, 2097152u64)
+                if (try decode_stream(data, doc, dict, raw, tu_cap)) is .Ok(decoded) {
+                    to_unicode = .Some(parse_to_unicode(decoded.view_of()))
+                }
+            }
+        }
+    }
+
+    // Load /Encoding (name or dict with /BaseEncoding + /Differences).
+    let encoding: Option<EncodingTable> = .None
+    let has_custom_enc = false
+    if !is_cid {
+        if pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), resolved, "Encoding") is .Some(enc_ref) {
+            let er = (try pdf.resolve_obj(data, mut doc, enc_ref)).ok() ?? enc_ref
+            match pdf.arena_get(doc.arena, er) {
+                .Name(sp) => {
+                    let ename = pdf.span_to_str_lossy(data, doc.arena.pool(), doc.objstm_pool.view_of(), sp)
+                    encoding = .Some(encoding_from_name(ename))
+                },
+                .Dict { .. } => {
+                    let base_name = match pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), er, "BaseEncoding") {
+                        .Some(bid) => obj_name_str(data, doc, (try pdf.resolve_obj(data, mut doc, bid)).ok() ?? bid) ?? "WinAnsiEncoding",
+                        .None => "WinAnsiEncoding",
+                    }
+                    let tbl = encoding_from_name(base_name)
+                    if pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), er, "Differences") is .Some(did) {
+                        let dr = (try pdf.resolve_obj(data, mut doc, did)).ok() ?? did
+                        apply_differences(data, mut doc, dr, mut tbl)
+                        has_custom_enc = true
+                    }
+                    encoding = .Some(tbl)
+                },
+                _ => {},
+            }
+        }
+        if encoding is .None {
+            encoding = .Some(encoding_from_name("WinAnsiEncoding"))
+        }
+    }
+
+    let missing_warn = to_unicode is .None && (subtype == "Type3" || (is_cid && !is_identity) || has_custom_enc)
+
+    // Load /Widths (optional, for better TJ space detection)
+    let widths: Map<u32, f64> = Map.new()
+    let default_width: f64 = 500.0
+    if !is_cid {
+        let first_char: u32 = match pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), resolved, "FirstChar") {
+            .Some(fcid) => match pdf.arena_get(doc.arena, (try pdf.resolve_obj(data, mut doc, fcid)).ok() ?? fcid) {
+                .Int(v) => if v >= 0i64 && v <= 255i64 { v.to_u32() } else { 0u32 },
+                _ => 0u32,
+            },
+            .None => 0u32,
+        }
+        if pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), resolved, "Widths") is .Some(wid) {
+            if (try pdf.resolve_obj(data, mut doc, wid)) is .Ok(wr) {
+                if pdf.arena_get(doc.arena, wr) is .Array { start, len } {
+                    let s = start.to_u64()
+                    let n = std.num.min<u64>(len.to_u64(), 256u64)
+                    let raw_items = doc.arena.items()
+                    if s <= raw_items.len() && n <= raw_items.len() - s {
+                        let items = raw_items[s..s + n].to_vec()
+                        let sum: f64 = 0.0
+                        let cnt: u64 = 0u64
+                        for i in 0u64..n {
+                            let iw = match try pdf.resolve_obj(data, mut doc, items[i]) { .Ok(v) => v, .Err(_) => continue }
+                            if obj_to_f64(data, doc, iw) is .Some(wv) {
+                                widths.insert(first_char + i.to_u32(), wv)
+                                if wv > 0.0 {
+                                    sum += wv
+                                    cnt += 1u64
+                                }
+                            }
+                        }
+                        if cnt > 0u64 {
+                            default_width = sum / cnt.to_f64()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    FontInfo {
+        is_cid,
+        is_identity,
+        to_unicode,
+        encoding,
+        widths,
+        default_width,
+        missing_unicode_warn: missing_warn,
+    }
+}
+
+priv fn apply_differences(data: [u8], mut doc: pdf.Doc, arr_id: pdf.ObjId, mut tbl: EncodingTable) {
+    let .Array { start, len } = pdf.arena_get(doc.arena, arr_id) else { return }
+    let s = start.to_u64()
+    let n = len.to_u64()
+    let raw_items = doc.arena.items()
+    if s > raw_items.len() || n > raw_items.len() - s { return }
+    let items = raw_items[s..s + n].to_vec()
+    let code: u64 = 0u64
+    for item_id in items.view_of() {
+        let el = match try pdf.resolve_obj(data, mut doc, item_id) { .Ok(v) => v, .Err(_) => continue }
+        match pdf.arena_get(doc.arena, el) {
+            .Int(v) => {
+                if v >= 0i64 && v <= 255i64 { code = v.to_u64() }
+            },
+            .Name(sp) => {
+                let gname = pdf.span_to_str_lossy(data, doc.arena.pool(), doc.objstm_pool.view_of(), sp)
+                if code < 256u64 {
+                    if glyph_name_to_utf8(gname) is .Some(u) {
+                        tbl.map[code] = u
+                    }
+                    code += 1u64
+                }
+            },
+            _ => {},
+        }
+    }
+}
