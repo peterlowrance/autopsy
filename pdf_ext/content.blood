@@ -97,24 +97,31 @@ priv fn parse_pdf_name(src: [u8], mut pos: u64) -> str {
 
 priv fn parse_literal_string(src: [u8], mut pos: u64) -> Vec<u8> {
     let n = src.len()
-    let out: Vec<u8> = []
+    let out = std.bytes.Bytes.with_capacity(16u64)
     let depth: u64 = 1u64
+    let run_start = pos
     while pos < n && depth > 0u64 {
         let b = src[pos]
-        pos += 1u64
         if b == '\\' {
-            if pos >= n { break }
+            if pos > run_start {
+                out.push_bytes(src[run_start..pos])
+            }
+            pos += 1u64
+            if pos >= n {
+                run_start = pos
+                break
+            }
             let esc = src[pos]
             pos += 1u64
             match esc {
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                'b' => out.push(8u8),
-                'f' => out.push(12u8),
-                '(' => out.push('('),
-                ')' => out.push(')'),
-                '\\' => out.push('\\'),
+                'n' => out.push_byte('\n'),
+                'r' => out.push_byte('\r'),
+                't' => out.push_byte('\t'),
+                'b' => out.push_byte(8u8),
+                'f' => out.push_byte(12u8),
+                '(' => out.push_byte('('),
+                ')' => out.push_byte(')'),
+                '\\' => out.push_byte('\\'),
                 '\r' => {
                     if pos < n && src[pos] == '\n' { pos += 1u64 }
                 },
@@ -127,29 +134,46 @@ priv fn parse_literal_string(src: [u8], mut pos: u64) -> Vec<u8> {
                         pos += 1u64
                         count += 1u64
                     }
-                    out.push((val & 0xFFu32).to_u8())
+                    out.push_byte((val & 0xFFu32).to_u8())
                 },
-                other => out.push(other),
+                other => out.push_byte(other),
             }
+            run_start = pos
         } else if b == '(' {
             depth += 1u64
-            out.push('(')
+            pos += 1u64
         } else if b == ')' {
             depth -= 1u64
-            if depth > 0u64 { out.push(')') }
+            if depth == 0u64 {
+                if pos > run_start {
+                    out.push_bytes(src[run_start..pos])
+                }
+                pos += 1u64
+                run_start = pos
+                break
+            }
+            pos += 1u64
         } else if b == '\r' {
+            if pos > run_start {
+                out.push_bytes(src[run_start..pos])
+            }
+            pos += 1u64
             if pos < n && src[pos] == '\n' { pos += 1u64 }
-            out.push('\n')
+            out.push_byte('\n')
+            run_start = pos
         } else {
-            out.push(b)
+            pos += 1u64
         }
     }
-    out
+    if pos > run_start {
+        out.push_bytes(src[run_start..pos])
+    }
+    out.into_vec()
 }
 
 priv fn parse_hex_string(src: [u8], mut pos: u64) -> Vec<u8> {
     let n = src.len()
-    let out: Vec<u8> = []
+    let out = std.bytes.Bytes.with_capacity(16u64)
     let have_hi = false
     let hi: u8 = 0u8
     while pos < n {
@@ -162,14 +186,14 @@ priv fn parse_hex_string(src: [u8], mut pos: u64) -> Vec<u8> {
             hi = v
             have_hi = true
         } else {
-            out.push((hi << 4u8) | v)
+            out.push_byte((hi << 4u8) | v)
             have_hi = false
         }
     }
     if have_hi {
-        out.push(hi << 4u8)
+        out.push_byte(hi << 4u8)
     }
-    out
+    out.into_vec()
 }
 
 priv fn skip_dict(src: [u8], mut pos: u64) {
@@ -267,7 +291,7 @@ priv fn next_tok(src: [u8], mut pos: u64, arr_depth: u64) -> Tok {
             if arr_depth >= 8u64 {
                 return .Skip
             }
-            let elems: Vec<Tok> = []
+            let elems: Vec<Tok> = Vec.with_capacity(16u64)
             loop {
                 let t = next_tok(src, mut pos, arr_depth + 1u64)
                 match t {
@@ -343,33 +367,38 @@ priv fn lookup_resource_dict(data: [u8], mut doc: pdf.Doc, res_opt: Option<pdf.O
     .Some(sub_id)
 }
 
-priv fn get_or_load_font(
+priv fn get_or_load_font_idx(
     data: [u8],
     mut doc: pdf.Doc,
     res_opt: Option<pdf.ObjId>,
     font_name: str,
-    mut cache: Map<str, FontInfo>,
+    mut fonts: Vec<FontInfo>,
+    mut font_indices: Map<str, u64>,
     stream_limit: u64,
     mut warned_fonts: Set<str>,
     mut warnings: Vec<str>,
     page_num: u64,
-) -> FontInfo {
-    if font_name.is_empty() { return FontInfo.fallback() }
-    if cache.lookup(font_name) is .Some(fi) { return fi }
+) -> u64 {
+    if font_name.is_empty() { return 0u64 }
+    if font_indices.lookup(font_name) is .Some(idx) {
+        return idx
+    }
 
     let .Some(fonts_dict) = lookup_resource_dict(data, mut doc, res_opt, "Font") else {
-        return FontInfo.fallback()
+        return 0u64
     }
     let .Some(fref) = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), fonts_dict, font_name) else {
-        return FontInfo.fallback()
+        return 0u64
     }
     let fi = load_font_info(data, mut doc, fref, stream_limit)
     if fi.missing_unicode_warn && !warned_fonts.contains(font_name) {
         warned_fonts.insert(font_name.clone())
         warnings.push("page $page_num: font /$font_name lacks /ToUnicode; best-effort decoding used")
     }
-    cache.insert(font_name.clone(), fi.clone())
-    fi
+    let new_idx = fonts.len()
+    fonts.push(move fi)
+    font_indices.insert(font_name.clone(), new_idx)
+    new_idx
 }
 
 priv fn parse_matrix_array(data: [u8], mut doc: pdf.Doc, arr_id: pdf.ObjId) -> Option<Matrix> {
@@ -455,11 +484,13 @@ pub fn interpret_content_stream(
     let stack: Vec<GraphicsState> = []
     let tm = Matrix.identity()
     let tlm = Matrix.identity()
-    let font_cache: Map<str, FontInfo> = Map.new()
+    let fonts: Vec<FontInfo> = Vec.with_capacity(8u64)
+    fonts.push(FontInfo.fallback())
+    let font_indices: Map<str, u64> = Map.new()
     let warned_fonts: Set<str> = Set.new()
-    let active_font = FontInfo.fallback()
+    let active_font_idx: u64 = 0u64
 
-    let operands: Vec<Tok> = []
+    let operands: Vec<Tok> = Vec.with_capacity(16u64)
     let pos: u64 = 0u64
     let ops_count: u64 = 0u64
     let max_ops: u64 = 500_000u64
@@ -493,11 +524,14 @@ pub fn interpret_content_stream(
                     },
                     "Q" => {
                         if (try stack.pop()) is .Ok(prev) {
+                            let same_font = prev.font_name == gs.font_name
                             gs = move prev
-                            active_font = get_or_load_font(
-                                data, mut doc, res_opt, gs.font_name, mut font_cache,
-                                opts.limits.max_output_bytes, mut warned_fonts, mut warnings, page_num,
-                            )
+                            if !same_font {
+                                active_font_idx = get_or_load_font_idx(
+                                    data, mut doc, res_opt, gs.font_name, mut fonts, mut font_indices,
+                                    opts.limits.max_output_bytes, mut warned_fonts, mut warnings, page_num,
+                                )
+                            }
                         }
                     },
                     "cm" => {
@@ -524,12 +558,15 @@ pub fn interpret_content_stream(
                         if operands.len() >= 2u64 {
                             let n = operands.len()
                             if operands[n - 2u64] is .Name(fname) && operands[n - 1u64] is .Num(fsize) {
-                                gs.font_name = fname.clone()
+                                let same_font = fname == gs.font_name
+                                if !same_font {
+                                    gs.font_name = fname.clone()
+                                    active_font_idx = get_or_load_font_idx(
+                                        data, mut doc, res_opt, gs.font_name, mut fonts, mut font_indices,
+                                        opts.limits.max_output_bytes, mut warned_fonts, mut warnings, page_num,
+                                    )
+                                }
                                 gs.text.font_size = if fsize != 0.0 { fsize } else { 12.0 }
-                                active_font = get_or_load_font(
-                                    data, mut doc, res_opt, gs.font_name, mut font_cache,
-                                    opts.limits.max_output_bytes, mut warned_fonts, mut warnings, page_num,
-                                )
                             }
                         }
                     },
@@ -602,7 +639,7 @@ pub fn interpret_content_stream(
                     },
                     "Tj" => {
                         if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Str(raw) {
-                            emit_text_frag(active_font, raw.view_of(), gs, mut tm, mut frags)
+                            emit_text_frag(fonts[active_font_idx], raw.view_of(), gs, mut tm, mut frags)
                         }
                     },
                     "'" => {
@@ -610,7 +647,7 @@ pub fn interpret_content_stream(
                         tlm = Matrix.mul(m, tlm)
                         tm = tlm
                         if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Str(raw) {
-                            emit_text_frag(active_font, raw.view_of(), gs, mut tm, mut frags)
+                            emit_text_frag(fonts[active_font_idx], raw.view_of(), gs, mut tm, mut frags)
                         }
                     },
                     "\"" => {
@@ -622,13 +659,13 @@ pub fn interpret_content_stream(
                             tlm = Matrix.mul(m, tlm)
                             tm = tlm
                             if operands[n - 1u64] is .Str(raw) {
-                                emit_text_frag(active_font, raw.view_of(), gs, mut tm, mut frags)
+                                emit_text_frag(fonts[active_font_idx], raw.view_of(), gs, mut tm, mut frags)
                             }
                         }
                     },
                     "TJ" => {
                         if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Arr(elems) {
-                            emit_tj_array(active_font, elems.view_of(), gs, mut tm, mut frags)
+                            emit_tj_array(fonts[active_font_idx], elems.view_of(), gs, mut tm, mut frags)
                         }
                     },
                     "Do" => {
@@ -818,32 +855,33 @@ pub fn assemble_reading_order(mut frags: Vec<TextFragment>, max_bytes: u64) -> s
     // Group consecutive fragments within `y_tol` of the line anchor into lines
     // and sort each line strictly by `x` ascending.
     let ordered: Vec<TextFragment> = Vec.with_capacity(frags.len())
-    let line_buf: Vec<TextFragment> = []
+    let line_buf: Vec<TextFragment> = Vec.with_capacity(16u64)
     let line_anchor_y: f64 = frags[0u64].y
     let line_anchor_fs: f64 = frags[0u64].font_size
-    for f in frags {
+    let owned_frags = std.mem.take(mut frags)
+    for f in move owned_frags {
         if line_buf.is_empty() {
             line_anchor_y = f.y
             line_anchor_fs = f.font_size
-            line_buf.push(f.clone())
+            line_buf.push(move f)
         } else {
             let tol = std.num.min<f64>(line_anchor_fs, f.font_size) * 0.35
             let tol_clamped = if tol > 2.0 { tol } else { 2.0 }
             if abs_f64(line_anchor_y - f.y) <= tol_clamped {
-                line_buf.push(f.clone())
+                line_buf.push(move f)
             } else {
                 line_buf.sort_by { a, b =>
                     if a.x < b.x { .Less }
                     else if a.x > b.x { .Greater }
                     else { .Equal }
                 }
-                for lf in line_buf {
-                    ordered.push(lf.clone())
+                for lf in move line_buf {
+                    ordered.push(move lf)
                 }
-                line_buf = []
+                line_buf = Vec.with_capacity(16u64)
                 line_anchor_y = f.y
                 line_anchor_fs = f.font_size
-                line_buf.push(f.clone())
+                line_buf.push(move f)
             }
         }
     }
@@ -853,13 +891,13 @@ pub fn assemble_reading_order(mut frags: Vec<TextFragment>, max_bytes: u64) -> s
             else if a.x > b.x { .Greater }
             else { .Equal }
         }
-        for lf in line_buf {
-            ordered.push(lf.clone())
+        for lf in move line_buf {
+            ordered.push(move lf)
         }
     }
     frags = ordered
 
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(frags.len() * 16u64)
     let prev_y = frags[0u64].y
     let prev_end_x = frags[0u64].x
     let prev_fs = frags[0u64].font_size
