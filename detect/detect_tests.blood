@@ -230,3 +230,13 @@ test "tika corpus image extraction" {
         check_tika_image("$base/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-pkg-module/src/test/resources/test-documents/testSVG.svg", "image/svg+xml", "svg")?
     }
 }
+
+test "detect html and svg with leading comments" {
+    let html_bytes = std.bytes.of_str("<!-- Apache License -->\n<html><body>hello</body></html>")
+    let (hmime, _, _) = detect_format(html_bytes.view_of(), .None)
+    assert hmime == "text/html"
+
+    let svg_bytes = std.bytes.of_str("<!-- header --> <!-- second -->\n<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>")
+    let (smime, _, _) = detect_format(svg_bytes.view_of(), .None)
+    assert smime == "image/svg+xml"
+}

@@ -35,7 +35,7 @@ test "integration e2e all 6 format families with json roundtrip" {
         check_e2e("${base}tika-parser-microsoft-module/src/test/resources/test-documents/test-outlook.msg", "application/vnd.ms-outlook")?
 
         // 5. Web / Email / Text
-        check_e2e("${base}tika-parser-html-module/src/test/resources/test-documents/testHTML.html", "text/")?
+        check_e2e("${base}tika-parser-html-module/src/test/resources/test-documents/testHTML.html", "text/html")?
         check_e2e("${base}tika-parser-mail-module/src/test/resources/test-documents/testRFC822", "message/rfc822")?
         check_e2e("${base}tika-parser-microsoft-module/src/test/resources/test-documents/testRTF.rtf", "application/rtf")?
         check_e2e("${base}tika-parser-xml-module/src/test/resources/test-documents/testXML.xml", "application/xml")?
