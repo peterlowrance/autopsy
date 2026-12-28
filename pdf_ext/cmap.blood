@@ -330,12 +330,11 @@ priv fn lookup_cmap(cm: ToUnicodeMap, code: u32, clen: u8) -> Option<str> {
     .None
 }
 
-/// Decode content-stream string bytes using the active `FontInfo`.
-pub fn decode_text_bytes(font: FontInfo, raw: [u8]) -> str {
-    if raw.is_empty() { return "" }
+/// Decode content-stream string bytes using the active `FontInfo`, appending directly into `out`.
+pub fn decode_text_bytes_into(font: FontInfo, raw: [u8], mut out: std.bytes.Bytes) {
+    if raw.is_empty() { return }
 
     if font.to_unicode is .Some(cm) {
-        let out = std.bytes.Bytes.with_capacity(raw.len() * 2u64)
         let i: u64 = 0u64
         let n = raw.len()
         while i < n {
@@ -381,11 +380,10 @@ pub fn decode_text_bytes(font: FontInfo, raw: [u8]) -> str {
                 }
             }
         }
-        return (try out.to_str()).ok() ?? ""
+        return
     }
 
     if font.is_cid {
-        let out = std.bytes.Bytes.with_capacity(raw.len())
         if font.is_identity {
             decode_utf16be_into(raw, mut out)
         } else {
@@ -398,14 +396,28 @@ pub fn decode_text_bytes(font: FontInfo, raw: [u8]) -> str {
                 i += 2u64
             }
         }
-        return (try out.to_str()).ok() ?? ""
+        return
     }
 
     if font.encoding is .Some(tbl) {
-        return tbl.decode_bytes(raw)
+        for b in raw {
+            let s = tbl.map[b.to_u64()]
+            if !s.is_empty() {
+                out.push_str(s)
+            }
+        }
+        return
     }
 
-    decode_pdf_text_string(raw)
+    out.push_str(decode_pdf_text_string(raw))
+}
+
+/// Decode content-stream string bytes using the active `FontInfo`.
+pub fn decode_text_bytes(font: FontInfo, raw: [u8]) -> str {
+    if raw.is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(raw.len() * 2u64)
+    decode_text_bytes_into(font, raw, mut out)
+    (try out.to_str()).ok() ?? ""
 }
 
 /// Load a font dictionary (Type0, Type1, TrueType, Type3) into a `FontInfo`.

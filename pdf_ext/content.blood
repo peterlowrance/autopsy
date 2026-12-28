@@ -791,8 +791,7 @@ priv fn emit_tj_array(
         match el {
             .Str(ss, se) => {
                 let raw = str_pool[ss..se]
-                let s = decode_text_bytes(font, raw)
-                out.push_str(s)
+                decode_text_bytes_into(font, raw, mut out)
                 let adv = estimate_advance(font, raw, gs.text)
                 let shift = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: adv, f: 0.0 }
                 tm = Matrix.mul(shift, tm)
