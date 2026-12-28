@@ -1,8 +1,333 @@
 namespace autopsy.iwork
 
+// Public entry point for Apple iWork (.pages, .numbers, .key) extraction.
+// Supports both modern iWork '13/'18+ (.iwa Snappy/Protobuf ZIP packages, including
+// nested Index.zip) and classic iWork '09 XML (index.xml / index.apxl / .gz).
+
+priv fn make_zip_opts(opts: autopsy.Options) -> zip.Options {
+    let max_entries = if opts.limits.max_zip_entries > 0u64 {
+        opts.limits.max_zip_entries
+    } else {
+        zip.DEFAULT_MAX_ENTRIES
+    }
+    let max_out = if opts.limits.max_output_bytes > 0u64 {
+        opts.limits.max_output_bytes
+    } else {
+        zip.DEFAULT_MAX_INFLATE_BYTES
+    }
+    let max_entry = if opts.limits.max_output_bytes > 0u64 {
+        opts.limits.max_output_bytes
+    } else {
+        zip.DEFAULT_MAX_ENTRY_BYTES
+    }
+    let max_archive = if opts.limits.max_input_bytes > 0u64 {
+        opts.limits.max_input_bytes
+    } else {
+        zip.DEFAULT_MAX_ARCHIVE_BYTES
+    }
+    zip.Options {
+        max_entries: max_entries,
+        max_archive_bytes: max_archive,
+        max_entry_bytes: max_entry,
+        max_inflated_bytes: max_out,
+        max_inflate_bytes: max_out,
+    }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn image_format_from_name(name: str) -> Option<str> {
+    let low = ascii_lower_str(name)
+    if low.ends_with(".png") {
+        .Some("png")
+    } else if low.ends_with(".jpg") || low.ends_with(".jpeg") {
+        .Some("jpeg")
+    } else if low.ends_with(".gif") {
+        .Some("gif")
+    } else if low.ends_with(".webp") {
+        .Some("webp")
+    } else if low.ends_with(".bmp") {
+        .Some("bmp")
+    } else {
+        .None
+    }
+}
+
+priv fn format_name_from_image(fmt: image.Format) -> str {
+    match fmt {
+        image.Format.Png => "png",
+        image.Format.Jpeg => "jpeg",
+        image.Format.Gif => "gif",
+        image.Format.Webp => "webp",
+        image.Format.Bmp => "bmp",
+        image.Format.Qoi => "qoi",
+        image.Format.Ppm => "ppm",
+    }
+}
+
+priv fn is_data_image_path(path: str) -> bool {
+    (path.starts_with("Data/") || path.contains("/Data/")) && image_format_from_name(path).is_some()
+}
+
+priv fn is_fallback_image_path(path: str) -> bool {
+    let low = ascii_lower_str(path)
+    low.ends_with("preview.jpg")
+        || low.ends_with("preview.png")
+        || low.ends_with("quicklook/thumbnail.jpg")
+        || low.ends_with("quicklook/thumbnail.png")
+        || image_format_from_name(low).is_some()
+}
+
+priv fn extract_images(
+    archive: zip.Archive,
+    zip_opts: zip.Options,
+    opts: autopsy.Options,
+    mut warnings: Vec<str>,
+) -> Vec<autopsy.ExtractedImage> {
+    if !opts.extract_images || opts.limits.max_images == 0u64 {
+        return []
+    }
+    let primary: Vec<u64> = []
+    let fallback: Vec<u64> = []
+    let entries = archive.entries()
+    for i in 0u64..entries.len() {
+        let path = entries[i].path
+        if is_data_image_path(path) {
+            primary.push(i)
+        } else if is_fallback_image_path(path) {
+            fallback.push(i)
+        }
+    }
+    let chosen = if !primary.is_empty() { primary } else { fallback }
+    let images: Vec<autopsy.ExtractedImage> = []
+    let caps = image.Caps {
+        max_pixels: 100000000u64,
+        max_chunks: 4096u64,
+    }
+    let total_bytes: u64 = 0u64
+    let img_idx: u64 = 0u64
+    for entry_idx in chosen.view_of() {
+        if images.len() >= opts.limits.max_images {
+            break
+        }
+        let path = entries[entry_idx].path
+        if entries[entry_idx].uncompressed_size > opts.limits.max_image_bytes {
+            warnings.push("Skipped oversized iWork image ${path}")
+            continue
+        }
+        if total_bytes + entries[entry_idx].uncompressed_size > opts.limits.max_output_bytes
+            && opts.limits.max_output_bytes > 0u64
+        {
+            warnings.push("Stopped extracting iWork images at output byte limit")
+            break
+        }
+        let bytes = archive.bytes_at(entry_idx, zip_opts) catch {
+            e => {
+                warnings.push("Failed to read iWork image ${path}: ${std.text.show(e)}")
+                continue
+            }
+        }
+        if bytes.len() > opts.limits.max_image_bytes {
+            continue
+        }
+        total_bytes += bytes.len()
+        let probed = image.probe(bytes.view_of(), caps)
+        let fmt = if probed is .Some(hdr) {
+            format_name_from_image(hdr.format)
+        } else {
+            image_format_from_name(path) ?? "bin"
+        }
+        let width: Option<u32> = if probed is .Some(hdr) { .Some(hdr.w) } else { .None }
+        let height: Option<u32> = if probed is .Some(hdr) { .Some(hdr.h) } else { .None }
+        images.push(autopsy.ExtractedImage {
+            index: img_idx,
+            page: .None,
+            format: fmt,
+            width: width,
+            height: height,
+            colorspace: .None,
+            bits_per_component: .None,
+            is_mask: false,
+            bbox: .None,
+            data: bytes,
+        })
+        img_idx += 1u64
+    }
+    images
+}
+
+priv fn find_tag_value(text: str, tag: str, from: u64) -> Option<(str, u64)> {
+    let open = "<${tag}>"
+    let close = "</${tag}>"
+    let start_pos = text.find_from(open, from) catch { NotFound => return .None }
+    let val_start = start_pos + open.len()
+    let end_pos = text.find_from(close, val_start) catch { NotFound => return .None }
+    if end_pos < val_start {
+        return .None
+    }
+    .Some((text[val_start..end_pos].trim(), end_pos + close.len()))
+}
+
+priv fn parse_plist_metadata(plist: str, mut meta: autopsy.Metadata) {
+    let pos: u64 = 0u64
+    let n = plist.len()
+    while pos < n {
+        let .Some((key, after_key)) = find_tag_value(plist, "key", pos) else {
+            break
+        }
+        let .Some((val, after_val)) = find_tag_value(plist, "string", after_key) else {
+            break
+        }
+        if !val.is_empty() {
+            if (key == "title" || key == "Title") && meta.title.is_none() {
+                meta.title = .Some(val)
+            } else if (key == "author" || key == "Author" || key == "creator" || key == "Creator")
+                && meta.author.is_none()
+            {
+                meta.author = .Some(val)
+            } else if (key == "language" || key == "Language") && meta.language.is_none() {
+                meta.language = .Some(val)
+            } else if key == "keywords" || key == "Keywords" {
+                meta.add_extra("keywords", val)
+            }
+        }
+        pos = after_val
+    }
+}
+
+priv fn read_zip_metadata(archive: zip.Archive, zip_opts: zip.Options, mut meta: autopsy.Metadata) {
+    let entries = archive.entries()
+    for i in 0u64..entries.len() {
+        let path = entries[i].path
+        if path == "Metadata/Properties.plist" || path.ends_with("/Metadata/Properties.plist") {
+            if entries[i].uncompressed_size <= 16777216u64 {
+                if (try archive.bytes_at(i, zip_opts)) is .Ok(bytes) {
+                    if (try std.text.from_utf8(bytes)) is .Ok(text) {
+                        parse_plist_metadata(text, mut meta)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn join_pages_content(pages: Vec<autopsy.Page>) -> str {
+    let parts: Vec<str> = []
+    for p in pages.view_of() {
+        if !p.content.is_empty() {
+            parts.push(p.content.clone())
+        }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+priv fn map_zip_error(e: zip.Error) -> autopsy.Error {
+    match e {
+        zip.Error.Unsupported { feature: zip.Feature.Encrypted } => autopsy.Error.Encrypted,
+        zip.Error.Unsupported { feature: zip.Feature.CompressionMethod { method } }
+            if method == 25451u16 || method == 25452u16 => autopsy.Error.Encrypted,
+        zip.Error.TooManyEntries { .. }
+        | zip.Error.ArchiveTooLarge { .. }
+        | zip.Error.EntryTooLarge { .. }
+        | zip.Error.AggregateTooLarge { .. }
+        | zip.Error.InflatedTooLarge { .. } => autopsy.Error.LimitExceeded,
+        _ => autopsy.Error.Malformed,
+    }
+}
+
+/// Extracts text, pages, metadata, and embedded images from Apple iWork documents
+/// (`.pages`, `.numbers`, `.key`).
 pub fn extract(data: [u8], mime: str, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
-    let _ = data
-    let _ = mime
-    let _ = opts
-    fail autopsy.Error.UnsupportedFormat
+    if data.is_empty() {
+        fail autopsy.Error.EmptyInput
+    }
+    if data.len() > opts.limits.max_input_bytes {
+        fail autopsy.Error.TooLarge
+    }
+    let zip_opts = make_zip_opts(opts)
+    let archive = zip.Archive.from_bytes_with(data, zip_opts) catch {
+        e => fail map_zip_error(e),
+    }
+
+    let meta = autopsy.Metadata.empty()
+    let warnings: Vec<str> = []
+    read_zip_metadata(archive, zip_opts, mut meta)
+
+    let iwa_paths: Vec<str> = []
+    let nested_index_zip: Option<u64> = .None
+    let classic_xml: Option<(u64, bool)> = .None
+
+    let entries = archive.entries()
+    for i in 0u64..entries.len() {
+        let path = entries[i].path
+        let low = ascii_lower_str(path)
+        if low.ends_with(".iwa") {
+            iwa_paths.push(path.clone())
+        } else if path == "Index.zip" || path.ends_with("/Index.zip") {
+            nested_index_zip = .Some(i)
+        } else if classic_xml.is_none() {
+            if path == "index.xml" || path.ends_with("/index.xml")
+                || path == "index.apxl" || path.ends_with("/index.apxl")
+            {
+                classic_xml = .Some((i, false))
+            } else if path == "index.xml.gz" || path.ends_with("/index.xml.gz")
+                || path == "index.apxl.gz" || path.ends_with("/index.apxl.gz")
+            {
+                classic_xml = .Some((i, true))
+            }
+        }
+    }
+
+    let pages: Vec<autopsy.Page> = if !iwa_paths.is_empty() {
+        extract_iwa_archive(archive, iwa_paths, mime, zip_opts, opts, mut warnings)?
+    } else if nested_index_zip is .Some(zidx) {
+        let inner_bytes = archive.bytes_at(zidx, zip_opts) catch {
+            e => fail map_zip_error(e),
+        }
+        let inner_archive = zip.Archive.from_bytes_with(inner_bytes.view_of(), zip_opts) catch {
+            e => fail map_zip_error(e),
+        }
+        let inner_iwa: Vec<str> = []
+        for entry in inner_archive.entries() {
+            if ascii_lower_str(entry.path).ends_with(".iwa") {
+                inner_iwa.push(entry.path.clone())
+            }
+        }
+        if inner_iwa.is_empty() {
+            fail autopsy.Error.Malformed
+        }
+        extract_iwa_archive(inner_archive, inner_iwa, mime, zip_opts, opts, mut warnings)?
+    } else if classic_xml is .Some((xidx, is_gz)) {
+        let raw_xml = archive.bytes_at(xidx, zip_opts) catch {
+            e => fail map_zip_error(e),
+        }
+        extract_classic_xml(raw_xml.view_of(), is_gz, mime, opts, mut meta, mut warnings)?
+    } else {
+        fail autopsy.Error.Malformed
+    }
+
+    let images = extract_images(archive, zip_opts, opts, mut warnings)
+    let content = join_pages_content(pages)
+    if !pages.is_empty() {
+        meta.page_count = .Some(pages.len())
+    }
+
+    autopsy.ParseOutput {
+        metadata: meta,
+        content: content,
+        pages: pages,
+        images: images,
+        warnings: warnings,
+    }
 }
