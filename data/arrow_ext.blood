@@ -98,7 +98,7 @@ pub fn extract_arrow(data: [u8], mime: str, opts: autopsy.Options) -> autopsy.Pa
     if trunc {
         warnings.push("output truncated at max_output_bytes")
     }
-    let content = buf.to_str() catch { std.Malformed => "" }
+    let content = bytes_to_str(buf)
     autopsy.ParseOutput {
         metadata: meta,
         content: content.clone(),

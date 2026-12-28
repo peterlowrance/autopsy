@@ -87,7 +87,7 @@ pub fn extract_parquet(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput
     if trunc {
         warnings.push("output truncated at max_output_bytes")
     }
-    let content = buf.to_str() catch { std.Malformed => "" }
+    let content = bytes_to_str(buf)
     autopsy.ParseOutput {
         metadata: meta,
         content: content.clone(),

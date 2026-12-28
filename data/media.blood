@@ -146,7 +146,7 @@ fn finish_media_output(title: str, meta: autopsy.Metadata, images: Vec<autopsy.E
     if trunc {
         warnings.push("output truncated at max_output_bytes")
     }
-    let content = buf.to_str() catch { std.Malformed => "" }
+    let content = bytes_to_str(buf)
     let out_meta = meta.clone()
     out_meta.page_count = .Some(1u64)
     autopsy.ParseOutput {
@@ -252,7 +252,7 @@ fn decode_id3_text(payload: [u8]) -> str {
         }
         i += 2u64
     }
-    out.to_str() catch { std.Malformed => "" }
+    bytes_to_str(out)
 }
 
 fn extract_mp3(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {

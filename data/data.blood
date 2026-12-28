@@ -22,7 +22,7 @@ pub fn extract(data: [u8], mime: str, opts: autopsy.Options) -> autopsy.ParseOut
         | "application/x-executable" =>
             extract_binary(data, mime, opts)?,
         "text/x-source-code" =>
-            extract_source(data, opts)?,
+            extract_source(data, opts),
         _ => fail autopsy.Error.UnsupportedFormat,
     }
 }

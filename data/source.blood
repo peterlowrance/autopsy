@@ -71,12 +71,19 @@ fn decode_utf8_lossy(data: [u8]) -> str {
                     i += 1u64
                 }
             }
-            out.to_str() catch { std.Malformed => "" }
+            match try { out.to_str()? } {
+                .Ok(s) => s,
+                .Err(_) => "\u{FFFD}",
+            }
         }
     }
 }
 
-pub fn extract_source(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+fn bytes_to_str(buf: std.bytes.Bytes) -> str {
+    decode_utf8_lossy(buf.view_of())
+}
+
+pub fn extract_source(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
     let hint = match opts.filename_hint {
         .Some(h) => ext_to_syntax_name(h),
         .None => "generic",
@@ -137,7 +144,7 @@ pub fn extract_source(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput 
         }
     }
     buf.push_str("```\n")
-    let content = buf.to_str() catch { std.Malformed => "" }
+    let content = bytes_to_str(buf)
 
     let pages: Vec<autopsy.Page> = [
         autopsy.Page {

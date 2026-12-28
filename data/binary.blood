@@ -130,7 +130,7 @@ fn extract_elf64(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fails
     if trunc {
         warnings.push("output truncated at max_output_bytes")
     }
-    let content = buf.to_str() catch { std.Malformed => "" }
+    let content = bytes_to_str(buf)
     meta.page_count = .Some(1u64)
     autopsy.ParseOutput {
         metadata: meta,
@@ -195,7 +195,7 @@ fn extract_macho64(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
     if trunc {
         warnings.push("output truncated at max_output_bytes")
     }
-    let content = buf.to_str() catch { std.Malformed => "" }
+    let content = bytes_to_str(buf)
     meta.page_count = .Some(1u64)
     autopsy.ParseOutput {
         metadata: meta,
@@ -255,7 +255,7 @@ fn extract_pe(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fails { 
     if trunc {
         warnings.push("output truncated at max_output_bytes")
     }
-    let content = buf.to_str() catch { std.Malformed => "" }
+    let content = bytes_to_str(buf)
     meta.page_count = .Some(1u64)
     autopsy.ParseOutput {
         metadata: meta,

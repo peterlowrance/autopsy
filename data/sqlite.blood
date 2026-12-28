@@ -48,7 +48,7 @@ fn md_escape_cell(s: str) -> str {
             out.push_byte(b)
         }
     }
-    out.to_str() catch { std.Malformed => "" }
+    bytes_to_str(out)
 }
 
 fn read_sqlite_payload(
@@ -353,7 +353,7 @@ pub fn extract_sqlite(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput 
                 tbuf.push_str("\n")
             }
         }
-        let pcontent = tbuf.to_str() catch { std.Malformed => "" }
+        let pcontent = bytes_to_str(tbuf)
         trunc = push_bounded(mut all_buf, pcontent, max_out, trunc)
         trunc = push_bounded(mut all_buf, "\n", max_out, trunc)
         pages.push(autopsy.Page {
@@ -371,7 +371,7 @@ pub fn extract_sqlite(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput 
     if trunc {
         warnings.push("output truncated at max_output_bytes")
     }
-    let content = all_buf.to_str() catch { std.Malformed => "" }
+    let content = bytes_to_str(all_buf)
     if pages.is_empty() {
         let summary = "# SQLite 3 Database\n\n- **Page Size:** $page_size\n- **Encoding:** $enc_str\n- **Pages:** $db_pages\n- **Tables:** 0\n"
         pages.push(autopsy.Page {

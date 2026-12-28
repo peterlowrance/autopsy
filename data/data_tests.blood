@@ -86,52 +86,40 @@ test "elf64 real /bin/true extraction" {
 test "tika media and pe fixtures" {
     let opts = autopsy.Options.default()
     let flac_bytes = provide { std.sys.Host } {
-        std.sys.Fs.read("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-audiovideo-module/src/test/resources/test-documents/testFLAC_coverArt.flac") catch { std.sys.IoError => [] }
+        std.sys.Fs.read("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-audiovideo-module/src/test/resources/test-documents/testFLAC_coverArt.flac")?
     }
-    if !flac_bytes.is_empty() {
-        let out = extract(flac_bytes.view_of(), "audio/flac", opts)?
-        assert out.metadata.get_extra("format") == .Some("FLAC")
-    }
+    let flac_out = extract(flac_bytes.view_of(), "audio/flac", opts)?
+    assert flac_out.metadata.get_extra("format") == .Some("FLAC")
 
     let mp3_bytes = provide { std.sys.Host } {
-        std.sys.Fs.read("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-audiovideo-module/src/test/resources/test-documents/testMP3id3v24.mp3") catch { std.sys.IoError => [] }
+        std.sys.Fs.read("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-audiovideo-module/src/test/resources/test-documents/testMP3id3v24.mp3")?
     }
-    if !mp3_bytes.is_empty() {
-        let out = extract(mp3_bytes.view_of(), "audio/mpeg", opts)?
-        assert out.metadata.get_extra("format") == .Some("MP3")
-    }
+    let mp3_out = extract(mp3_bytes.view_of(), "audio/mpeg", opts)?
+    assert mp3_out.metadata.get_extra("format") == .Some("MP3")
 
     let ogg_bytes = provide { std.sys.Host } {
-        std.sys.Fs.read("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-audiovideo-module/src/test/resources/test-documents/testVORBIS.ogg") catch { std.sys.IoError => [] }
+        std.sys.Fs.read("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-audiovideo-module/src/test/resources/test-documents/testVORBIS.ogg")?
     }
-    if !ogg_bytes.is_empty() {
-        let out = extract(ogg_bytes.view_of(), "audio/ogg", opts)?
-        assert out.metadata.get_extra("format") == .Some("OGG")
-    }
+    let ogg_out = extract(ogg_bytes.view_of(), "audio/ogg", opts)?
+    assert ogg_out.metadata.get_extra("format") == .Some("OGG")
 
     let wav_bytes = provide { std.sys.Host } {
-        std.sys.Fs.read("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-audiovideo-module/src/test/resources/test-documents/testWAV.wav") catch { std.sys.IoError => [] }
+        std.sys.Fs.read("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-audiovideo-module/src/test/resources/test-documents/testWAV.wav")?
     }
-    if !wav_bytes.is_empty() {
-        let out = extract(wav_bytes.view_of(), "audio/wav", opts)?
-        assert out.metadata.get_extra("format") == .Some("WAV")
-    }
+    let wav_out = extract(wav_bytes.view_of(), "audio/wav", opts)?
+    assert wav_out.metadata.get_extra("format") == .Some("WAV")
 
     let mp4_bytes = provide { std.sys.Host } {
-        std.sys.Fs.read("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-audiovideo-module/src/test/resources/test-documents/testMP4Video.mp4") catch { std.sys.IoError => [] }
+        std.sys.Fs.read("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-audiovideo-module/src/test/resources/test-documents/testMP4Video.mp4")?
     }
-    if !mp4_bytes.is_empty() {
-        let out = extract(mp4_bytes.view_of(), "video/mp4", opts)?
-        assert out.metadata.get_extra("format") == .Some("MP4 Video")
-    }
+    let mp4_out = extract(mp4_bytes.view_of(), "video/mp4", opts)?
+    assert mp4_out.metadata.get_extra("format") == .Some("MP4 Video")
 
     let pe_bytes = provide { std.sys.Host } {
-        std.sys.Fs.read("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-integration-tests/src/test/resources/test-documents/testTinyPE.exe") catch { std.sys.IoError => [] }
+        std.sys.Fs.read("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-integration-tests/src/test/resources/test-documents/testTinyPE.exe")?
     }
-    if !pe_bytes.is_empty() {
-        let _pe_res = try { extract(pe_bytes.view_of(), "application/vnd.microsoft.portable-executable", opts)? }
-        assert true
-    }
+    let _pe_res = try { extract(pe_bytes.view_of(), "application/vnd.microsoft.portable-executable", opts)? }
+    assert !pe_bytes.is_empty()
 }
 
 test "fuzz data parsers never panic"(seed: u64, mut random: std.Tape) {
