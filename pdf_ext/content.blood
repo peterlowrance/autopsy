@@ -938,14 +938,13 @@ pub fn assemble_reading_order(mut frags: Vec<TextFragment>, max_bytes: u64) -> s
                 line_buf.push(move f)
             } else {
                 line_buf.sort_by { a, b =>
-                    if a.x < b.x { .Less }
-                    else if a.x > b.x { .Greater }
+                    if a.x > b.x { .Less }
+                    else if a.x < b.x { .Greater }
                     else { .Equal }
                 }
-                for lf in move line_buf {
+                while (try line_buf.pop()) is .Ok(lf) {
                     ordered.push(move lf)
                 }
-                line_buf = Vec.with_capacity(16u64)
                 line_anchor_y = f.y
                 line_anchor_fs = f.font_size
                 line_buf.push(move f)
@@ -954,11 +953,11 @@ pub fn assemble_reading_order(mut frags: Vec<TextFragment>, max_bytes: u64) -> s
     }
     if !line_buf.is_empty() {
         line_buf.sort_by { a, b =>
-            if a.x < b.x { .Less }
-            else if a.x > b.x { .Greater }
+            if a.x > b.x { .Less }
+            else if a.x < b.x { .Greater }
             else { .Equal }
         }
-        for lf in move line_buf {
+        while (try line_buf.pop()) is .Ok(lf) {
             ordered.push(move lf)
         }
     }
