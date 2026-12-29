@@ -154,12 +154,12 @@ fn decode_sqlite_record(payload: [u8]) -> Vec<str> {
         } else if st == 6u64 {
             if body_pos + 8u64 > payload.len() { break }
             let u = rd_u64_be(payload, body_pos)
-            vals.push(std.text.show(u))
+            vals.push(std.text.show(u.to_i64()))
             body_pos += 8u64
         } else if st == 7u64 {
             if body_pos + 8u64 > payload.len() { break }
             let u = rd_u64_be(payload, body_pos)
-            vals.push(std.text.show(u))
+            vals.push(std.text.show(std.f64.from_bits(u)))
             body_pos += 8u64
         } else if st == 8u64 {
             vals.push("0")
@@ -316,7 +316,8 @@ pub fn extract_sqlite(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput 
         if trunc { break }
         table_count += 1u64
         let tname = mrow[1]
-        let root_pg = (std.num.parse_u64(mrow[3]) catch { std.Malformed => 0u64, std.Overflow => 0u64 }).to_u32()
+        let root_pg_u64 = std.num.parse_u64(mrow[3]) catch { std.Malformed => 0u64, std.Overflow => 0u64 }
+        let root_pg: u32 = if root_pg_u64 <= 0xFFFFFFFFu64 { root_pg_u64.to_u32() } else { 0u32 }
 
         let tbuf = std.bytes.Bytes.with_capacity(512u64)
         tbuf.push_str("## $tname\n\n")

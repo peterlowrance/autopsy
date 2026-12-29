@@ -187,12 +187,12 @@ priv fn walk_pst_nbt(
             let eoff = i * cb_ent
             if is_unicode && cb_ent >= 32u64 {
                 let nid = read_u64_le(page, eoff) ?? 0u64
-                let bid_data = (read_u64_le(page, eoff + 8u64) ?? 0u64) & 0xFFFFFFFFFFFFFFFCu64
+                let bid_data = (read_u64_le(page, eoff + 8u64) ?? 0u64) & 0xFFFFFFFFFFFFFFFEu64
                 let bid_sub = (read_u64_le(page, eoff + 16u64) ?? 0u64) & 0xFFFFFFFFFFFFFFFCu64
                 nbts.push(PstNbtEntry { nid: nid, bid_data: bid_data, bid_sub: bid_sub })
             } else if !is_unicode && cb_ent >= 16u64 {
                 let nid = (read_u32_le(page, eoff) ?? 0u32).to_u64()
-                let bid_data = (read_u32_le(page, eoff + 4u32.to_u64()) ?? 0u32).to_u64() & 0xFFFFFFFCu64
+                let bid_data = (read_u32_le(page, eoff + 4u32.to_u64()) ?? 0u32).to_u64() & 0xFFFFFFFEu64
                 let bid_sub = (read_u32_le(page, eoff + 8u64) ?? 0u32).to_u64() & 0xFFFFFFFCu64
                 nbts.push(PstNbtEntry { nid: nid, bid_data: bid_data, bid_sub: bid_sub })
             }

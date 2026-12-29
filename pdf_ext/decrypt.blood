@@ -224,6 +224,8 @@ pub struct EncryptInfo {
     pub encrypt_metadata: bool
     pub is_aes_stm: bool
     pub is_aes_str: bool
+    pub stm_encrypted: bool
+    pub str_encrypted: bool
     pub encrypt_obj_num: Option<u32>
     pub root_ref: Option<(u32, u16)>
     pub info_ref: Option<(u32, u16)>
@@ -444,11 +446,17 @@ priv fn parse_u64_at(data: [u8], pos: u64) -> Option<(u64, u64)> {
     let i = skip_ws(data, pos)
     let start = i
     let val: u64 = 0u64
+    let overflow = false
     while i < data.len() && is_digit(data[i]) {
-        val = val * 10u64 + (data[i] - '0').to_u64()
+        let d = (data[i] - '0').to_u64()
+        if val > (0xFFFFFFFFFFFFFFFFu64 - d) / 10u64 {
+            overflow = true
+        } else {
+            val = val * 10u64 + d
+        }
         i += 1u64
     }
-    if i == start { .None } else { .Some((val, i)) }
+    if i == start || overflow { .None } else { .Some((val, i)) }
 }
 
 priv fn parse_i64_at(data: [u8], pos: u64) -> Option<(i64, u64)> {
@@ -457,13 +465,28 @@ priv fn parse_i64_at(data: [u8], pos: u64) -> Option<(i64, u64)> {
     if i < data.len() && data[i] == '-' { neg = true; i += 1u64 }
     else if i < data.len() && data[i] == '+' { i += 1u64 }
     let start = i
-    let val: i64 = 0i64
+    let limit: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    let acc: u64 = 0u64
+    let overflow = false
     while i < data.len() && is_digit(data[i]) {
-        val = val * 10i64 + (data[i] - '0').to_i64()
+        let d = (data[i] - '0').to_u64()
+        if acc > (limit - d) / 10u64 {
+            overflow = true
+        } else {
+            acc = acc * 10u64 + d
+        }
         i += 1u64
     }
-    if i == start { return .None }
-    .Some((if neg { -val } else { val }, i))
+    if i == start || overflow { return .None }
+    if neg {
+        if acc == 9223372036854775808u64 {
+            .Some((-9223372036854775807i64 - 1i64, i))
+        } else {
+            .Some((-(acc.to_i64()), i))
+        }
+    } else {
+        .Some((acc.to_i64(), i))
+    }
 }
 
 priv fn parse_ref_at(data: [u8], pos: u64) -> Option<(u32, u16, u64)> {
@@ -842,6 +865,8 @@ priv fn scan_trailer_encrypt_info(data: [u8]) -> Option<EncryptInfo> {
 
     let is_aes_stm = false
     let is_aes_str = false
+    let stm_encrypted = v != 4i64
+    let str_encrypted = v != 4i64
     if v == 4i64 {
         let stmf = match dict_find_val_pos(data, ed_start, ed_end, "StmF") {
             .Some(sp) => match parse_name_at(data, sp) { .Some((sn, _)) => sn, .None => "Identity" },
@@ -858,7 +883,12 @@ priv fn scan_trailer_encrypt_info(data: [u8]) -> Option<EncryptInfo> {
                         if find_dict_end(data, spos) is .Some(send) {
                             if dict_find_val_pos(data, spos, send, "CFM") is .Some(cmpos) {
                                 if parse_name_at(data, cmpos) is .Some((cfm, _)) {
-                                    if cfm == "AESV2" { is_aes_stm = true }
+                                    if cfm == "AESV2" {
+                                        is_aes_stm = true
+                                        stm_encrypted = true
+                                    } else if cfm == "V2" {
+                                        stm_encrypted = true
+                                    }
                                 }
                             }
                         }
@@ -869,7 +899,12 @@ priv fn scan_trailer_encrypt_info(data: [u8]) -> Option<EncryptInfo> {
                         if find_dict_end(data, spos) is .Some(send) {
                             if dict_find_val_pos(data, spos, send, "CFM") is .Some(cmpos) {
                                 if parse_name_at(data, cmpos) is .Some((cfm, _)) {
-                                    if cfm == "AESV2" { is_aes_str = true }
+                                    if cfm == "AESV2" {
+                                        is_aes_str = true
+                                        str_encrypted = true
+                                    } else if cfm == "V2" {
+                                        str_encrypted = true
+                                    }
                                 }
                             }
                         }
@@ -890,6 +925,8 @@ priv fn scan_trailer_encrypt_info(data: [u8]) -> Option<EncryptInfo> {
         encrypt_metadata,
         is_aes_stm,
         is_aes_str,
+        stm_encrypted,
+        str_encrypted,
         encrypt_obj_num: encrypt_obj,
         root_ref,
         info_ref,
@@ -1079,7 +1116,7 @@ pub fn try_decrypt_pdf(data: [u8], password: Option<str>) -> Vec<u8> fails { aut
                                                 if sdata_end > sdata_start && data[sdata_end - 1u64] == '\n' { sdata_end -= 1u64 }
                                                 if sdata_end > sdata_start && data[sdata_end - 1u64] == '\r' { sdata_end -= 1u64 }
                                                 let sraw = data[sdata_start..sdata_end]
-                                                let exempt = is_meta_stm && !info.encrypt_metadata
+                                                let exempt = !info.stm_encrypted || (is_meta_stm && !info.encrypt_metadata)
                                                 let sdec = if exempt {
                                                     sraw.to_vec()
                                                 } else {
@@ -1088,15 +1125,19 @@ pub fn try_decrypt_pdf(data: [u8], password: Option<str>) -> Vec<u8> fails { aut
                                                         .None => sraw.to_vec(),
                                                     }
                                                 }
-                                                decrypt_dict_or_body(
-                                                    data[dstart..de],
-                                                    file_key.view_of(),
-                                                    obj_num,
-                                                    gen_num,
-                                                    info.is_aes_str,
-                                                    .Some(sdec.len()),
-                                                    mut out,
-                                                )
+                                                if info.str_encrypted {
+                                                    decrypt_dict_or_body(
+                                                        data[dstart..de],
+                                                        file_key.view_of(),
+                                                        obj_num,
+                                                        gen_num,
+                                                        info.is_aes_str,
+                                                        .Some(sdec.len()),
+                                                        mut out,
+                                                    )
+                                                } else {
+                                                    out.push_bytes(data[dstart..de])
+                                                }
                                                 out.push_str("\nstream\n")
                                                 out.push_bytes(sdec.view_of())
                                                 out.push_str("\nendstream\nendobj\n")
@@ -1106,15 +1147,19 @@ pub fn try_decrypt_pdf(data: [u8], password: Option<str>) -> Vec<u8> fails { aut
                                     }
 
                                     // Non-stream object
-                                    decrypt_dict_or_body(
-                                        data[bstart..bend],
-                                        file_key.view_of(),
-                                        obj_num,
-                                        gen_num,
-                                        info.is_aes_str,
-                                        .None,
-                                        mut out,
-                                    )
+                                    if info.str_encrypted {
+                                        decrypt_dict_or_body(
+                                            data[bstart..bend],
+                                            file_key.view_of(),
+                                            obj_num,
+                                            gen_num,
+                                            info.is_aes_str,
+                                            .None,
+                                            mut out,
+                                        )
+                                    } else {
+                                        out.push_bytes(data[bstart..bend])
+                                    }
                                     out.push_str("\nendobj\n")
                                     continue
                                 }

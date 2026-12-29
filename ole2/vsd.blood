@@ -12,7 +12,7 @@ pub fn extract_vsd(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails
         fail autopsy.Error.Malformed
     }
     let data = doc_bytes.view_of()
-    if data.len() < 48u64 {
+    if data.len() < 54u64 {
         fail autopsy.Error.Malformed
     }
 

@@ -424,3 +424,10 @@ test "chm rejects u64 max dir_off and dir_len without overflow" {
     let res = try extract(hdr.into_vec().view_of(), "application/vnd.ms-htmlhelp", autopsy.Options.default())
     assert res is .Err(autopsy.Error.Malformed)
 }
+
+test "chm lzx_ensure adds 8 bits for odd trailing byte" {
+    let bs = lzx_bits_new([0xABu8])
+    lzx_ensure(mut bs, 8u64)
+    assert bs.bits_avail == 8u64
+    assert bs.byte_pos == 1u64
+}

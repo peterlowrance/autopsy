@@ -89,7 +89,7 @@ fn lzx_ensure(mut bs: LzxBits, need: u64) {
         bs.byte_pos += 1u64
         let shift = 48u64 - bs.bits_avail
         bs.bit_buf = bs.bit_buf | (w << shift)
-        bs.bits_avail += 16u64
+        bs.bits_avail += 8u64
     }
 }
 
@@ -257,6 +257,9 @@ fn lzx_read_lengths(mut bs: LzxBits, mut lens: Vec<u8>, first: u64, last: u64) -
         } else if sym == 19u32 {
             let run = lzx_read(mut bs, 1u64).to_u64() + 4u64
             let .Some(s2) = lzx_decode_sym(mut bs, pre_tree) else { return false }
+            if s2 > 16u32 {
+                return false
+            }
             let cur = if z < lens.len() { lens[z].to_i64() } else { 0i64 }
             let nv = (cur - s2.to_i64() + 17i64) % 17i64
             let r: u64 = 0u64
@@ -344,11 +347,17 @@ fn lzx_decompress(src: [u8], window_size: u64, max_out: u64) -> Vec<u8> {
             break
         }
         if btype == 3u32 {
-            // Uncompressed block
+            // Uncompressed block: rewind byte_pos by any unread 16-bit words left in bit_buf.
             lzx_align_16(mut bs)
             r0 = lzx_read_u32_raw(mut bs).to_u64()
             r1 = lzx_read_u32_raw(mut bs).to_u64()
             r2 = lzx_read_u32_raw(mut bs).to_u64()
+            let buffered_bytes = bs.bits_avail / 8u64
+            if buffered_bytes <= bs.byte_pos {
+                bs.byte_pos -= buffered_bytes
+            }
+            bs.bit_buf = 0u64
+            bs.bits_avail = 0u64
             let i: u64 = 0u64
             while i < bsize && bs.byte_pos < src.len() && (max_out == 0u64 || out.len() < max_out) {
                 out.push(src[bs.byte_pos])
@@ -358,8 +367,6 @@ fn lzx_decompress(src: [u8], window_size: u64, max_out: u64) -> Vec<u8> {
             if (bsize & 1u64) == 1u64 && bs.byte_pos < src.len() {
                 bs.byte_pos += 1u64
             }
-            bs.bit_buf = 0u64
-            bs.bits_avail = 0u64
         } else if btype == 1u32 || btype == 2u32 {
             if btype == 2u32 {
                 for i in 0..8 {

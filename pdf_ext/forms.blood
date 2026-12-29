@@ -178,8 +178,8 @@ priv fn walk_form_field(
     }
 
     if !val.is_empty() && !full_name.is_empty() {
-        // Avoid duplicating parent /V if kids already emitted identical entry.
-        if !has_kids || !val.is_empty() {
+        // Avoid duplicating parent /V when kids carry the leaf values.
+        if !has_kids {
             out.push(FormField { name: full_name, value: val })
         }
     }

@@ -441,3 +441,25 @@ test "pst bbt and nbt walkers reject u64 max ib without overflow" {
     walk_pst_nbt(dummy.view_of(), std.u64.MAX - 10u64, true, 0u64, mut nbts, mut visited_n)
     assert nbts.len() == 0u64
 }
+
+test "pst walk_pst_nbt preserves is_internal bit on bid_data" {
+    let page = Vec.filled<u8>(512u64, 0u8)
+    // Unicode NBT leaf entry at offset 0 (32 bytes):
+    // nid = 0x21, bid_data = 0x102 (bit 1 = is_internal), bid_sub = 0x200
+    page[0] = 0x21u8
+    page[8] = 0x02u8
+    page[9] = 0x01u8
+    page[17] = 0x02u8
+    // Page trailer at offset 488: cEnt=1, cEntMax=15, cbEnt=32, cLevel=0, ptype=0x81 at +8
+    page[488] = 1u8
+    page[489] = 15u8
+    page[490] = 32u8
+    page[491] = 0u8
+    page[496] = 0x81u8
+    let nbts: Vec<PstNbtEntry> = []
+    let visited: Set<u64> = Set.new()
+    walk_pst_nbt(page.view_of(), 0u64, true, 0u64, mut nbts, mut visited)
+    assert nbts.len() == 1u64
+    assert (nbts[0].bid_data & 0x02u64) == 0x02u64
+    assert nbts[0].bid_data == 0x102u64
+}

@@ -724,14 +724,19 @@ priv fn push_2digits(mut out: std.bytes.Bytes, v: i64) {
 }
 
 priv fn format_iwork_date(seconds: f64) -> str {
-    if seconds != seconds {
+    if seconds != seconds || seconds < -62135596800.0 || seconds > 253402300799.0 {
         return ""
     }
     let unix = seconds.to_i64() + IWORK_EPOCH_OFFSET
     let days = if unix >= 0i64 {
         unix / SECONDS_PER_DAY
     } else {
-        (unix - SECONDS_PER_DAY + 1i64) / SECONDS_PER_DAY
+        let shifted = if unix < -9223372036854775807i64 + SECONDS_PER_DAY {
+            unix / SECONDS_PER_DAY
+        } else {
+            (unix - SECONDS_PER_DAY + 1i64) / SECONDS_PER_DAY
+        }
+        shifted
     }
     let rem = unix - days * SECONDS_PER_DAY
     let (year, month, day) = civil_date_from_days(days)
@@ -1052,10 +1057,10 @@ priv fn fill_tile_rows(
             }
         }
         let .Some(ri) = row_idx else { continue }
-        let abs_row = row_offset + ri
-        if abs_row >= rows.len() {
+        if ri >= rows.len() || row_offset >= rows.len() - ri {
             continue
         }
+        let abs_row = row_offset + ri
         let use_mod = !storage_mod.is_empty() || !offsets_mod.is_empty()
         let stor = if use_mod { storage_mod.view_of() } else { storage_old.view_of() }
         let offs = if use_mod { offsets_mod.view_of() } else { offsets_old.view_of() }
@@ -1209,6 +1214,9 @@ priv fn parse_numbers_table(table_id: u64, objects: Map<u64, Vec<IwaObject>>) ->
         }
         for pair in tile_entries.view_of() {
             let (tidx, id) = pair
+            if tile_size == 0u64 || tidx >= (rows.len() / tile_size) + 1u64 {
+                continue
+            }
             if find_object(objects, id, TILE_ARCHIVE_TYPE) is .Some(tpayload) {
                 fill_tile_rows(tpayload.view_of(), tidx * tile_size, capped_cols, strings, rich, mut rows)
             }

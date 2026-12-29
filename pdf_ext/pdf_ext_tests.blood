@@ -482,6 +482,8 @@ test "pdf_ext synthetic RC4-128 decrypt with empty auto-unlock and explicit pass
         encrypt_metadata: true,
         is_aes_stm: false,
         is_aes_str: false,
+        stm_encrypted: true,
+        str_encrypted: true,
         encrypt_obj_num: .None,
         root_ref: .None,
         info_ref: .None,
@@ -625,4 +627,37 @@ test "pdf_ext real Tika depth corpus (CCITT, AcroForm, XFA, Annots, Attachments,
             }
         }
     }
+}
+
+test "ccitt white code 1664 does not shadow 256/1216/1280/1344/1408" {
+    let (r1664, b1664) = match_white_code(BitReader { data: [0x60u8, 0x00u8], byte_pos: 0u64, bit_pos: 0u8 })
+    assert r1664 == .Run { len: 1664u64, is_term: false }
+    assert b1664 == 6u64
+
+    let (r256, b256) = match_white_code(BitReader { data: [0x6Eu8, 0x00u8], byte_pos: 0u64, bit_pos: 0u8 })
+    assert r256 == .Run { len: 256u64, is_term: false }
+    assert b256 == 7u64
+
+    let (r1216, b1216) = match_white_code(BitReader { data: [0x6Cu8, 0x00u8], byte_pos: 0u64, bit_pos: 0u8 })
+    assert r1216 == .Run { len: 1216u64, is_term: false }
+    assert b1216 == 9u64
+
+    let (r1280, b1280) = match_white_code(BitReader { data: [0x6Cu8, 0x80u8], byte_pos: 0u64, bit_pos: 0u8 })
+    assert r1280 == .Run { len: 1280u64, is_term: false }
+    assert b1280 == 9u64
+
+    let (r1344, b1344) = match_white_code(BitReader { data: [0x6Du8, 0x00u8], byte_pos: 0u64, bit_pos: 0u8 })
+    assert r1344 == .Run { len: 1344u64, is_term: false }
+    assert b1344 == 9u64
+
+    let (r1408, b1408) = match_white_code(BitReader { data: [0x6Du8, 0x80u8], byte_pos: 0u64, bit_pos: 0u8 })
+    assert r1408 == .Run { len: 1408u64, is_term: false }
+    assert b1408 == 9u64
+}
+
+test "decrypt parse_u64_at and parse_i64_at handle overflow and i64 min safely" {
+    assert parse_u64_at("99999999999999999999999999", 0u64) is .None
+    assert parse_i64_at("99999999999999999999999999", 0u64) is .None
+    let min_res = parse_i64_at("-9223372036854775808", 0u64)
+    assert min_res is .Some((v, _)) && v == (-9223372036854775807i64 - 1i64)
 }

@@ -132,7 +132,7 @@ priv fn match_white_code(br: BitReader) -> (RunTok, u64) {
         0b101010u32 => return (.Run { len: 16u64, is_term: true }, 6u64),
         0b101011u32 => return (.Run { len: 17u64, is_term: true }, 6u64),
         0b010111u32 => return (.Run { len: 192u64, is_term: false }, 6u64),
-        0b011011u32 => return (.Run { len: 1664u64, is_term: false }, 6u64),
+        0b011000u32 => return (.Run { len: 1664u64, is_term: false }, 6u64),
         _ => {},
     }
     // 7-bit codes
@@ -491,11 +491,14 @@ priv fn decode_2d_line(
         if br.eof() { return false }
         let b7 = br.peek_bits(7u64)
 
-        // Check EOFB (12-bit 000000000001) if top 7 bits are zero.
+        // Check EOFB (two consecutive 12-bit EOLs: 000000000001 000000000001) if top 7 bits are zero.
         if b7 == 0u32 {
             let b12 = br.peek_bits(12u64)
             if b12 == 0x001u32 {
                 br.skip_bits(12u64)
+                if br.peek_bits(12u64) == 0x001u32 {
+                    br.skip_bits(12u64)
+                }
                 return false
             }
             return false
@@ -619,18 +622,18 @@ priv fn decode_2d_line(
 }
 
 /// Decode a single 1D-coded line (ITU-T T.4 Group 3 1D).
-/// Returns `false` if we hit EOF/error before decoding pixels.
+/// Returns `(ok, consumed_eol)` where `ok` is false if we hit EOF/error before decoding pixels.
 priv fn decode_1d_line(
     mut br: BitReader,
     cols: u64,
     mut cur_line: [u8],
-) -> bool {
+) -> (bool, bool) {
     let x: u64 = 0u64
     let is_white = true
     let any_run = false
     while x < cols {
         if br.eof() {
-            return any_run
+            return (any_run, false)
         }
         match read_run(mut br, is_white) {
             .Run { len, .. } => {
@@ -642,14 +645,14 @@ priv fn decode_1d_line(
                 is_white = !is_white
             },
             .Eol => {
-                return any_run
+                return (any_run, true)
             },
             .Invalid => {
-                return any_run
+                return (any_run, false)
             },
         }
     }
-    true
+    (true, false)
 }
 
 /// Pack a decoded line (`0`=white, `1`=black per byte) into PDF 1bpc grayscale packed row.
@@ -734,10 +737,10 @@ pub fn decode_ccitt(raw: [u8], params: CcittParams, limit: u64) -> Vec<u8> fails
             use_1d = tag == 1u8
         }
 
-        let ok = if use_1d {
+        let (ok, consumed_eol) = if use_1d {
             decode_1d_line(mut br, params.columns, mut cur_line.items.slice_mut(0u64, params.columns))
         } else {
-            decode_2d_line(mut br, params.columns, ref_line.view_of(), mut cur_line.items.slice_mut(0u64, params.columns))
+            (decode_2d_line(mut br, params.columns, ref_line.view_of(), mut cur_line.items.slice_mut(0u64, params.columns)), false)
         }
         if !ok { break }
 
@@ -749,11 +752,9 @@ pub fn decode_ccitt(raw: [u8], params: CcittParams, limit: u64) -> Vec<u8> fails
 
         // Handle optional trailing EOL / RTC (multiple EOLs).
         if params.end_of_line || params.end_of_block {
-            if try_consume_eol(mut br) {
-                // Check for second consecutive EOL (EOFB/RTC).
-                if params.end_of_block && try_consume_eol(mut br) {
-                    break
-                }
+            let got_eol = if consumed_eol { true } else { try_consume_eol(mut br) }
+            if got_eol && params.end_of_block && try_consume_eol(mut br) {
+                break
             }
         }
     }

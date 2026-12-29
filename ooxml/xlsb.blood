@@ -45,10 +45,10 @@ priv fn biff12_read_rec_size(data: [u8], mut pos: u64) -> Option<u64> {
 }
 
 priv fn biff12_read_xl_wide_str(payload: [u8], off: u64) -> Option<(str, u64)> {
-    let cch = (oox_u32_le(payload, off) ?? 0u32).to_u64()
-    if off + 4u64 > payload.len() {
+    if off > payload.len() || payload.len() - off < 4u64 {
         return .None
     }
+    let cch = (oox_u32_le(payload, off) ?? return .None).to_u64()
     let start = off + 4u64
     if cch > 0x100000u64 || cch > (payload.len() - start) / 2u64 {
         return .None
