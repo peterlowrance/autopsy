@@ -189,6 +189,52 @@ priv fn dict_u64_opt(data: [u8], mut doc: pdf.Doc, dict_id: pdf.ObjId, key: [u8]
     }
 }
 
+priv fn read_ccitt_params(
+    data: [u8],
+    mut doc: pdf.Doc,
+    dict_id: pdf.ObjId,
+    filter_idx: u64,
+    width: u64,
+    height: u64,
+) -> CcittParams {
+    let p = CcittParams.default(width, height)
+    let os = doc.objstm_pool.view_of()
+    let .Some(parms_ref) = pdf.dict_get(data, doc.arena, os, dict_id, "DecodeParms") else { return p }
+    let parms_root = match try pdf.resolve_obj(data, mut doc, parms_ref) { .Ok(v) => v, .Err(_) => return p }
+    let dp_id: pdf.ObjId = match pdf.arena_get(doc.arena, parms_root) {
+        .Dict { .. } => parms_root,
+        .Array { start, len } => {
+            let s = start.to_u64()
+            let n = len.to_u64()
+            let items = doc.arena.items()
+            if filter_idx >= n || s + filter_idx >= items.len() { return p }
+            let elem = items[s + filter_idx]
+            match try pdf.resolve_obj(data, mut doc, elem) {
+                .Ok(v) => if pdf.arena_get(doc.arena, v) is .Dict { .. } { v } else { return p },
+                .Err(_) => return p,
+            }
+        },
+        _ => return p,
+    }
+    let os2 = doc.objstm_pool.view_of()
+    if pdf.dict_get(data, doc.arena, os2, dp_id, "K") is .Some(kid) {
+        if (try pdf.resolve_obj(data, mut doc, kid)) is .Ok(rk) {
+            if pdf.arena_get(doc.arena, rk) is .Int(kv) { p.k = kv }
+        }
+    }
+    if dict_u64_opt(data, mut doc, dp_id, "Columns") is .Some(cols) && cols > 0u64 {
+        p.columns = cols
+    }
+    if dict_u64_opt(data, mut doc, dp_id, "Rows") is .Some(rows) {
+        p.rows = rows
+    }
+    p.end_of_line = dict_bool_or(data, mut doc, dp_id, "EndOfLine", p.end_of_line)
+    p.encoded_byte_align = dict_bool_or(data, mut doc, dp_id, "EncodedByteAlign", p.encoded_byte_align)
+    p.end_of_block = dict_bool_or(data, mut doc, dp_id, "EndOfBlock", p.end_of_block)
+    p.black_is_1 = dict_bool_or(data, mut doc, dp_id, "BlackIs1", p.black_is_1)
+    p
+}
+
 /// Extract an embedded `/Subtype /Image` XObject, update `stats` for `needs_ocr`,
 /// and append to `images` respecting `opts.extract_images`, `max_images`, and `max_image_bytes`.
 pub fn extract_image_xobject(
@@ -328,13 +374,87 @@ pub fn extract_image_xobject(
         return
     }
 
-    // 3. Unsupported image codecs (CCITTFaxDecode / JBIG2Decode): warn & skip.
+    // 3. CCITTFaxDecode (ITU-T T.4 Group 3 / T.6 Group 4) -> 1bpc Gray -> RGBA8 -> PNG.
+    if is_ccitt_filter(last_filter) {
+        let pixel_count = width.to_u64() * height.to_u64()
+        if pixel_count == 0u64 || pixel_count > 16_000_000u64 {
+            warnings.push("page $page_num: skipped oversized CCITT image (${width}x${height})")
+            return
+        }
+        let payload = if filters.len() == 1u64 {
+            if raw.len() > opts.limits.max_image_bytes {
+                warnings.push("page $page_num: skipped CCITT image exceeding max_image_bytes")
+                return
+            }
+            let v: Vec<u8> = Vec.with_capacity(raw.len())
+            v.push_bytes(raw)
+            v
+        } else {
+            match try decode_filter_chain(data, doc, dict_id, filters.view_of(), raw, filters.len() - 1u64, opts.limits.max_image_bytes) {
+                .Ok(v) => v,
+                .Err(_) => {
+                    warnings.push("page $page_num: failed to unwrap pre-filter before CCITTFaxDecode")
+                    return
+                },
+            }
+        }
+        let ccitt_params = read_ccitt_params(data, mut doc, dict_id, filters.len() - 1u64, width.to_u64(), height.to_u64())
+        let decoded = match try decode_ccitt(payload.view_of(), ccitt_params, opts.limits.max_image_bytes) {
+            .Ok(v) => v,
+            .Err(_) => {
+                warnings.push("page $page_num: CCITTFaxDecode failed (${width}x${height})")
+                return
+            },
+        }
+        let row_bytes = (width.to_u64() + 7u64) / 8u64
+        let needed = row_bytes * height.to_u64()
+        if decoded.len() < needed {
+            // Pad any short trailing rows with white (0xFF) if header/EOB terminated slightly early.
+            let padded: Vec<u8> = Vec.filled(needed, 0xFFu8)
+            let copy_n = decoded.len()
+            for i in 0u64..copy_n { padded[i] = decoded[i] }
+            decoded = move padded
+        }
+        let rgba_opt = samples_to_rgba8(decoded.view_of(), width.to_u64(), height.to_u64(), 1u8, .Gray)
+        let .Some(rgba) = rgba_opt else {
+            warnings.push("page $page_num: CCITT pixel conversion failed")
+            return
+        }
+        let img = image.Image { w: width, h: height, pixels: rgba }
+        let png_bytes = match try image.png_encode(img) {
+            .Ok(v) => v,
+            .Err(_) => {
+                warnings.push("page $page_num: CCITT PNG encoding failed")
+                return
+            },
+        }
+        if png_bytes.len() > opts.limits.max_image_bytes {
+            warnings.push("page $page_num: skipped CCITT PNG exceeding max_image_bytes")
+            return
+        }
+        let idx = images.len()
+        images.push(autopsy.ExtractedImage {
+            index: idx,
+            page: .Some(page_num),
+            format: "png",
+            width: .Some(width),
+            height: .Some(height),
+            colorspace: .Some("gray"),
+            bits_per_component: .Some(1u8),
+            is_mask,
+            bbox: .Some(bbox),
+            data: png_bytes,
+        })
+        return
+    }
+
+    // 4. Unsupported image codecs (JBIG2Decode): warn & skip (geometry already counted for needs_ocr).
     if is_unsupported_image_filter(last_filter) {
         warnings.push("page $page_num: unsupported image codec /$last_filter (${width}x${height})")
         return
     }
 
-    // 4. Raw / Flate / ASCII85 / LZW / RunLength decoded samples -> RGBA8 -> PNG.
+    // 5. Raw / Flate / ASCII85 / LZW / RunLength decoded samples -> RGBA8 -> PNG.
     let pixel_count = width.to_u64() * height.to_u64()
     if pixel_count == 0u64 || pixel_count > 16_000_000u64 {
         warnings.push("page $page_num: skipped oversized image (${width}x${height})")

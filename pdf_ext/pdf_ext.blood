@@ -4,7 +4,40 @@ namespace autopsy.pdf_ext
 /// JPEG/JP2 passthrough and PNG encoding for raw samples), and `needs_ocr` hints
 /// from a PDF document.
 pub fn extract(data: [u8], _mime: str, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
-    let doc = pdf.parse_doc(data) catch { e => fail map_pdf_err(e) }
+    match try pdf.parse_doc(data) {
+        .Ok(doc) => return extract_core(data, mut doc, opts)?,
+        .Err(e) => {
+            let mapped = map_pdf_err(e)
+            if mapped == autopsy.Error.Encrypted || looks_encrypted_pdf(data) {
+                let decrypted = try_decrypt_pdf(data, opts.password)?
+                let dec_doc = pdf.parse_doc(decrypted.view_of()) catch { de => fail map_pdf_err(de) }
+                return extract_core(decrypted.view_of(), mut dec_doc, opts)?
+            }
+            fail mapped
+        },
+    }
+}
+
+priv fn append_section(mut full_text: std.bytes.Bytes, section: str, max_bytes: u64, mut warnings: Vec<str>) {
+    if section.is_empty() || full_text.len() >= max_bytes { return }
+    if full_text.len() > 0u64 {
+        if full_text.len() + 2u64 <= max_bytes {
+            full_text.push_str("\n\n")
+        } else {
+            return
+        }
+    }
+    if full_text.len() + section.len() <= max_bytes {
+        full_text.push_str(section)
+    } else {
+        let avail = max_bytes - full_text.len()
+        let safe_end = section.floor_char_boundary(avail)
+        full_text.push_str(section[0u64..safe_end])
+        warnings.push("output truncated at max_output_bytes")
+    }
+}
+
+priv fn extract_core(data: [u8], mut doc: pdf.Doc, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
     let pages_info = pdf.collect_pages(data, mut doc) catch { e => fail map_pdf_err(e) }
 
     let meta = autopsy.Metadata.empty()
@@ -16,6 +49,7 @@ pub fn extract(data: [u8], _mime: str, opts: autopsy.Options) -> autopsy.ParseOu
     let images: Vec<autopsy.ExtractedImage> = []
     let pages: Vec<autopsy.Page> = []
     let full_text = std.bytes.Bytes.new()
+    let att_count: u64 = 0u64
 
     let page_limit = pages_info.len()
     if page_limit > opts.limits.max_pages {
@@ -95,21 +129,33 @@ pub fn extract(data: [u8], _mime: str, opts: autopsy.Options) -> autopsy.ParseOu
             ""
         }
 
-        let needs_ocr = compute_needs_ocr(img_stats, pw, ph, page_text)
-
-        if !page_text.is_empty() {
-            if full_text.len() > 0u64 && full_text.len() < opts.limits.max_output_bytes {
-                full_text.push_str("\n\n")
-            }
-            if full_text.len() + page_text.len() <= opts.limits.max_output_bytes {
-                full_text.push_str(page_text)
+        // Extract page annotations (/Text, /FreeText, /Popup, /Stamp, /Link, /FileAttachment).
+        let annot_res = extract_page_annotations(
+            data,
+            mut doc,
+            page_dict,
+            page_num,
+            opts,
+            mut meta,
+            mut images,
+            mut att_count,
+        )
+        if !annot_res.text_lines.is_empty() {
+            let annot_text = std.text.join(annot_res.text_lines, "\n")
+            if page_text.is_empty() {
+                page_text = annot_text
             } else {
-                let avail = opts.limits.max_output_bytes - full_text.len()
-                let safe_end = page_text.floor_char_boundary(avail)
-                full_text.push_str(page_text[0u64..safe_end])
-                warnings.push("output truncated at max_output_bytes")
+                let pb = std.bytes.Bytes.new()
+                pb.push_str(page_text)
+                pb.push_str("\n\n")
+                pb.push_str(annot_text)
+                page_text = (try pb.to_str()).ok() ?? page_text
             }
         }
+
+        let needs_ocr = compute_needs_ocr(img_stats, pw, ph, page_text)
+
+        append_section(mut full_text, page_text, opts.limits.max_output_bytes, mut warnings)
 
         pages.push(autopsy.Page {
             number: page_num,
@@ -119,6 +165,14 @@ pub fn extract(data: [u8], _mime: str, opts: autopsy.Options) -> autopsy.ParseOu
             height: ph,
         })
     }
+
+    // Extract AcroForms (/Fields) and XFA form XML (/XFA).
+    let (acro_fields, xfa_fields) = extract_acroform_and_xfa(data, mut doc, mut meta, opts.limits.max_output_bytes)
+    let form_md = format_form_fields_md(acro_fields.view_of(), xfa_fields.view_of())
+    append_section(mut full_text, form_md, opts.limits.max_output_bytes, mut warnings)
+
+    // Extract /Catalog /Names /EmbeddedFiles metadata and image attachments.
+    extract_embedded_files(data, mut doc, opts, mut meta, mut images, mut att_count)
 
     let content = (try full_text.to_str()).ok() ?? ""
 
