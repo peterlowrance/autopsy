@@ -661,3 +661,47 @@ test "decrypt parse_u64_at and parse_i64_at handle overflow and i64 min safely" 
     let min_res = parse_i64_at("-9223372036854775808", 0u64)
     assert min_res is .Some((v, _)) && v == (-9223372036854775807i64 - 1i64)
 }
+
+test "fix_xref_gen_65536 clamps free entry generation number" {
+    let raw = std.bytes.of_str("xref\n0 1\n0000000000 65536 f \ntrailer\n")
+    let fixed_opt = fix_xref_gen_65536(raw.view_of())
+    assert fixed_opt is .Some(_)
+    let fixed = fixed_opt ?? []
+    assert std.bytes.eq(fixed.view_of(), "xref\n0 1\n0000000000 65535 f \ntrailer\n")
+    assert fix_xref_gen_65536(std.bytes.of_str("0000000000 65535 f \n").view_of()) is .None
+}
+
+test "rebuild_missing_xref reconstructs valid xref table" {
+    let pdf_no_xref = std.bytes.of_str(
+        "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\ntrailer\n<< /Size 4 /Root 1 0 R >>\n%%EOF\n"
+    )
+    let rebuilt_opt = rebuild_missing_xref(pdf_no_xref.view_of())
+    assert rebuilt_opt is .Some(_)
+    let rebuilt = rebuilt_opt ?? []
+    let doc = pdf.parse_doc(rebuilt.view_of())?
+    let pages = pdf.collect_pages(rebuilt.view_of(), mut doc)?
+    assert pages.len() == 1u64
+}
+
+test "encode_png_direct emits valid PNG for 1-bit gray, 8-bit gray, and 8-bit RGB" {
+    // 1-bit gray 8x2
+    let g1 = encode_png_direct([0xAAu8, 0x55u8], 8u32, 2u32, 0u8, 1u8, 1u64)
+    assert g1.len() > 33u64
+    assert std.bytes.eq(g1.view_of()[0u64..8u64], [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+    assert std.bytes.eq(g1.view_of()[12u64..16u64], "IHDR")
+    assert g1[24u64] == 1u8 && g1[25u64] == 0u8
+    assert std.bytes.eq(g1.view_of()[g1.len() - 8u64..g1.len() - 4u64], "IEND")
+
+    // 8-bit gray 2x2
+    let g8 = encode_png_direct([0u8, 128u8, 255u8, 64u8], 2u32, 2u32, 0u8, 8u8, 2u64)
+    assert g8.len() > 33u64
+    assert g8[24u64] == 8u8 && g8[25u64] == 0u8
+    assert std.bytes.eq(g8.view_of()[g8.len() - 8u64..g8.len() - 4u64], "IEND")
+
+    // 8-bit RGB 2x1
+    let rgb = encode_png_direct([255u8, 0u8, 0u8, 0u8, 255u8, 0u8], 2u32, 1u32, 2u8, 8u8, 6u64)
+    assert rgb.len() > 33u64
+    assert rgb[24u64] == 8u8 && rgb[25u64] == 2u8
+    assert std.bytes.eq(rgb.view_of()[rgb.len() - 8u64..rgb.len() - 4u64], "IEND")
+}
+

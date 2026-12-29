@@ -3,6 +3,10 @@ namespace autopsy.ooxml
 pub fn extract(data: [u8], mime: str, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
     let (archive, zopts) = open_archive(data, opts)?
 
+    if archive.find("EncryptionInfo") is .Some(_) && archive.find("EncryptedPackage") is .Some(_) {
+        fail autopsy.Error.Encrypted
+    }
+
     let meta = autopsy.Metadata.empty()
     if read_entry_opt(archive, "docProps/core.xml", zopts)  is .Some(core_bytes) {
         parse_core_props(core_bytes.view_of(), mut meta)

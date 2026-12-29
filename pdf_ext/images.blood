@@ -415,18 +415,10 @@ pub fn extract_image_xobject(
             for i in 0u64..copy_n { padded[i] = decoded[i] }
             decoded = move padded
         }
-        let rgba_opt = samples_to_rgba8(decoded.view_of(), width.to_u64(), height.to_u64(), 1u8, .Gray)
-        let .Some(rgba) = rgba_opt else {
-            warnings.push("page $page_num: CCITT pixel conversion failed")
+        let png_bytes = encode_png_direct(decoded.view_of(), width, height, 0u8, 1u8, row_bytes)
+        if png_bytes.is_empty() {
+            warnings.push("page $page_num: CCITT PNG encoding failed")
             return
-        }
-        let img = image.Image { w: width, h: height, pixels: rgba }
-        let png_bytes = match try image.png_encode(img) {
-            .Ok(v) => v,
-            .Err(_) => {
-                warnings.push("page $page_num: CCITT PNG encoding failed")
-                return
-            },
         }
         if png_bytes.len() > opts.limits.max_image_bytes {
             warnings.push("page $page_num: skipped CCITT PNG exceeding max_image_bytes")
@@ -467,17 +459,62 @@ pub fn extract_image_xobject(
             return
         },
     }
-    let rgba_opt = samples_to_rgba8(decoded.view_of(), width.to_u64(), height.to_u64(), bpc, cs_spec)
-    let .Some(rgba) = rgba_opt else {
-        warnings.push("page $page_num: unsupported image pixel layout ($cs_str ${bpc}bpc)")
-        return
+    let direct_png: Option<Vec<u8>> = match cs_spec {
+        .Gray => {
+            if bpc == 1u8 {
+                let rb = (width.to_u64() + 7u64) / 8u64
+                if decoded.len() >= rb * height.to_u64() {
+                    .Some(encode_png_direct(decoded.view_of(), width, height, 0u8, 1u8, rb))
+                } else {
+                    .None
+                }
+            } else if bpc == 8u8 {
+                let rb = width.to_u64()
+                if decoded.len() >= rb * height.to_u64() {
+                    .Some(encode_png_direct(decoded.view_of(), width, height, 0u8, 8u8, rb))
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        },
+        .Rgb => {
+            if bpc == 8u8 {
+                let rb = width.to_u64() * 3u64
+                if decoded.len() >= rb * height.to_u64() {
+                    .Some(encode_png_direct(decoded.view_of(), width, height, 2u8, 8u8, rb))
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        },
+        _ => .None,
     }
-    let img = image.Image { w: width, h: height, pixels: rgba }
-    let png_bytes = match try image.png_encode(img) {
-        .Ok(v) => v,
-        .Err(_) => {
-            warnings.push("page $page_num: PNG encoding failed")
-            return
+    let png_bytes: Vec<u8> = match direct_png {
+        .Some(v) => {
+            if v.is_empty() {
+                warnings.push("page $page_num: PNG encoding failed")
+                return
+            }
+            v
+        },
+        .None => {
+            let rgba_opt = samples_to_rgba8(decoded.view_of(), width.to_u64(), height.to_u64(), bpc, cs_spec)
+            let .Some(rgba) = rgba_opt else {
+                warnings.push("page $page_num: unsupported image pixel layout ($cs_str ${bpc}bpc)")
+                return
+            }
+            let img = image.Image { w: width, h: height, pixels: rgba }
+            match try image.png_encode(img) {
+                .Ok(v) => v,
+                .Err(_) => {
+                    warnings.push("page $page_num: PNG encoding failed")
+                    return
+                },
+            }
         },
     }
     if png_bytes.len() > opts.limits.max_image_bytes {
@@ -497,6 +534,47 @@ pub fn extract_image_xobject(
         bbox: .Some(bbox),
         data: png_bytes,
     })
+}
+
+priv fn push_png_chunk(mut out: std.bytes.Bytes, tag: str, payload: [u8]) {
+    out.push_u32_be(payload.len().to_u32())
+    let tag_bytes = std.bytes.of_str(tag)
+    out.push_bytes(tag_bytes.view_of())
+    out.push_bytes(payload)
+    let crc = std.hash.crc32(tag_bytes.view_of())
+    crc = std.hash.crc32_from(crc, payload)
+    out.push_u32_be(crc)
+}
+
+/// Encode raw packed scanlines directly to PNG using fast zlib level-1 compression,
+/// avoiding 4x–32x RGBA8 expansion for 1-bit gray, 8-bit gray, and 8-bit RGB images.
+priv fn encode_png_direct(src: [u8], width: u32, height: u32, color_type: u8, bit_depth: u8, row_bytes: u64) -> Vec<u8> {
+    let h = height.to_u64()
+    if width == 0u32 || h == 0u64 || row_bytes == 0u64 || src.len() < row_bytes * h {
+        return []
+    }
+    let raw_len = (1u64 + row_bytes) * h
+    let raw = std.bytes.Bytes.with_capacity(raw_len)
+    for y in 0u64..h {
+        raw.push_byte(0u8)
+        let off = y * row_bytes
+        raw.push_bytes(src[off..off + row_bytes])
+    }
+    let idat = std.compress.deflate.deflate_zlib_level(raw.view_of(), 1u8)
+    let out = std.bytes.Bytes.with_capacity(idat.len() + 64u64)
+    out.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(width)
+    ihdr.push_u32_be(height)
+    ihdr.push_byte(bit_depth)
+    ihdr.push_byte(color_type)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    push_png_chunk(mut out, "IHDR", ihdr.view_of())
+    push_png_chunk(mut out, "IDAT", idat.view_of())
+    push_png_chunk(mut out, "IEND", [])
+    out.into_vec()
 }
 
 priv fn samples_to_rgba8(src: [u8], w: u64, h: u64, bpc: u8, cs: ColorSpec) -> Option<Vec<u8>> {

@@ -13,9 +13,257 @@ pub fn extract(data: [u8], _mime: str, opts: autopsy.Options) -> autopsy.ParseOu
                 let dec_doc = pdf.parse_doc(decrypted.view_of()) catch { de => fail map_pdf_err(de) }
                 return extract_core(decrypted.view_of(), mut dec_doc, opts)?
             }
+            if fix_xref_gen_65536(data) is .Some(fixed) {
+                if (try pdf.parse_doc(fixed.view_of())) is .Ok(fdoc) {
+                    return extract_core(fixed.view_of(), mut fdoc, opts)?
+                }
+            }
+            if rebuild_missing_xref(data) is .Some(rebuilt) {
+                if (try pdf.parse_doc(rebuilt.view_of())) is .Ok(rdoc) {
+                    return extract_core(rebuilt.view_of(), mut rdoc, opts)?
+                }
+            }
             fail mapped
         },
     }
+}
+
+/// Replace invalid `65536 f` free-entry generation numbers emitted by some PDF
+/// generators (e.g. older PyMuPDF / Excel exports) with valid `65535 f`.
+/// Length-preserving so all xref byte offsets remain unchanged.
+priv fn fix_xref_gen_65536(data: [u8]) -> Option<Vec<u8>> {
+    let n = data.len()
+    if n < 8u64 { return .None }
+    let pat = " 65536 f"
+    let found = false
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        if data[i] == ' ' && std.bytes.eq(data[i..i + 8u64], pat) {
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    if !found { return .None }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    out.push_bytes(data)
+    let j: u64 = 0u64
+    while j + 8u64 <= n {
+        if out[j] == ' ' && std.bytes.eq(out.view_of()[j..j + 8u64], pat) {
+            out[j + 5u64] = '5'
+            j += 8u64
+        } else {
+            j += 1u64
+        }
+    }
+    .Some(out)
+}
+
+priv fn pdf_find_bytes_rev(hay: [u8], needle: str) -> Option<u64> {
+    let hn = hay.len()
+    let nn = needle.len()
+    if nn == 0u64 || hn < nn { return .None }
+    let nb = std.bytes.of_str(needle)
+    let i = hn - nn
+    loop {
+        if hay[i] == nb[0u64] && std.bytes.eq(hay[i..i + nn], nb.view_of()) {
+            return .Some(i)
+        }
+        if i == 0u64 { break }
+        i -= 1u64
+    }
+    .None
+}
+
+priv fn pdf_find_bytes_from(hay: [u8], needle: str, start: u64) -> Option<u64> {
+    let hn = hay.len()
+    let nn = needle.len()
+    if nn == 0u64 || start >= hn || hn - start < nn { return .None }
+    let nb = std.bytes.of_str(needle)
+    let i = start
+    while i + nn <= hn {
+        if hay[i] == nb[0u64] && std.bytes.eq(hay[i..i + nn], nb.view_of()) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn pdf_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0u8 || b == 12u8
+}
+
+priv fn pdf_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn pdf_parse_u64_at(data: [u8], start: u64) -> Option<(u64, u64)> {
+    let n = data.len()
+    let i = start
+    while i < n && pdf_is_ws(data[i]) { i += 1u64 }
+    let d0 = i
+    let val: u64 = 0u64
+    while i < n && pdf_is_digit(data[i]) {
+        val = val * 10u64 + (data[i] - '0').to_u64()
+        if val > 1_000_000u64 { return .None }
+        i += 1u64
+    }
+    if i == d0 { return .None }
+    .Some((val, i))
+}
+
+priv fn pdf_push_padded_u64(mut out: std.bytes.Bytes, v: u64, width: u64) {
+    let s = std.text.show(v)
+    let i = s.len()
+    while i < width {
+        out.push_byte('0')
+        i += 1u64
+    }
+    out.push_str(s)
+}
+
+/// Rebuild a classic xref table for PDFs with missing or slightly wrong `startxref`
+/// offsets (e.g. hand-crafted samples like `simple1.pdf` / `sample.pdf`).
+/// Skips encrypted PDFs and XRef-stream PDFs.
+priv fn rebuild_missing_xref(data: [u8]) -> Option<Vec<u8>> {
+    let n = data.len()
+    if n < 20u64 || n > 4_000_000u64 { return .None }
+    if pdf_find_bytes_from(data, "/Encrypt", 0u64) is .Some(_) { return .None }
+    if pdf_find_bytes_from(data, "/XRef", 0u64) is .Some(_) { return .None }
+
+    let tr_pos = pdf_find_bytes_rev(data, "trailer")?
+    let dict_start = pdf_find_bytes_from(data, "<<", tr_pos)?
+    let depth: i64 = 0i64
+    let dict_end: Option<u64> = .None
+    let p = dict_start
+    while p + 1u64 < n {
+        if data[p] == '<' && data[p + 1u64] == '<' {
+            depth += 1i64
+            p += 2u64
+            continue
+        }
+        if data[p] == '>' && data[p + 1u64] == '>' {
+            depth -= 1i64
+            p += 2u64
+            if depth == 0i64 {
+                dict_end = .Some(p)
+                break
+            }
+            continue
+        }
+        p += 1u64
+    }
+    let .Some(dend) = dict_end else { return .None }
+    let trailer_dict = data[dict_start..dend]
+    let root_rel = pdf_find_bytes_from(trailer_dict, "/Root", 0u64)?
+    let (root_num, rp1) = pdf_parse_u64_at(trailer_dict, root_rel + 5u64)?
+    let (root_gen, _) = pdf_parse_u64_at(trailer_dict, rp1)?
+    if root_num == 0u64 { return .None }
+
+    // Scan `N G obj` definitions at line starts, skipping stream payloads.
+    let offsets: Map<u32, u64> = Map.new()
+    let gens: Map<u32, u16> = Map.new()
+    let max_obj: u32 = 0u32
+    let scan_end = if tr_pos < n { tr_pos } else { n }
+    let pos: u64 = 0u64
+    while pos < scan_end {
+        let ls = pos
+        while ls < scan_end && (data[ls] == '\r' || data[ls] == '\n' || data[ls] == ' ' || data[ls] == '\t') {
+            ls += 1u64
+        }
+        if ls >= scan_end { break }
+        let matched = false
+        if pdf_is_digit(data[ls]) {
+            if pdf_parse_u64_at(data, ls) is .Some((obj_u, p1)) {
+                if obj_u > 0u64 && obj_u <= 100_000u64 {
+                    if pdf_parse_u64_at(data, p1) is .Some((gen_u, p2)) {
+                        if gen_u <= 65535u64 {
+                            let p3 = p2
+                            while p3 < scan_end && pdf_is_ws(data[p3]) { p3 += 1u64 }
+                            if p3 + 3u64 <= scan_end && std.bytes.eq(data[p3..p3 + 3u64], "obj") {
+                                let after = p3 + 3u64
+                                if after >= scan_end || pdf_is_ws(data[after]) || data[after] == '<' || data[after] == '[' || data[after] == '/' || data[after] == '(' {
+                                    let onum = obj_u.to_u32()
+                                    let gnum = gen_u.to_u16()
+                                    offsets.insert(onum, ls)
+                                    gens.insert(onum, gnum)
+                                    if onum > max_obj { max_obj = onum }
+                                    if pdf_find_bytes_from(data[0u64..scan_end], "endobj", after) is .Some(eo) {
+                                        pos = eo + 6u64
+                                    } else {
+                                        pos = after
+                                    }
+                                    matched = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !matched {
+            let nl = ls
+            while nl < scan_end && data[nl] != '\n' && data[nl] != '\r' { nl += 1u64 }
+            pos = if nl > ls { nl } else { ls + 1u64 }
+        }
+    }
+    if offsets.len() == 0u64 || max_obj == 0u32 || max_obj > 50_000u32 { return .None }
+    if offsets.lookup(root_num.to_u32()) is .None { return .None }
+
+    // Truncate at original `xref` (if present) or `trailer` and append clean xref + trailer + startxref.
+    let base_end = match pdf_find_bytes_rev(data[0u64..tr_pos], "\nxref") {
+        .Some(xi) => xi + 1u64,
+        .None => match pdf_find_bytes_rev(data[0u64..tr_pos], "\rxref") {
+            .Some(xi) => xi + 1u64,
+            .None => tr_pos,
+        },
+    }
+    let out = std.bytes.Bytes.with_capacity(base_end + (max_obj.to_u64() + 2u64) * 20u64 + 128u64)
+    out.push_bytes(data[0u64..base_end])
+    if base_end > 0u64 && data[base_end - 1u64] != '\n' {
+        out.push_byte('\n')
+    }
+    let xref_off = out.len()
+    let size = max_obj.to_u64() + 1u64
+    out.push_str("xref\n0 ")
+    out.push_u64(size)
+    out.push_str("\n0000000000 65535 f \n")
+    for oi in 1u64..size {
+        let onum = oi.to_u32()
+        match offsets.lookup(onum) {
+            .Some(off) => {
+                let g = gens.lookup(onum) ?? 0u16
+                pdf_push_padded_u64(mut out, off, 10u64)
+                out.push_byte(' ')
+                pdf_push_padded_u64(mut out, g.to_u64(), 5u64)
+                out.push_str(" n \n")
+            },
+            .None => out.push_str("0000000000 65535 f \n"),
+        }
+    }
+    out.push_str("trailer\n<< /Size ")
+    out.push_u64(size)
+    out.push_str(" /Root ")
+    out.push_u64(root_num)
+    out.push_byte(' ')
+    out.push_u64(root_gen)
+    out.push_str(" R")
+    if pdf_find_bytes_from(trailer_dict, "/Info", 0u64) is .Some(info_rel) {
+        if pdf_parse_u64_at(trailer_dict, info_rel + 5u64) is .Some((info_num, ip1)) {
+            if pdf_parse_u64_at(trailer_dict, ip1) is .Some((info_gen, _)) {
+                out.push_str(" /Info ")
+                out.push_u64(info_num)
+                out.push_byte(' ')
+                out.push_u64(info_gen)
+                out.push_str(" R")
+            }
+        }
+    }
+    out.push_str(" >>\nstartxref\n")
+    out.push_u64(xref_off)
+    out.push_str("\n%%EOF\n")
+    .Some(out.into_vec())
 }
 
 priv fn append_section(mut full_text: std.bytes.Bytes, section: str, max_bytes: u64, mut warnings: Vec<str>) {

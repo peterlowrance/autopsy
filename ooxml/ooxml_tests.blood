@@ -557,3 +557,50 @@ test "tika real xlsb vsdx xps and embedded ole corpus" {
     let pptx_out = extract(emb_pptx.view_of(), PPTX_MIME, autopsy.Options.default())?
     assert !pptx_out.pages.is_empty()
 }
+
+test "ooxml_encrypted_zip_returns_encrypted" {
+    let arch = zip.Archive.new()
+    arch.put("EncryptionInfo", std.bytes.of_str("enc-info").view_of(), zip.Method.Stored)?
+    arch.put("EncryptedPackage", std.bytes.of_str("enc-pkg").view_of(), zip.Method.Stored)?
+    let zbytes = arch.to_bytes()
+    let res = try extract(zbytes.view_of(), XLSX_MIME, autopsy.Options.default())
+    assert res is .Err(autopsy.Error.Encrypted)
+}
+
+test "ooxml_xlsx_backslash_and_renamed_workbook" {
+    let wb_xml = r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+    let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Hello</t></is></c></row></sheetData></worksheet>"#
+
+    // 1. Backslash-separated ZIP entry names
+    let root_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#
+    let wb_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#
+    let a1 = zip.Archive.new()
+    a1.put("_rels\\.rels", std.bytes.of_str(root_rels).view_of(), zip.Method.Stored)?
+    a1.put("xl\\workbook.xml", std.bytes.of_str(wb_xml).view_of(), zip.Method.Stored)?
+    a1.put("xl\\_rels\\workbook.xml.rels", std.bytes.of_str(wb_rels).view_of(), zip.Method.Stored)?
+    a1.put("xl\\worksheets\\sheet1.xml", std.bytes.of_str(sheet_xml).view_of(), zip.Method.Stored)?
+    let out1 = extract(a1.to_bytes().view_of(), XLSX_MIME, autopsy.Options.default())?
+    assert out1.content.contains("Hello")
+
+    // 2. Renamed workbook part (xl/workbook2.xml)
+    let r2 = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook2.xml"/></Relationships>"#
+    let w2 = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="sheet1.xml"/></Relationships>"#
+    let a2 = zip.Archive.new()
+    a2.put("_rels/.rels", std.bytes.of_str(r2).view_of(), zip.Method.Stored)?
+    a2.put("xl/workbook2.xml", std.bytes.of_str(wb_xml).view_of(), zip.Method.Stored)?
+    a2.put("xl/_rels/workbook2.xml.rels", std.bytes.of_str(w2).view_of(), zip.Method.Stored)?
+    a2.put("xl/sheet1.xml", std.bytes.of_str(sheet_xml).view_of(), zip.Method.Stored)?
+    let out2 = extract(a2.to_bytes().view_of(), XLSX_MIME, autopsy.Options.default())?
+    assert out2.content.contains("Hello")
+
+    // 3. Minimal root-level workbook package (workbook.xml)
+    let r3 = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="workbook.xml"/></Relationships>"#
+    let a3 = zip.Archive.new()
+    a3.put("_rels/.rels", std.bytes.of_str(r3).view_of(), zip.Method.Stored)?
+    a3.put("workbook.xml", std.bytes.of_str(wb_xml).view_of(), zip.Method.Stored)?
+    a3.put("_rels/workbook.xml.rels", std.bytes.of_str(w2).view_of(), zip.Method.Stored)?
+    a3.put("sheet1.xml", std.bytes.of_str(sheet_xml).view_of(), zip.Method.Stored)?
+    let out3 = extract(a3.to_bytes().view_of(), XLSX_MIME, autopsy.Options.default())?
+    assert out3.content.contains("Hello")
+}
+

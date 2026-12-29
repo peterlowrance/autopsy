@@ -43,7 +43,17 @@ pub fn open_archive(data: [u8], opts: autopsy.Options) -> (zip.Archive, zip.Opti
 }
 
 pub fn read_entry_opt(archive: zip.Archive, path: str, zopts: zip.Options) -> Option<Vec<u8>> {
-    match archive.find(path) {
+    let idx_opt: Option<u64> = match archive.find(path) {
+        .Some(i) => .Some(i),
+        .None => {
+            if path.contains("/") {
+                archive.find(path.replace("/", "\\"))
+            } else {
+                .None
+            }
+        }
+    }
+    match idx_opt {
         .Some(idx) => {
             let bytes = archive.bytes_at(idx, zopts) catch {
                 zip.Error.Truncated | zip.Error.Malformed | zip.Error.InvalidName { .. } | zip.Error.DuplicateEntry | zip.Error.Overlap | zip.Error.Unsupported { .. } | zip.Error.TooManyEntries { .. } | zip.Error.ArchiveTooLarge { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. } | zip.Error.InflatedTooLarge { .. } | zip.Error.SizeMismatch | zip.Error.CrcMismatch | zip.Error.Missing => return .None,
@@ -119,18 +129,20 @@ pub fn parse_rels(xml_bytes: [u8]) -> Map<str, Rel> {
 }
 
 pub fn resolve_opc_path(base_dir: str, target: str) -> str {
-    if target.starts_with("/") {
-        return target[1..target.len()].clone()
+    let norm_target = if target.contains("\\") { target.replace("\\", "/") } else { target.clone() }
+    if norm_target.starts_with("/") {
+        return norm_target[1..norm_target.len()].clone()
     }
+    let norm_base = if base_dir.contains("\\") { base_dir.replace("\\", "/") } else { base_dir.clone() }
     let parts: Vec<str> = []
-    if !base_dir.is_empty() {
-        for seg in base_dir.split("/") {
+    if !norm_base.is_empty() {
+        for seg in norm_base.split("/") {
             if !seg.is_empty() {
                 parts.push(seg.clone())
             }
         }
     }
-    for seg in target.split("/") {
+    for seg in norm_target.split("/") {
         if seg.is_empty() || seg == "." {
             continue
         }
@@ -143,6 +155,23 @@ pub fn resolve_opc_path(base_dir: str, target: str) -> str {
         }
     }
     std.text.join(parts, "/")
+}
+
+/// Resolve the primary officeDocument part path from `_rels/.rels`, if present.
+pub fn find_office_document_part(archive: zip.Archive, zopts: zip.Options) -> Option<str> {
+    let rels_bytes = read_entry_opt(archive, "_rels/.rels", zopts)?
+    let rels = parse_rels(rels_bytes.view_of())
+    for key in rels.keys_view() {
+        if rels.lookup(key) is .Some(rel) {
+            if rel.rel_type.ends_with("/officeDocument") || rel.rel_type == "officeDocument" {
+                let p = resolve_opc_path("", rel.target)
+                if !p.is_empty() {
+                    return .Some(p)
+                }
+            }
+        }
+    }
+    .None
 }
 
 pub fn parse_core_props(xml_bytes: [u8], mut meta: autopsy.Metadata) {

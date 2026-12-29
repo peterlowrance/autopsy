@@ -242,6 +242,16 @@ fn read_zip_stored_mimetype(data: [u8], lh_off: u64, comp_size: u64) -> Option<[
     .Some(data[dstart..dstart + comp_size])
 }
 
+fn bytes_eq_slash(a: [u8], b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ca = if a[i] == 92u8 { 47u8 } else { a[i] }
+        let cb = b.byte(i)
+        if ca != cb { return false }
+    }
+    true
+}
+
 /// Zero-allocation EOCD + Central Directory filename sniff.
 /// Returns `Some(...)` on a definite match; `None` falls back to `zip.Archive.from_bytes_with`.
 fn sniff_zip_fast_cd(data: [u8], filename_hint: Option<str>) -> Option<(str, f64, Option<str>)> {
@@ -344,13 +354,13 @@ fn sniff_zip_fast_cd(data: [u8], filename_hint: Option<str>) -> Option<(str, f64
         }
         if bytes_eq(name, "META-INF/container.xml") {
             has_epub_container = true
-        } else if bytes_eq(name, "word/document.xml") {
+        } else if bytes_eq_slash(name, "word/document.xml") {
             has_word = true
-        } else if bytes_eq(name, "xl/workbook.xml") {
+        } else if bytes_eq_slash(name, "xl/workbook.xml") {
             has_excel = true
-        } else if bytes_eq(name, "xl/workbook.bin") {
+        } else if bytes_eq_slash(name, "xl/workbook.bin") {
             has_xlsb = true
-        } else if bytes_eq(name, "ppt/presentation.xml") {
+        } else if bytes_eq_slash(name, "ppt/presentation.xml") {
             has_ppt = true
         } else if bytes_eq(name, "visio/document.xml") || bytes_eq(name, "visio/pages/pages.xml") {
             has_visio = true
@@ -524,7 +534,7 @@ fn sniff_zip(data: [u8], filename_hint: Option<str>) -> (str, f64, Option<str>) 
     let has_content_types = false
 
     for entry in archive.entries() {
-        let name = entry.path
+        let name = if entry.path.contains("\\") { entry.path.replace("\\", "/") } else { entry.path }
         if name == "META-INF/container.xml" {
             has_epub_container = true
         } else if name == "word/document.xml" {

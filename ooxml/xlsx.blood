@@ -178,17 +178,47 @@ pub fn extract_xlsx(
     move meta: autopsy.Metadata,
     move warnings: Vec<str>,
 ) -> autopsy.ParseOutput fails { autopsy.Error } {
-    let wb_bytes = match read_entry_opt(archive, "xl/workbook.xml", zopts) {
+    let wb_path = find_office_document_part(archive, zopts) ?? "xl/workbook.xml"
+    let wb_bytes = match read_entry_opt(archive, wb_path, zopts) {
         .Some(b) => b,
-        .None => fail autopsy.Error.Malformed,
+        .None => match read_entry_opt(archive, "xl/workbook.xml", zopts) {
+            .Some(b) => {
+                wb_path = "xl/workbook.xml"
+                b
+            }
+            .None => fail autopsy.Error.Malformed,
+        },
     }
-    let rels: Map<str, Rel> = match read_entry_opt(archive, "xl/_rels/workbook.xml.rels", zopts) {
+    let last_slash: Option<u64> = .None
+    for i in 0u64..wb_path.len() {
+        if wb_path.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    let (wb_dir, wb_base): (str, str) = match last_slash {
+        .Some(si) => (wb_path[0u64..si].clone(), wb_path[si + 1u64..wb_path.len()].clone()),
+        .None => ("", wb_path.clone()),
+    }
+    let wb_rels_path = if wb_dir.is_empty() {
+        "_rels/$wb_base.rels"
+    } else {
+        "$wb_dir/_rels/$wb_base.rels"
+    }
+    let rels: Map<str, Rel> = match read_entry_opt(archive, wb_rels_path, zopts) {
         .Some(b) => parse_rels(b.view_of()),
         .None => Map.new(),
     }
-    let shared: Vec<str> = match read_entry_opt(archive, "xl/sharedStrings.xml", zopts) {
+    let ss_path = if wb_dir.is_empty() {
+        "sharedStrings.xml"
+    } else {
+        "$wb_dir/sharedStrings.xml"
+    }
+    let shared: Vec<str> = match read_entry_opt(archive, ss_path, zopts) {
         .Some(b) => parse_shared_strings(b.view_of()),
-        .None => [],
+        .None => match read_entry_opt(archive, "xl/sharedStrings.xml", zopts) {
+            .Some(b) => parse_shared_strings(b.view_of()),
+            .None => [],
+        },
     }
     let sheets = parse_workbook_sheets(wb_bytes.view_of())
 
@@ -202,7 +232,7 @@ pub fn extract_xlsx(
             break
         }
         let target_path = match rels.lookup(sh.rid) {
-            .Some(rel) => resolve_opc_path("xl", rel.target),
+            .Some(rel) => resolve_opc_path(wb_dir, rel.target),
             .None => continue,
         }
         let .Some(sbytes) = read_entry_opt(archive, target_path, zopts) else {
