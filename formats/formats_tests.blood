@@ -292,6 +292,7 @@ test "fuzz binary format parsers never panic" (seed: u64, mut random: std.Tape) 
 // Real Apache Tika Corpus Tests
 // ============================================================
 
+@tag("corpus")
 test "tika corpus: ipynb, mbox, tnef, ics" {
     provide { std.sys.Host } {
         let opts = autopsy.Options.default()
@@ -320,6 +321,7 @@ test "tika corpus: ipynb, mbox, tnef, ics" {
     }
 }
 
+@tag("corpus")
 test "tika corpus: fb2, flat odf, mobi, wpd, hwp, chm" {
     provide { std.sys.Host } {
         let opts = autopsy.Options.default()
@@ -363,6 +365,7 @@ test "tika corpus: fb2, flat odf, mobi, wpd, hwp, chm" {
     }
 }
 
+@tag("corpus")
 test "tika corpus: rss, atom, srt, vtt, warc, wacz" {
     provide { std.sys.Host } {
         let opts = autopsy.Options.default()

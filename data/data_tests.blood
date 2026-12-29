@@ -83,6 +83,7 @@ test "elf64 real /bin/true extraction" {
     assert out.content.contains("## Sections")
 }
 
+@tag("corpus")
 test "tika media and pe fixtures" {
     let opts = autopsy.Options.default()
     let flac_bytes = provide { std.sys.Host } {

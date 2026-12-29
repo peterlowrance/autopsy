@@ -192,6 +192,7 @@ test "fuzz iwork extract never panics on arbitrary bytes" (seed: u64, mut random
     assert res.is_ok() || res.is_err()
 }
 
+@tag("corpus")
 test "tika corpus pages files" {
     provide { std.sys.Host } {
         let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-apple-module/src/test/resources/test-documents/"
@@ -220,6 +221,7 @@ test "tika corpus pages files" {
     }
 }
 
+@tag("corpus")
 test "tika corpus numbers files" {
     provide { std.sys.Host } {
         let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-apple-module/src/test/resources/test-documents/"
@@ -240,6 +242,7 @@ test "tika corpus numbers files" {
     }
 }
 
+@tag("corpus")
 test "tika corpus keynote files" {
     provide { std.sys.Host } {
         let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-apple-module/src/test/resources/test-documents/"

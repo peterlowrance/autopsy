@@ -32,10 +32,10 @@ jobs:
         run: blood lint
 
       - name: Test
-        run: blood test
+        run: blood test --skip-tag corpus
 
       - name: Test (underflow guard)
-        run: blood test --guard=underflow
+        run: blood test --skip-tag corpus --guard=underflow
 
   release:
     name: Build & upload release archive

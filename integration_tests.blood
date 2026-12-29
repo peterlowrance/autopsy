@@ -11,6 +11,7 @@ priv fn check_e2e(path: str, expect_mime_prefix: str) needs { std.sys.Fs } fails
     assert decoded.images.len() == doc.images.len()
 }
 
+@tag("corpus")
 test "integration e2e all 6 format families with json roundtrip" {
     let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/"
     provide { std.sys.Host } {
@@ -51,6 +52,7 @@ test "integration e2e all 6 format families with json roundtrip" {
     }
 }
 
+@tag("corpus")
 test "integration extract_images flag and multimedia extraction" {
     let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/"
     provide { std.sys.Host } {
@@ -128,6 +130,7 @@ priv fn check_e2e_with_hint(path: str, hint: str, expect_mime: str) needs { std.
     assert decoded.mime_type == expect_mime
 }
 
+@tag("corpus")
 test "integration e2e v0.2 new formats and depth features" {
     let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/"
     let itest = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-integration-tests/src/test/resources/test-documents/"

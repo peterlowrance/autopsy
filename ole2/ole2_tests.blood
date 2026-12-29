@@ -203,6 +203,7 @@ test "property fuzz arbitrary bytes never panic" (seed: u64, mut random: std.Tap
     assert res.is_ok() || res.is_err()
 }
 
+@tag("corpus")
 test "tika real corpus DOC files" {
     provide { std.sys.Host } {
         let files: Vec<str> = [
@@ -221,6 +222,7 @@ test "tika real corpus DOC files" {
     }
 }
 
+@tag("corpus")
 test "tika real corpus encrypted DOC fails Encrypted" {
     provide { std.sys.Host } {
         let data = read_fixture("testWORD_protected_passtika.doc")?
@@ -229,6 +231,7 @@ test "tika real corpus encrypted DOC fails Encrypted" {
     }
 }
 
+@tag("corpus")
 test "tika real corpus XLS files" {
     provide { std.sys.Host } {
         let files: Vec<str> = [
@@ -247,6 +250,7 @@ test "tika real corpus XLS files" {
     }
 }
 
+@tag("corpus")
 test "tika real corpus encrypted XLS fails Encrypted" {
     provide { std.sys.Host } {
         let data = read_fixture("testEXCEL_protected_passtika.xls")?
@@ -255,6 +259,7 @@ test "tika real corpus encrypted XLS fails Encrypted" {
     }
 }
 
+@tag("corpus")
 test "tika real corpus PPT files including embedded images" {
     provide { std.sys.Host } {
         let files: Vec<str> = [
@@ -276,6 +281,7 @@ test "tika real corpus PPT files including embedded images" {
     }
 }
 
+@tag("corpus")
 test "tika real corpus MSG files" {
     provide { std.sys.Host } {
         let files: Vec<str> = [
@@ -293,6 +299,7 @@ test "tika real corpus MSG files" {
     }
 }
 
+@tag("corpus")
 test "tika generic x-ole-storage auto dispatch" {
     provide { std.sys.Host } {
         let doc_data = read_fixture("test.doc")?
@@ -388,6 +395,7 @@ test "property fuzz new ole2 formats never panic" (seed: u64, mut random: std.Ta
     assert res.is_ok() || res.is_err()
 }
 
+@tag("corpus")
 test "tika real corpus OneNote Publisher Visio PST" {
     provide { std.sys.Host } {
         // OneNote
@@ -464,6 +472,7 @@ test "pst walk_pst_nbt preserves is_internal bit on bid_data" {
     assert nbts[0].bid_data == 0x102u64
 }
 
+@tag("corpus")
 test "recall fixes: PPT master/embedded OLE, DOC EQ/ObjectPool, XLS TXO/dates" {
     let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents"
     let p_large = "/home/antigravity/tika/tika-pipes/tika-pipes-integration-tests/src/test/resources/test-documents/testLargeOLEDoc.doc"

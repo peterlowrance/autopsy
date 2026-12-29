@@ -237,6 +237,7 @@ test "pdf_ext fuzz arbitrary bytes never panic" (seed: u64, mut random: std.Tape
     }
 }
 
+@tag("corpus")
 test "pdf_ext real Tika PDF corpus" {
     let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-pdf-module/src/test/resources/test-documents/"
     let files: Vec<str> = [
@@ -552,6 +553,7 @@ test "pdf_ext synthetic RC4-128 decrypt with empty auto-unlock and explicit pass
     assert out.content.contains("Secret Hello")
 }
 
+@tag("corpus")
 test "pdf_ext real Tika depth corpus (CCITT, AcroForm, XFA, Annots, Attachments, Encrypted)" {
     let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-pdf-module/src/test/resources/test-documents/"
     provide { std.sys.Host } {
@@ -742,6 +744,7 @@ test "aes256_cbc_decrypt matches FIPS-197 Appendix C.3 vector and PKCS#7 unpaddi
     assert std.bytes.eq(enc128.view_of(), ct128_expected)
 }
 
+@tag("corpus")
 test "pdf_ext real pdfminer-six AES-256 R=5 and R=6 fixtures" {
     provide { std.sys.Host } {
         let base = "/home/antigravity/corpora/pdfminer-six/samples/encryption/"
@@ -782,6 +785,7 @@ test "pdf_ext real pdfminer-six AES-256 R=5 and R=6 fixtures" {
     }
 }
 
+@tag("corpus")
 test "pdf_ext BrotliDecode with PNG predictor unit and real fixture" {
     // Unit test: RFC 7932 uncompressed Brotli stream for a 2-row 2x2 RGB image
     // with PNG filter None (0) & Sub (1): [0,10,20,30,40,50,60, 1,10,20,30,5,10,15]
@@ -818,6 +822,7 @@ test "pdf_ext BrotliDecode with PNG predictor unit and real fixture" {
     }
 }
 
+@tag("corpus")
 test "pdf_ext real encrypted_objstm.pdf unpacks ObjStm cleanly" {
     provide { std.sys.Host } {
         let raw = std.sys.Fs.read("/home/antigravity/xberg/crates/xberg-native-pdf/tests/fixtures/encrypted_objstm.pdf")?
@@ -826,6 +831,7 @@ test "pdf_ext real encrypted_objstm.pdf unpacks ObjStm cleanly" {
     }
 }
 
+@tag("corpus")
 test "pdf_ext regression: outlines, wrong Length streams, PDF 2.0 UTF-8 highlight, and 175.pdf" {
     provide { std.sys.Host } {
         // 1. testPDF_Version.9.x.pdf: empty page stream + /Outlines bookmark "Blank Page"

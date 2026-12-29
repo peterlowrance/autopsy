@@ -230,6 +230,7 @@ test "property fuzz arbitrary bytes never panics" (seed: u64, mut random: std.Ta
     assert r4.is_ok() || r4.is_err()
 }
 
+@tag("corpus")
 test "real Tika ODT corpus files" {
     let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-miscoffice-module/src/test/resources/test-documents"
     let opts = autopsy.Options.default()
@@ -251,6 +252,7 @@ test "real Tika ODT corpus files" {
     }
 }
 
+@tag("corpus")
 test "real Tika ODS corpus files" {
     let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-miscoffice-module/src/test/resources/test-documents"
     let opts = autopsy.Options.default()
@@ -265,6 +267,7 @@ test "real Tika ODS corpus files" {
     }
 }
 
+@tag("corpus")
 test "real Tika ODP corpus files" {
     let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-miscoffice-module/src/test/resources/test-documents"
     let opts = autopsy.Options.default()
@@ -279,6 +282,7 @@ test "real Tika ODP corpus files" {
     }
 }
 
+@tag("corpus")
 test "real Tika EPUB corpus files" {
     let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-miscoffice-module/src/test/resources/test-documents"
     let opts = autopsy.Options.default()
@@ -294,6 +298,7 @@ test "real Tika EPUB corpus files" {
     }
 }
 
+@tag("corpus")
 test "recall fixes: ODT nested annotation and ODF styles.xml headers/footers" {
     let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-miscoffice-module/src/test/resources/test-documents"
     let opts = autopsy.Options.default()

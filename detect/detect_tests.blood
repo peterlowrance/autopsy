@@ -180,6 +180,7 @@ fn check_tika_detect(path: str, hint: Option<str>, expected_mime: str) needs { s
     assert d.mime_type == expected_mime
 }
 
+@tag("corpus")
 test "tika corpus detection" {
     provide { std.sys.Host } {
         let base = "/home/antigravity/tika"
@@ -222,6 +223,7 @@ fn check_tika_image(path: str, expected_mime: str, expected_fmt: str) needs { st
     assert doc.images[0].data.len() == data.len()
 }
 
+@tag("corpus")
 test "tika corpus image extraction" {
     provide { std.sys.Host } {
         let base = "/home/antigravity/tika"
@@ -554,6 +556,7 @@ test "detect and extract jp2 jpx j2k and jbig2" {
     assert em4 == "image/jp2"
 }
 
+@tag("corpus")
 test "corpus jp2 j2k and jb2 fixtures" {
     let paths: Vec<str> = [
         "/home/antigravity/xberg/crates/xberg-native-pdf/tests/fixtures/jpx/gh1850_grey_alpha.jp2",
@@ -591,6 +594,7 @@ test "corpus jp2 j2k and jb2 fixtures" {
     }
 }
 
+@tag("corpus")
 test "recall fixes: SVG desc text in content and Page.content" {
     let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-pkg-module/src/test/resources/test-documents"
     let opts = autopsy.Options.default()

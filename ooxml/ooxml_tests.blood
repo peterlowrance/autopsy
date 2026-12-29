@@ -213,6 +213,7 @@ test "corrupted zip returns malformed error" {
     assert (try extract(bad.view_of(), DOCX_MIME, autopsy.Options.default())) is .Err(autopsy.Error.Malformed)
 }
 
+@tag("corpus")
 test "tika real docx corpus" {
     let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/"
     let files = [
@@ -230,6 +231,7 @@ test "tika real docx corpus" {
     }
 }
 
+@tag("corpus")
 test "tika real xlsx corpus" {
     let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/"
     let files = [
@@ -247,6 +249,7 @@ test "tika real xlsx corpus" {
     }
 }
 
+@tag("corpus")
 test "tika real pptx corpus" {
     let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/"
     let files = [
@@ -519,6 +522,7 @@ test "property fuzz new ooxml formats never panic" (seed: u64, mut random: std.T
     assert res.is_ok() || res.is_err()
 }
 
+@tag("corpus")
 test "tika real xlsb vsdx xps and embedded ole corpus" {
     let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/"
 
@@ -605,6 +609,7 @@ test "ooxml_xlsx_backslash_and_renamed_workbook" {
 }
 
 
+@tag("corpus")
 test "recall fixes: PPTX/XLSX comments and SmartArt diagramData" {
     let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents"
     let opts = autopsy.Options.default()
