@@ -1,0 +1,254 @@
+namespace autopsy.ole2
+
+// Legacy Microsoft Visio (.vsd) extractor (CFBF container with VisioDocument stream).
+// Supports v6 (CP1252) and v11+ (UTF-16LE) header/trailer + 4096-byte ring-buffer LZSS decompression.
+
+pub fn extract_vsd(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    let meta = read_ole_metadata(cfb, opts.limits.max_output_bytes)
+    let warnings: Vec<str> = []
+    let max_bytes = opts.limits.max_output_bytes
+
+    let .Some(doc_bytes) = cfb_read_root_stream(cfb, "VisioDocument", opts.limits.max_input_bytes) else {
+        fail autopsy.Error.Malformed
+    }
+    let data = doc_bytes.view_of()
+    if data.len() < 48u64 {
+        fail autopsy.Error.Malformed
+    }
+
+    // Header magic: "Visio (TM) Drawing\r\n" (20 bytes)
+    // Version u16 LE at offset 0x1A (26)
+    let version = (read_u16_le(data, 26u64) ?? 0u16).to_u64()
+    let is_utf16 = version >= 11u64
+
+    // Trailer pointer at offset 0x24 (36): type(4), unknown(4), offset(4), length(4), format(2)
+    let trailer_off = (read_u32_le(data, 44u64) ?? 0u32).to_u64()
+    let trailer_len = (read_u32_le(data, 48u64) ?? 0u32).to_u64()
+    let trailer_fmt = read_u16_le(data, 52u64) ?? 0u16
+
+    let text_parts: Vec<str> = []
+    let seen: Set<str> = Set.new()
+
+    // Try walking trailer -> sub-streams if pointer is in bounds.
+    if trailer_off > 0u64 && trailer_off < data.len() && trailer_len > 0u64 && trailer_len <= data.len() - trailer_off {
+        let raw_trailer = data[trailer_off..(trailer_off + trailer_len)]
+        let trailer = if (trailer_fmt & 0x01u16) != 0u16 {
+            vsd_lzss_decompress(raw_trailer, max_bytes)
+        } else {
+            raw_trailer.to_vec()
+        }
+        walk_vsd_chunks(trailer.view_of(), is_utf16, max_bytes, mut text_parts, mut seen)
+    }
+
+    // Also scan the full VisioDocument stream for uncompressed text chunks (0x87 / 0x8B).
+    walk_vsd_chunks(data, is_utf16, max_bytes, mut text_parts, mut seen)
+
+    // Fallback: if nothing extracted from chunk headers, scan readable UTF-16LE/CP1252 runs.
+    if text_parts.is_empty() {
+        if is_utf16 {
+            scan_vsd_utf16_runs(data, max_bytes, mut text_parts, mut seen)
+        } else {
+            scan_vsd_ascii_runs(data, max_bytes, mut text_parts, mut seen)
+        }
+    }
+
+    let content = std.text.join(text_parts, "\n").trim()
+    let pages: Vec<autopsy.Page> = []
+    if !content.is_empty() {
+        pages.push(autopsy.Page {
+            number: 1u64,
+            content: content.clone(),
+            needs_ocr: false,
+            width: .None,
+            height: .None,
+        })
+    }
+
+    autopsy.ParseOutput {
+        metadata: meta,
+        content: content,
+        pages: pages,
+        images: [],
+        warnings: warnings,
+    }
+}
+
+/// Visio 4096-byte ring-buffer LZSS decompression.
+pub fn vsd_lzss_decompress(src: [u8], max_bytes: u64) -> Vec<u8> {
+    let buf_size: u64 = 4096u64
+    let ring = Vec.filled(buf_size, 0u8)
+    let ring_pos: u64 = 0x0FEEu64
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+
+    while pos < src.len() && out.len() < max_bytes {
+        let flags = src[pos]
+        pos += 1u64
+        for bit in 0..8u64 {
+            if pos >= src.len() || out.len() >= max_bytes {
+                break
+            }
+            let mask = 1u8 << bit.to_u8()
+            if (flags & mask) != 0u8 {
+                // Literal byte
+                let b = src[pos]
+                pos += 1u64
+                out.push_byte(b)
+                ring[ring_pos] = b
+                ring_pos = (ring_pos + 1u64) & 0x0FFFu64
+            } else {
+                if pos + 2u64 > src.len() {
+                    return out.into_vec()
+                }
+                let lo = src[pos].to_u64()
+                let hi = src[pos + 1u64].to_u64()
+                pos += 2u64
+                let offset = lo | ((hi & 0xF0u64) << 4u64)
+                let length = (hi & 0x0Fu64) + 3u64
+                for k in 0..length {
+                    if out.len() >= max_bytes {
+                        break
+                    }
+                    let b = ring[(offset + k) & 0x0FFFu64]
+                    out.push_byte(b)
+                    ring[ring_pos] = b
+                    ring_pos = (ring_pos + 1u64) & 0x0FFFu64
+                }
+            }
+        }
+    }
+    out.into_vec()
+}
+
+priv fn walk_vsd_chunks(
+    data: [u8],
+    is_utf16: bool,
+    max_bytes: u64,
+    mut parts: Vec<str>,
+    mut seen: Set<str>,
+) {
+    let pos: u64 = 0u64
+    let total: u64 = 0u64
+    let steps: u64 = 0u64
+    while pos + 19u64 <= data.len() && total < max_bytes && steps < 200000u64 {
+        steps += 1u64
+        let ctype = read_u32_le(data, pos) ?? 0u32
+        // Text chunks in Visio: 0x87 (Text VIII) or 0x8B (Text XI / UTF-16)
+        if ctype == 0x87u32 || ctype == 0x8Bu32 {
+            let _ix = read_u32_le(data, pos + 4u64) ?? 0u32
+            let _list = read_u32_le(data, pos + 8u64) ?? 0u32
+            let clen = (read_u32_le(data, pos + 12u64) ?? 0u32).to_u64()
+            let _level = read_u16_le(data, pos + 16u64) ?? 0u16
+            let payload_off = pos + 19u64
+            if clen >= 8u64 && clen <= 65536u64 && payload_off + clen <= data.len() {
+                // Skip 8-byte text header inside chunk payload
+                let tstart = payload_off + 8u64
+                let tlen = clen - 8u64
+                let raw = data[tstart..(tstart + tlen)]
+                let s = if ctype == 0x8Bu32 || is_utf16 {
+                    decode_utf16le(raw)
+                } else {
+                    decode_cp1252(raw)
+                }
+                let cleaned = clean_vsd_text(s)
+                if !cleaned.is_empty() && !seen.contains(cleaned) {
+                    let _ = seen.insert(cleaned.clone())
+                    total += cleaned.len() + 1u64
+                    parts.push(cleaned)
+                }
+                pos = payload_off + clen
+                continue
+            }
+        }
+        pos += 1u64
+    }
+}
+
+priv fn clean_vsd_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let printable: u64 = 0u64
+    let count: u64 = 0u64
+    for ch in s.chars() {
+        count += 1u64
+        if ch == 0u32 {
+            break
+        }
+        if ch == 0x0Du32 || ch == 0x0Au32 {
+            out.push_byte(10u8)
+            printable += 1u64
+        } else if ch >= 0x20u32 && ch != 0xFFFDu32 {
+            let _ = out.push_scalar(ch)
+            printable += 1u64
+        }
+    }
+    if count == 0u64 || printable * 10u64 < count * 7u64 {
+        return ""
+    }
+    out.into_str_lossy().trim()
+}
+
+priv fn scan_vsd_utf16_runs(data: [u8], max_bytes: u64, mut parts: Vec<str>, mut seen: Set<str>) {
+    let pos: u64 = 0u64
+    let total: u64 = 0u64
+    while pos + 8u64 <= data.len() && total < max_bytes {
+        let u = read_u16_le(data, pos) ?? 0u16
+        if !((u >= 0x20u16 && u <= 0x7Eu16) || (u >= 0x00A0u16 && u <= 0x024Fu16)) {
+            pos += 2u64
+            continue
+        }
+        let rstart = pos
+        let n: u64 = 0u64
+        let letters: u64 = 0u64
+        while pos + 2u64 <= data.len() && n < 2048u64 {
+            let cu = read_u16_le(data, pos) ?? 0u16
+            if !((cu >= 0x20u16 && cu <= 0x7Eu16) || (cu >= 0x00A0u16 && cu <= 0x024Fu16)) {
+                break
+            }
+            if (cu >= 65u16 && cu <= 90u16) || (cu >= 97u16 && cu <= 122u16) {
+                letters += 1u64
+            }
+            n += 1u64
+            pos += 2u64
+        }
+        if n >= 4u64 && letters >= 3u64 {
+            let s = decode_utf16le(data[rstart..pos]).trim()
+            if s.len() >= 4u64 && !seen.contains(s) {
+                let _ = seen.insert(s.clone())
+                total += s.len() + 1u64
+                parts.push(s)
+            }
+        }
+    }
+}
+
+priv fn scan_vsd_ascii_runs(data: [u8], max_bytes: u64, mut parts: Vec<str>, mut seen: Set<str>) {
+    let pos: u64 = 0u64
+    let total: u64 = 0u64
+    while pos + 4u64 <= data.len() && total < max_bytes {
+        let b = data[pos]
+        if b < 0x20u8 || b > 0x7Eu8 {
+            pos += 1u64
+            continue
+        }
+        let rstart = pos
+        let letters: u64 = 0u64
+        while pos < data.len() && pos - rstart < 2048u64 {
+            let cb = data[pos]
+            if cb < 0x20u8 || cb > 0x7Eu8 {
+                break
+            }
+            if (cb >= 65u8 && cb <= 90u8) || (cb >= 97u8 && cb <= 122u8) {
+                letters += 1u64
+            }
+            pos += 1u64
+        }
+        if pos - rstart >= 5u64 && letters >= 4u64 {
+            let s = decode_cp1252(data[rstart..pos]).trim()
+            if s.len() >= 5u64 && !s.starts_with("Visio (TM)") && !seen.contains(s) {
+                let _ = seen.insert(s.clone())
+                total += s.len() + 1u64
+                parts.push(s)
+            }
+        }
+    }
+}

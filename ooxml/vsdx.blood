@@ -1,0 +1,196 @@
+namespace autopsy.ooxml
+
+// Visio OOXML (.vsdx) extractor.
+
+struct VsdxPageRef {
+    name: str
+    rid: str
+}
+
+priv fn parse_vsdx_pages_index(xml_bytes: [u8]) -> Vec<VsdxPageRef> {
+    let pages: Vec<VsdxPageRef> = []
+    let sc = xml.Scanner.with_options(xml_opts())
+    sc.push(xml_bytes)
+    sc.finish()
+    let cur_name: str = ""
+    let cur_rid: str = ""
+    let in_page = false
+    loop {
+        let step = sc.next() catch { xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => break }
+        match step {
+            .Token { token } => {
+                let buf = sc.buffer()
+                let tag = tok_local(token, buf)
+                match token.kind {
+                    .StartTag => {
+                        if tag == "Page" {
+                            in_page = true
+                            cur_name = attr_by_local(token, buf, "Name") ?? ""
+                            cur_rid = ""
+                        } else if tag == "Rel" && in_page {
+                            if attr_by_local(token, buf, "id") is .Some(rid) {
+                                cur_rid = rid
+                            }
+                        }
+                    }
+                    .EmptyTag => {
+                        if tag == "Rel" && in_page {
+                            if attr_by_local(token, buf, "id") is .Some(rid) {
+                                cur_rid = rid
+                            }
+                        }
+                    }
+                    .EndTag => {
+                        if tag == "Page" && in_page {
+                            in_page = false
+                            if !cur_rid.is_empty() {
+                                pages.push(VsdxPageRef { name: cur_name.clone(), rid: cur_rid.clone() })
+                            }
+                            cur_name = ""
+                            cur_rid = ""
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            .NeedMore => break,
+            .Eof => break,
+        }
+    }
+    pages
+}
+
+priv fn extract_vsdx_page_text(xml_bytes: [u8]) -> str {
+    let sc = xml.Scanner.with_options(xml_opts())
+    sc.push(xml_bytes)
+    sc.finish()
+    let lines: Vec<str> = []
+    let text_depth: u64 = 0u64
+    let cur_text: str = ""
+    loop {
+        let step = sc.next() catch { xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => break }
+        match step {
+            .Token { token } => {
+                let buf = sc.buffer()
+                let tag = tok_local(token, buf)
+                match token.kind {
+                    .StartTag => {
+                        if tag == "Text" {
+                            if text_depth == 0u64 {
+                                cur_text = ""
+                            }
+                            text_depth += 1u64
+                        }
+                    }
+                    .Text | .Cdata => {
+                        if text_depth > 0u64 {
+                            cur_text.push(tok_text_decoded(token, buf))
+                        }
+                    }
+                    .EndTag => {
+                        if tag == "Text" && text_depth > 0u64 {
+                            text_depth -= 1u64
+                            if text_depth == 0u64 {
+                                let tr = cur_text.trim()
+                                if !tr.is_empty() {
+                                    lines.push(tr)
+                                }
+                                cur_text = ""
+                            }
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            .NeedMore => break,
+            .Eof => break,
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn extract_vsdx(
+    archive: zip.Archive,
+    zopts: zip.Options,
+    opts: autopsy.Options,
+    move meta: autopsy.Metadata,
+    move warnings: Vec<str>,
+) -> autopsy.ParseOutput fails { autopsy.Error } {
+    let page_paths: Vec<(str, str)> = []
+
+    if read_entry_opt(archive, "visio/pages/pages.xml", zopts) is .Some(pidx_bytes) {
+        let rels: Map<str, Rel> = match read_entry_opt(archive, "visio/pages/_rels/pages.xml.rels", zopts) {
+            .Some(rb) => parse_rels(rb.view_of()),
+            .None => Map.new(),
+        }
+        let refs = parse_vsdx_pages_index(pidx_bytes.view_of())
+        for pr in refs.view_of() {
+            if rels.lookup(pr.rid) is .Some(rel) {
+                let ppath = resolve_opc_path("visio/pages", rel.target)
+                page_paths.push((pr.name.clone(), ppath))
+            }
+        }
+    }
+
+    if page_paths.is_empty() {
+        for entry in archive.entries() {
+            if entry.path.starts_with("visio/pages/page") && entry.path.ends_with(".xml") {
+                page_paths.push(("", entry.path.clone()))
+            }
+        }
+    }
+    if page_paths.is_empty() {
+        fail autopsy.Error.Malformed
+    }
+
+    let pages: Vec<autopsy.Page> = []
+    let full_parts: Vec<str> = []
+    let page_num: u64 = 1u64
+
+    for (pname, ppath) in page_paths.view_of() {
+        if pages.len() >= opts.limits.max_pages {
+            warnings.push("page limit exceeded; skipping remaining Visio pages")
+            break
+        }
+        let .Some(pbytes) = read_entry_opt(archive, ppath, zopts) else {
+            continue
+        }
+        let txt = extract_vsdx_page_text(pbytes.view_of())
+        let body = if !pname.is_empty() && !txt.is_empty() {
+            "## ${pname}\n\n${txt}"
+        } else if !pname.is_empty() {
+            "## ${pname}"
+        } else {
+            txt
+        }
+        pages.push(autopsy.Page {
+            number: page_num,
+            content: body.clone(),
+            needs_ocr: false,
+            width: .None,
+            height: .None,
+        })
+        if !body.is_empty() {
+            full_parts.push(body)
+        }
+        page_num += 1u64
+    }
+
+    let images: Vec<autopsy.ExtractedImage> = []
+    let seen_media: Set<str> = Set.new()
+    extract_remaining_media(archive, "visio/media/", zopts, opts, mut images, mut warnings, mut seen_media)
+    extract_metafile_texts_in_prefix(archive, "visio/media/", zopts, opts, mut full_parts)
+
+    if meta.page_count is .None {
+        meta.page_count = .Some(pages.len())
+    }
+    let content = truncate_output(std.text.join(full_parts, "\n\n---\n\n"), opts.limits.max_output_bytes, mut warnings)
+
+    autopsy.ParseOutput {
+        metadata: meta,
+        content: content,
+        pages: pages,
+        images: images,
+        warnings: warnings,
+    }
+}

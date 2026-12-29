@@ -48,7 +48,22 @@ pub fn extract_msg(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput {
             },
         }
         if !decomp.is_empty() {
-            extract_rtf_text(decomp.view_of())
+            if extract_html_from_rtf(decomp.view_of()) is .Some(enc_html) {
+                let rendered = try {
+                    autopsy.text.extract(std.bytes.of_str(enc_html).view_of(), "text/html", opts)?.content
+                } catch {
+                    autopsy.Error.EmptyInput
+                    | autopsy.Error.TooLarge
+                    | autopsy.Error.UnsupportedFormat
+                    | autopsy.Error.Malformed
+                    | autopsy.Error.Encrypted
+                    | autopsy.Error.LimitExceeded
+                    | autopsy.Error.Internal => strip_html_tags(enc_html),
+                }
+                rendered.trim()
+            } else {
+                extract_rtf_text(decomp.view_of())
+            }
         } else {
             ""
         }

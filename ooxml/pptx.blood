@@ -305,6 +305,8 @@ pub fn extract_pptx(
     }
 
     extract_remaining_media(archive, "ppt/media/", zopts, opts, mut images, mut warnings, mut seen_media)
+    extract_metafile_texts_in_prefix(archive, "ppt/media/", zopts, opts, mut full_parts)
+    extract_embedded_ole_objects(archive, "ppt/embeddings/", zopts, opts, mut full_parts, mut images, mut warnings)
 
     if meta.page_count is .None {
         meta.page_count = .Some(pages.len())

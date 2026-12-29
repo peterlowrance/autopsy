@@ -342,6 +342,8 @@ pub fn extract_docx(
             full_parts.push(p.content.clone())
         }
     }
+    extract_metafile_texts_in_prefix(archive, "word/media/", zopts, opts, mut full_parts)
+    extract_embedded_ole_objects(archive, "word/embeddings/", zopts, opts, mut full_parts, mut images, mut warnings)
     let content = truncate_output(std.text.join(full_parts, "\n\n---\n\n"), opts.limits.max_output_bytes, mut warnings)
 
     if meta.page_count is .None {

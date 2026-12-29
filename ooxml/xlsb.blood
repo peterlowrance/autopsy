@@ -1,0 +1,318 @@
+namespace autopsy.ooxml
+
+// Excel Binary Workbook (.xlsb / BIFF12) extractor.
+
+struct XlsbSheetRef {
+    name: str
+    rid: str
+}
+
+priv fn biff12_read_rec_id(data: [u8], mut pos: u64) -> Option<u32> {
+    if pos >= data.len() {
+        return .None
+    }
+    let b0 = data[pos]
+    pos += 1u64
+    if (b0 & 0x80u8) == 0u8 {
+        return .Some(b0.to_u32())
+    }
+    if pos >= data.len() {
+        return .None
+    }
+    let b1 = data[pos]
+    pos += 1u64
+    let lo = (b0 & 0x7Fu8).to_u32()
+    let hi = (b1 & 0x7Fu8).to_u32()
+    .Some(lo | (hi << 7u32))
+}
+
+priv fn biff12_read_rec_size(data: [u8], mut pos: u64) -> Option<u64> {
+    let size: u64 = 0u64
+    let shift: u64 = 0u64
+    for _i in 0..4u64 {
+        if pos >= data.len() {
+            return .None
+        }
+        let b = data[pos]
+        pos += 1u64
+        size = size | ((b & 0x7Fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return .Some(size)
+        }
+        shift += 7u64
+    }
+    .Some(size)
+}
+
+priv fn biff12_read_xl_wide_str(payload: [u8], off: u64) -> Option<(str, u64)> {
+    let cch = (oox_u32_le(payload, off) ?? 0u32).to_u64()
+    if off + 4u64 > payload.len() {
+        return .None
+    }
+    let start = off + 4u64
+    if cch > 0x100000u64 || cch > (payload.len() - start) / 2u64 {
+        return .None
+    }
+    let byte_len = cch * 2u64
+    let s = autopsy.ole2.decode_utf16le(payload[start..(start + byte_len)])
+    .Some((s, start + byte_len))
+}
+
+priv fn biff12_parse_workbook_sheets(wb_bytes: [u8]) -> Vec<XlsbSheetRef> {
+    let sheets: Vec<XlsbSheetRef> = []
+    let pos: u64 = 0u64
+    let steps: u64 = 0u64
+    while pos < wb_bytes.len() && steps < 200000u64 {
+        steps += 1u64
+        let .Some(rid_num) = biff12_read_rec_id(wb_bytes, mut pos) else { break }
+        let .Some(rec_size) = biff12_read_rec_size(wb_bytes, mut pos) else { break }
+        if rec_size > wb_bytes.len() - pos { break }
+        if rid_num == 0x009Cu32 && rec_size >= 12u64 { // BrtBundleSh
+            let payload = wb_bytes[pos..(pos + rec_size)]
+            // Standard MS-XLSB: hsState(4) + iTabID(4) + strRelID + strName.
+            // Some writers emit 4 extra leading zero bytes before iTabID (strRelID at offset 12).
+            let parsed_pair: Option<(str, u64)> = if biff12_read_xl_wide_str(payload, 8u64) is .Some((rid8, next8)) {
+                if rid8.starts_with("rId") || rid8.starts_with("RId") {
+                    .Some((rid8, next8))
+                } else if payload.len() >= 16u64 {
+                    if biff12_read_xl_wide_str(payload, 12u64) is .Some((rid12, next12)) {
+                        .Some((rid12, next12))
+                    } else {
+                        .Some((rid8, next8))
+                    }
+                } else {
+                    .Some((rid8, next8))
+                }
+            } else if payload.len() >= 16u64 {
+                biff12_read_xl_wide_str(payload, 12u64)
+            } else {
+                .None
+            }
+            if parsed_pair is .Some((rel_id, next_off)) {
+                let name = if biff12_read_xl_wide_str(payload, next_off) is .Some((n, _)) {
+                    n.trim()
+                } else {
+                    "Sheet"
+                }
+                if !rel_id.is_empty() {
+                    sheets.push(XlsbSheetRef {
+                        name: if name.is_empty() { "Sheet" } else { name },
+                        rid: rel_id,
+                    })
+                }
+            }
+        }
+        pos += rec_size
+    }
+    sheets
+}
+
+priv fn biff12_parse_shared_strings(ss_bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let pos: u64 = 0u64
+    let steps: u64 = 0u64
+    while pos < ss_bytes.len() && steps < 1000000u64 {
+        steps += 1u64
+        let .Some(rec_id) = biff12_read_rec_id(ss_bytes, mut pos) else { break }
+        let .Some(rec_size) = biff12_read_rec_size(ss_bytes, mut pos) else { break }
+        if rec_size > ss_bytes.len() - pos { break }
+        if rec_id == 0x0013u32 && rec_size >= 5u64 { // BrtSSTItem (flags byte + XLWideString)
+            let payload = ss_bytes[pos..(pos + rec_size)]
+            if biff12_read_xl_wide_str(payload, 1u64) is .Some((s, _)) {
+                out.push(s)
+            } else {
+                out.push("")
+            }
+        }
+        pos += rec_size
+    }
+    out
+}
+
+priv fn biff12_set_cell(mut row: Vec<str>, col: u64, val: str) {
+    let safe_col = if col > 16383u64 { 16383u64 } else { col }
+    if row.len() < safe_col {
+        let gap = safe_col - row.len()
+        if gap > 256u64 {
+            // Avoid massive blank-column expansion in malformed sparse rows.
+            row.push(val.clone())
+            return
+        }
+        row.reserve(gap)
+        while row.len() < safe_col {
+            row.push("")
+        }
+    }
+    if safe_col < row.len() {
+        row[safe_col] = val.clone()
+    } else {
+        row.push(val.clone())
+    }
+}
+
+priv fn biff12_fmt_f64(v: f64) -> str {
+    let s = "$v"
+    if s.ends_with(".0") && s.len() > 2u64 {
+        s[0..(s.len() - 2u64)].clone()
+    } else {
+        s
+    }
+}
+
+priv fn biff12_parse_worksheet(ws_bytes: [u8], shared: [str], max_output_bytes: u64) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = []
+    let cur_row: Vec<str> = []
+    let has_row = false
+    let approx_bytes: u64 = 0u64
+
+    let pos: u64 = 0u64
+    let steps: u64 = 0u64
+    while pos < ws_bytes.len() && steps < 2000000u64 {
+        steps += 1u64
+        if max_output_bytes > 0u64 && approx_bytes >= max_output_bytes {
+            break
+        }
+        let .Some(rec_id) = biff12_read_rec_id(ws_bytes, mut pos) else { break }
+        let .Some(rec_size) = biff12_read_rec_size(ws_bytes, mut pos) else { break }
+        if rec_size > ws_bytes.len() - pos { break }
+        let payload = ws_bytes[pos..(pos + rec_size)]
+
+        if rec_id == 0x0000u32 { // BrtRowHdr
+            if has_row && !cur_row.is_empty() {
+                rows.push(cur_row)
+                cur_row = []
+            }
+            has_row = true
+        } else if rec_id == 0x0007u32 && payload.len() >= 12u64 { // BrtCellIsst
+            let col = (oox_u32_le(payload, 0u64) ?? 0u32).to_u64()
+            let idx = (oox_u32_le(payload, 8u64) ?? 0u32).to_u64()
+            let val = if idx < shared.len() { shared[idx].clone() } else { "" }
+            approx_bytes += val.len() + 4u64
+            biff12_set_cell(mut cur_row, col, val)
+            has_row = true
+        } else if rec_id == 0x0006u32 && payload.len() >= 12u64 { // BrtCellSt
+            let col = (oox_u32_le(payload, 0u64) ?? 0u32).to_u64()
+            if biff12_read_xl_wide_str(payload, 8u64) is .Some((val, _)) {
+                approx_bytes += val.len() + 4u64
+                biff12_set_cell(mut cur_row, col, val)
+                has_row = true
+            }
+        } else if rec_id == 0x0002u32 && payload.len() >= 12u64 { // BrtCellRk
+            let col = (oox_u32_le(payload, 0u64) ?? 0u32).to_u64()
+            let rk = oox_u32_le(payload, 8u64) ?? 0u32
+            let val = biff12_fmt_f64(autopsy.ole2.decode_rk(rk))
+            approx_bytes += val.len() + 4u64
+            biff12_set_cell(mut cur_row, col, val)
+            has_row = true
+        } else if rec_id == 0x0005u32 && payload.len() >= 16u64 { // BrtCellReal
+            let col = (oox_u32_le(payload, 0u64) ?? 0u32).to_u64()
+            if oox_f64_le(payload, 8u64) is .Some(num) {
+                let val = biff12_fmt_f64(num)
+                approx_bytes += val.len() + 4u64
+                biff12_set_cell(mut cur_row, col, val)
+                has_row = true
+            }
+        } else if rec_id == 0x0004u32 && payload.len() >= 9u64 { // BrtCellBool
+            let col = (oox_u32_le(payload, 0u64) ?? 0u32).to_u64()
+            let val = if payload[8] != 0u8 { "true" } else { "false" }
+            approx_bytes += 9u64
+            biff12_set_cell(mut cur_row, col, val)
+            has_row = true
+        } else if rec_id == 0x0008u32 && payload.len() >= 12u64 { // BrtFmlaString
+            let col = (oox_u32_le(payload, 0u64) ?? 0u32).to_u64()
+            if biff12_read_xl_wide_str(payload, 8u64) is .Some((val, _)) {
+                approx_bytes += val.len() + 4u64
+                biff12_set_cell(mut cur_row, col, val)
+                has_row = true
+            }
+        } else if rec_id == 0x0009u32 && payload.len() >= 16u64 { // BrtFmlaNum
+            let col = (oox_u32_le(payload, 0u64) ?? 0u32).to_u64()
+            if oox_f64_le(payload, 8u64) is .Some(num) {
+                let val = biff12_fmt_f64(num)
+                approx_bytes += val.len() + 4u64
+                biff12_set_cell(mut cur_row, col, val)
+                has_row = true
+            }
+        }
+        pos += rec_size
+    }
+    if has_row && !cur_row.is_empty() {
+        rows.push(cur_row)
+    }
+    rows
+}
+
+pub fn extract_xlsb(
+    archive: zip.Archive,
+    zopts: zip.Options,
+    opts: autopsy.Options,
+    move meta: autopsy.Metadata,
+    move warnings: Vec<str>,
+) -> autopsy.ParseOutput fails { autopsy.Error } {
+    let wb_bytes = match read_entry_opt(archive, "xl/workbook.bin", zopts) {
+        .Some(b) => b,
+        .None => fail autopsy.Error.Malformed,
+    }
+    let rels: Map<str, Rel> = match read_entry_opt(archive, "xl/_rels/workbook.bin.rels", zopts) {
+        .Some(b) => parse_rels(b.view_of()),
+        .None => Map.new(),
+    }
+    let shared: Vec<str> = match read_entry_opt(archive, "xl/sharedStrings.bin", zopts) {
+        .Some(b) => biff12_parse_shared_strings(b.view_of()),
+        .None => [],
+    }
+    let sheets = biff12_parse_workbook_sheets(wb_bytes.view_of())
+
+    let pages: Vec<autopsy.Page> = []
+    let full_parts: Vec<str> = []
+    let page_num: u64 = 1u64
+
+    for sh in sheets.view_of() {
+        if pages.len() >= opts.limits.max_pages {
+            warnings.push("sheet limit exceeded; skipping remaining worksheets")
+            break
+        }
+        let target_path = match rels.lookup(sh.rid) {
+            .Some(rel) => resolve_opc_path("xl", rel.target),
+            .None => continue,
+        }
+        let .Some(sbytes) = read_entry_opt(archive, target_path, zopts) else {
+            continue
+        }
+        let rows = biff12_parse_worksheet(sbytes.view_of(), shared.view_of(), opts.limits.max_output_bytes)
+        let body: str = "## ${sh.name}\n\n"
+        let md = render_md_table(rows)
+        if !md.is_empty() {
+            body.push(md)
+        }
+        let trimmed = body.trim()
+        pages.push(autopsy.Page {
+            number: page_num,
+            content: trimmed.clone(),
+            needs_ocr: false,
+            width: .None,
+            height: .None,
+        })
+        full_parts.push(trimmed)
+        page_num += 1u64
+    }
+
+    let images: Vec<autopsy.ExtractedImage> = []
+    let seen_media: Set<str> = Set.new()
+    extract_remaining_media(archive, "xl/media/", zopts, opts, mut images, mut warnings, mut seen_media)
+    extract_metafile_texts_in_prefix(archive, "xl/media/", zopts, opts, mut full_parts)
+    extract_embedded_ole_objects(archive, "xl/embeddings/", zopts, opts, mut full_parts, mut images, mut warnings)
+
+    if meta.page_count is .None {
+        meta.page_count = .Some(pages.len())
+    }
+    let content = truncate_output(std.text.join(full_parts, "\n\n"), opts.limits.max_output_bytes, mut warnings)
+
+    autopsy.ParseOutput {
+        metadata: meta,
+        content: content,
+        pages: pages,
+        images: images,
+        warnings: warnings,
+    }
+}

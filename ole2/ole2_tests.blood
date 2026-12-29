@@ -323,3 +323,108 @@ test "strip_html_tags handles unicode case-length changes" {
     assert !c.contains("bad")
     assert c.contains("ok")
 }
+
+test "extract_html_from_rtf handles fromhtml1 htmltag and htmlrtf" {
+    let rtf = "{\\rtf1\\ansi\\fromhtml1{\\*\\htmltag19 <html>}{\\*\\htmltag20 <body>}{\\htmlrtf RTF_ONLY \\htmlrtf0 }{\\*\\htmltag21 <p>}Hello {\\*\\htmltag22 <b>}World{\\*\\htmltag23 </b>}{\\*\\htmltag24 </p></body></html>}}"
+    let html = extract_html_from_rtf(std.bytes.of_str(rtf).view_of())
+    assert html is .Some(_)
+    if html is .Some(h) {
+        assert h.contains("<html>")
+        assert h.contains("Hello")
+        assert h.contains("World")
+        assert !h.contains("RTF_ONLY")
+    }
+    let plain_rtf = "{\\rtf1\\ansi plain text only}"
+    assert extract_html_from_rtf(std.bytes.of_str(plain_rtf).view_of()) is .None
+}
+
+test "onenote synthetic header and RichEditTextUnicode property" {
+    let b = std.bytes.Bytes.new()
+    // MS-ONESTORE GUID header
+    b.push_bytes([
+        0xE4u8, 0x52u8, 0x5Cu8, 0x7Bu8, 0x8Cu8, 0xD8u8, 0xA7u8, 0x4Du8,
+        0xAEu8, 0xB1u8, 0x53u8, 0x78u8, 0xD0u8, 0x29u8, 0x96u8, 0xD3u8,
+    ])
+    b.push_u32_le(0u32)
+    // Property tag 0x1C001C22 + byte length + UTF-16LE "OneNote Hello"
+    let msg = "OneNote Hello"
+    b.push_u32_le(0x1C001C22u32)
+    b.push_u32_le((msg.len() * 2u64).to_u32())
+    for i in 0..msg.len() {
+        b.push_u16_le(msg.byte(i).to_u16())
+    }
+    let out = extract(b.into_vec().view_of(), "application/onenote", make_opts("application/onenote"))?
+    assert out.content.contains("OneNote Hello")
+    assert out.pages.len() == 1u64
+}
+
+test "vsd_lzss_decompress literals and backreference" {
+    // flags = 0x07 (bits 0,1,2 literals 'A','B','C'; bit 3 backreference offset 0x0FEE len 3 -> 'A','B','C')
+    let src: Vec<u8> = [0x07u8, 65u8, 66u8, 67u8, 0xEEu8, 0xF0u8]
+    let dec = vsd_lzss_decompress(src.view_of(), 64u64)
+    assert std.text.from_utf8_lossy(dec.view_of()) == "ABCABC"
+}
+
+test "pst_permute_decode bijection spot check" {
+    let data: Vec<u8> = [0u8, 1u8, 65u8, 255u8]
+    pst_permute_decode(mut data)
+    assert data[0] == 71u8
+    assert data[1] == 241u8
+    assert data[2] == 0u8
+    assert data[3] == 236u8
+}
+
+test "property fuzz new ole2 formats never panic" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let buf = random.bytes(600u64)
+    let mimes: Vec<str> = [
+        "application/onenote",
+        "application/x-mspublisher",
+        "application/vnd.visio",
+        "application/vnd.ms-outlook-pst",
+    ]
+    let m = mimes[random.pick(mimes.len())]
+    let res = try extract(buf.view_of(), m, make_opts(m))
+    assert res.is_ok() || res.is_err()
+}
+
+test "tika real corpus OneNote Publisher Visio PST" {
+    provide { std.sys.Host } {
+        // OneNote
+        for name in ["testOneNote.one", "testOneNote2016.one", "testOneNoteEmbeddedImage.one"] {
+            let data = read_fixture(name)?
+            let out = extract(data.view_of(), "application/onenote", make_opts("application/onenote"))?
+            assert out.pages.len() >= 1u64
+        }
+        let one_img = read_fixture("testOneNoteEmbeddedImage.one")?
+        let one_img_out = extract(one_img.view_of(), "application/onenote", make_opts("application/onenote"))?
+        assert one_img_out.images.len() >= 1u64
+
+        // Publisher
+        let pub_data = read_fixture("testPUBLISHER.pub")?
+        let pub_out = extract(pub_data.view_of(), "application/x-mspublisher", make_opts("application/x-mspublisher"))?
+        assert pub_out.content.len() > 0u64
+
+        // Generic auto-dispatch for Publisher
+        let pub_auto = extract(pub_data.view_of(), "application/x-ole-storage", make_opts("application/x-ole-storage"))?
+        assert pub_auto.content.len() > 0u64
+
+        // Visio .vsd
+        let vsd_data = read_fixture("testVISIO.vsd")?
+        let vsd_out = extract(vsd_data.view_of(), "application/vnd.visio", make_opts("application/vnd.visio"))?
+        assert vsd_out.content.len() > 0u64
+
+        // Generic auto-dispatch for Visio
+        let vsd_auto = extract(vsd_data.view_of(), "application/x-ole-storage", make_opts("application/x-ole-storage"))?
+        assert vsd_auto.content.len() > 0u64
+
+        // Outlook PST
+        let pst_data = read_fixture("testPST.pst")?
+        let pst_out = extract(pst_data.view_of(), "application/vnd.ms-outlook-pst", make_opts("application/vnd.ms-outlook-pst"))?
+        assert pst_out.metadata.page_count is .Some(_)
+
+        let pst2_data = read_fixture("testPST_variousBodyTypes.pst")?
+        let pst2_out = extract(pst2_data.view_of(), "application/vnd.ms-outlook-pst", make_opts("application/vnd.ms-outlook-pst"))?
+        assert pst2_out.metadata.page_count is .Some(_)
+    }
+}
