@@ -81,6 +81,7 @@ pub fn extract_xml(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
     let out = std.bytes.Bytes.with_capacity(capped_init)
     let dec_tmp = std.bytes.Bytes.new()
     let need_space: bool = false
+    let skip_binary_depth: u64 = 0u64
     let failed: bool = false
     loop {
         let step = try {
@@ -98,6 +99,9 @@ pub fn extract_xml(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
                 let raw = scanner.buffer()[token.body_start..token.body_end]
                 match token.kind {
                     .Text => {
+                        if skip_binary_depth > 0u64 {
+                            continue
+                        }
                         let trimmed = trim_ascii_bytes(raw)
                         if !trimmed.is_empty() {
                             if has_byte(trimmed, 38u8) {
@@ -121,6 +125,9 @@ pub fn extract_xml(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
                         }
                     },
                     .Cdata => {
+                        if skip_binary_depth > 0u64 {
+                            continue
+                        }
                         let trimmed = trim_ascii_bytes(raw)
                         if !trimmed.is_empty() {
                             if need_space && out.len() > 0u64 {
@@ -130,7 +137,25 @@ pub fn extract_xml(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
                             need_space = true
                         }
                     },
-                    .StartTag | .EndTag | .EmptyTag => {
+                    .StartTag => {
+                        let local = scanner.buffer()[token.local_start..token.name_end]
+                        if slice_eq_ci(local, "binarydata") {
+                            skip_binary_depth += 1u64
+                        }
+                        if out.len() > 0u64 {
+                            need_space = true
+                        }
+                    },
+                    .EndTag => {
+                        let local = scanner.buffer()[token.local_start..token.name_end]
+                        if skip_binary_depth > 0u64 && slice_eq_ci(local, "binarydata") {
+                            skip_binary_depth -= 1u64
+                        }
+                        if out.len() > 0u64 {
+                            need_space = true
+                        }
+                    },
+                    .EmptyTag => {
                         if out.len() > 0u64 {
                             need_space = true
                         }

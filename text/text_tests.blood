@@ -409,3 +409,134 @@ test "charset markitdown test_mskanji csv real fixture" {
     }
     assert checked == 1u64
 }
+
+test "charset v4 six new encodings declared and auto detected" {
+    // 1. windows-1256 (Arabic)
+    let win1256_ar: Vec<u8> = [227u8, 209u8, 205u8, 200u8, 199u8, 32u8, 200u8, 199u8, 225u8, 218u8, 199u8, 225u8, 227u8, 32u8, 229u8, 208u8, 199u8, 32u8, 228u8, 213u8, 32u8, 218u8, 209u8, 200u8, 237u8, 32u8, 222u8, 213u8, 237u8, 209u8]
+    let (ar_d, ar_dcs) = decode_to_utf8(win1256_ar.view_of(), .Some("cp1256"))
+    assert ar_dcs == .Some("windows-1256")
+    assert ar_d == "مرحبا بالعالم هذا نص عربي قصير"
+    let (ar_a, ar_acs) = decode_to_utf8(win1256_ar.view_of(), .None)
+    assert ar_acs == .Some("windows-1256")
+    assert ar_a == "مرحبا بالعالم هذا نص عربي قصير"
+
+    // 2. windows-1255 (Hebrew)
+    let win1255_he: Vec<u8> = [249u8, 236u8, 229u8, 237u8, 32u8, 242u8, 229u8, 236u8, 237u8, 32u8, 230u8, 228u8, 32u8, 232u8, 247u8, 241u8, 232u8, 32u8, 242u8, 225u8, 248u8, 233u8, 32u8, 247u8, 246u8, 248u8]
+    let (he_d, he_dcs) = decode_to_utf8(win1255_he.view_of(), .Some("cp1255"))
+    assert he_dcs == .Some("windows-1255")
+    assert he_d == "שלום עולם זה טקסט עברי קצר"
+    let (he_a, he_acs) = decode_to_utf8(win1255_he.view_of(), .None)
+    assert he_acs == .Some("windows-1255")
+    assert he_a == "שלום עולם זה טקסט עברי קצר"
+
+    // 3. windows-1253 (Greek)
+    let win1253_el: Vec<u8> = [195u8, 229u8, 233u8, 225u8, 32u8, 243u8, 239u8, 245u8, 32u8, 234u8, 252u8, 243u8, 236u8, 229u8, 32u8, 225u8, 245u8, 244u8, 252u8, 32u8, 229u8, 223u8, 237u8, 225u8, 233u8, 32u8, 229u8, 235u8, 235u8, 231u8, 237u8, 233u8, 234u8, 252u8, 32u8, 234u8, 229u8, 223u8, 236u8, 229u8, 237u8, 239u8]
+    let (el_d, el_dcs) = decode_to_utf8(win1253_el.view_of(), .Some("cp1253"))
+    assert el_dcs == .Some("windows-1253")
+    assert el_d == "Γεια σου κόσμε αυτό είναι ελληνικό κείμενο"
+    let (el_a, el_acs) = decode_to_utf8(win1253_el.view_of(), .None)
+    assert el_acs == .Some("windows-1253")
+    assert el_a == "Γεια σου κόσμε αυτό είναι ελληνικό κείμενο"
+
+    // 4. windows-1254 (Turkish)
+    let win1254_tr: Vec<u8> = [77u8, 101u8, 114u8, 104u8, 97u8, 98u8, 97u8, 32u8, 100u8, 252u8, 110u8, 121u8, 97u8, 44u8, 32u8, 103u8, 252u8, 110u8, 101u8, 254u8, 108u8, 105u8, 32u8, 98u8, 105u8, 114u8, 32u8, 103u8, 252u8, 110u8, 32u8, 118u8, 101u8, 32u8, 84u8, 252u8, 114u8, 107u8, 231u8, 101u8, 32u8, 109u8, 101u8, 116u8, 105u8, 110u8]
+    let (tr_d, tr_dcs) = decode_to_utf8(win1254_tr.view_of(), .Some("iso-8859-9"))
+    assert tr_dcs == .Some("windows-1254")
+    assert tr_d == "Merhaba dünya, güneşli bir gün ve Türkçe metin"
+    let (tr_a, tr_acs) = decode_to_utf8(win1254_tr.view_of(), .None)
+    assert tr_acs == .Some("windows-1254")
+    assert tr_a == "Merhaba dünya, güneşli bir gün ve Türkçe metin"
+
+    // 5. tis-620 (Thai)
+    let tis620_th: Vec<u8> = [202u8, 199u8, 209u8, 202u8, 180u8, 213u8, 170u8, 210u8, 199u8, 226u8, 197u8, 161u8, 32u8, 185u8, 213u8, 232u8, 164u8, 215u8, 205u8, 162u8, 233u8, 205u8, 164u8, 199u8, 210u8, 193u8, 192u8, 210u8, 201u8, 210u8, 228u8, 183u8, 194u8]
+    let (th_d, th_dcs) = decode_to_utf8(tis620_th.view_of(), .Some("windows-874"))
+    assert th_dcs == .Some("tis-620")
+    assert th_d == "สวัสดีชาวโลก นี่คือข้อความภาษาไทย"
+    let (th_a, th_acs) = decode_to_utf8(tis620_th.view_of(), .None)
+    assert th_acs == .Some("tis-620")
+    assert th_a == "สวัสดีชาวโลก นี่คือข้อความภาษาไทย"
+
+    // 6. iso-2022-jp (Japanese 7-bit stateful ESC sequences)
+    let iso2022jp: Vec<u8> = [27u8, 36u8, 66u8, 36u8, 51u8, 36u8, 115u8, 36u8, 75u8, 36u8, 65u8, 36u8, 79u8, 64u8, 36u8, 51u8, 38u8, 27u8, 40u8, 66u8]
+    let (jp_d, jp_dcs) = decode_to_utf8(iso2022jp.view_of(), .Some("iso-2022-jp"))
+    assert jp_dcs == .Some("iso-2022-jp")
+    assert jp_d == "こんにちは世界"
+    let (jp_a, jp_acs) = decode_to_utf8(iso2022jp.view_of(), .None)
+    assert jp_acs == .Some("iso-2022-jp")
+    assert jp_a == "こんにちは世界"
+    let (jp_leg, jp_lcs) = decode_to_utf8_if_legacy(iso2022jp.view_of(), .None)
+    assert jp_lcs == .Some("iso-2022-jp")
+    assert jp_leg.is_some()
+}
+
+test "charset v4 short text bigram disambiguation" {
+    // Short Win-1251 vs KOI8-R (17 bytes each)
+    let win1251_short: Vec<u8> = [207u8, 240u8, 232u8, 226u8, 229u8, 242u8, 44u8, 32u8, 234u8, 224u8, 234u8, 32u8, 228u8, 229u8, 235u8, 224u8, 63u8]
+    let (w_out, w_cs) = decode_to_utf8(win1251_short.view_of(), .None)
+    assert w_cs == .Some("windows-1251")
+    assert w_out == "Привет, как дела?"
+
+    let koi8r_short: Vec<u8> = [240u8, 210u8, 201u8, 215u8, 197u8, 212u8, 44u8, 32u8, 203u8, 193u8, 203u8, 32u8, 196u8, 197u8, 204u8, 193u8, 63u8]
+    let (k_out, k_cs) = decode_to_utf8(koi8r_short.view_of(), .None)
+    assert k_cs == .Some("koi8-r")
+    assert k_out == "Привет, как дела?"
+
+    // Short ISO-8859-2 (Polish & Czech)
+    let iso8859_2_pl: Vec<u8> = [90u8, 97u8, 191u8, 243u8, 179u8, 230u8, 32u8, 103u8, 234u8, 182u8, 108u8, 177u8, 32u8, 106u8, 97u8, 188u8, 241u8, 32u8, 119u8, 32u8, 163u8, 111u8, 100u8, 122u8, 105u8]
+    let (pl_out, pl_cs) = decode_to_utf8(iso8859_2_pl.view_of(), .None)
+    assert pl_cs == .Some("iso-8859-2")
+    assert pl_out == "Zażółć gęślą jaźń w Łodzi"
+
+    let iso8859_2_cs: Vec<u8> = [80u8, 248u8, 237u8, 108u8, 105u8, 185u8, 32u8, 190u8, 108u8, 117u8, 187u8, 111u8, 117u8, 232u8, 107u8, 253u8, 32u8, 107u8, 249u8, 242u8, 32u8, 250u8, 112u8, 236u8, 108u8]
+    let (cs_out, cs_cs) = decode_to_utf8(iso8859_2_cs.view_of(), .None)
+    assert cs_cs == .Some("iso-8859-2")
+    assert cs_out == "Příliš žluťoučký kůň úpěl"
+
+    // ISO-2022-JP Roman (ESC ( J: 0x5C -> ¥) and Half-width Katakana (ESC ( I)
+    let iso_roman_kana: Vec<u8> = [27u8, 40u8, 74u8, 92u8, 49u8, 48u8, 48u8, 27u8, 40u8, 73u8, 33u8, 34u8, 35u8, 27u8, 40u8, 66u8]
+    let (rk_out, rk_cs) = decode_to_utf8(iso_roman_kana.view_of(), .None)
+    assert rk_cs == .Some("iso-2022-jp")
+    assert rk_out == "¥100｡｢｣"
+}
+
+test "text recall regressions big preamble xml binary rtf rquote eml html" {
+    let checked: u64 = 0u64
+    provide { std.sys.Host } {
+        let opts = autopsy.Options.default()
+
+        // 1. big-preamble.html (charset=windows-1251 at byte offset 4970)
+        if read_tika_or_skip("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-html-module/src/test/resources/test-documents/big-preamble.html") is .Some(b) {
+            let out = extract(b.view_of(), "text/html", opts)?
+            assert out.metadata.get_extra("charset") == .Some("windows-1251")
+            assert !out.content.contains("\u{FFFD}")
+            assert out.content.contains("блокнот") || out.content.contains("Блокнот")
+            assert out.content.contains("недвижимость") || out.content.contains("Недвижимость")
+            assert out.content.contains("Москвы") || out.content.contains("москвы")
+            checked += 1u64
+        }
+
+        // 2. testWORD_2006ml.xml (skip <pkg:binaryData> base64 bloat)
+        if read_tika_or_skip("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testWORD_2006ml.xml") is .Some(b) {
+            let out = extract(b.view_of(), "application/xml", opts)?
+            assert out.content.len() < 20000u64
+            checked += 1u64
+        }
+
+        // 3. testRTF.rtf (\rquote handling preserves "indexation")
+        if read_tika_or_skip("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testRTF.rtf") is .Some(b) {
+            let out = extract(b.view_of(), "application/rtf", opts)?
+            assert out.content.contains("indexation")
+            checked += 1u64
+        }
+
+        // 4. testRFC822_multipart_attachments.eml (HTML body preserved alongside plain text)
+        if read_tika_or_skip("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-mail-module/src/test/resources/test-documents/testRFC822_multipart_attachments.eml") is .Some(b) {
+            let out = extract(b.view_of(), "message/rfc822", opts)?
+            assert out.content.contains("This is the html body of the main msg")
+            checked += 1u64
+        }
+    }
+    assert checked == 4u64
+}
+
+
