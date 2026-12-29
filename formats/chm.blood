@@ -368,12 +368,14 @@ fn lzx_decompress(src: [u8], window_size: u64, max_out: u64) -> Vec<u8> {
                 bs.byte_pos += 1u64
             }
         } else if btype == 1u32 || btype == 2u32 {
-            if btype == 2u32 {
+            let aligned_tree = if btype == 2u32 {
                 for i in 0..8 {
                     aligned_lens[i] = lzx_read(mut bs, 3u64).to_u8()
                 }
+                lzx_build_tree(aligned_lens)
+            } else {
+                LzxTree { lens: [], codes: [], max_len: 0u64, table: [] }
             }
-            let aligned_tree = lzx_build_tree(aligned_lens)
             if !lzx_read_lengths(mut bs, mut main_lens, 0u64, 256u64) {
                 break
             }

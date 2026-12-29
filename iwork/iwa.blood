@@ -115,9 +115,9 @@ pub fn decode_iwa_stream(data: [u8], max_out: u64) -> Vec<u8> fails { autopsy.Er
 }
 
 priv fn decode_iwa_stream_budgeted(data: [u8], mut budget: IwaBudget) -> Vec<u8> fails { autopsy.Error } {
-    let out: Vec<u8> = []
-    let pos: u64 = 0u64
     let n = data.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let pos: u64 = 0u64
     while n - pos >= 4u64 {
         let chunk_type = data[pos]
         let b1 = data[pos + 1u64].to_u64()
@@ -139,14 +139,10 @@ priv fn decode_iwa_stream_budgeted(data: [u8], mut budget: IwaBudget) -> Vec<u8>
             let decoded = snappy.decompress(payload, remaining) catch {
                 e => fail autopsy.Error.Malformed,
             }
-            for byte in decoded.view_of() {
-                out.push(byte)
-            }
+            out.push_bytes(decoded.view_of())
         } else if chunk_type == 1u8 {
             budget.reserve(chunk_len)?
-            for byte in payload {
-                out.push(byte)
-            }
+            out.push_bytes(payload)
         } else {
             fail autopsy.Error.Malformed
         }
@@ -155,7 +151,7 @@ priv fn decode_iwa_stream_budgeted(data: [u8], mut budget: IwaBudget) -> Vec<u8>
     if pos != n {
         fail autopsy.Error.Malformed
     }
-    out
+    out.into_vec()
 }
 
 priv fn read_varint(data: [u8], pos: u64) -> Option<(u64, u64)> {
@@ -1077,7 +1073,6 @@ priv fn fill_tile_rows(
                 parsed.push(.Some(raw_off.to_u64() * scale))
             }
         }
-        let row_vec = rows[abs_row].clone()
         for c in 0u64..cols {
             let .Some(start) = parsed[c] else { continue }
             let end = stor.len()
@@ -1091,13 +1086,12 @@ priv fn fill_tile_rows(
             }
             if start <= end && end <= stor.len() {
                 if decode_cell(stor[start..end], strings, rich) is .Some(val) {
-                    if c < row_vec.len() {
-                        row_vec[c] = val
+                    if c < rows[abs_row].len() {
+                        rows[abs_row][c] = val
                     }
                 }
             }
         }
-        rows[abs_row] = row_vec
     }
 }
 
