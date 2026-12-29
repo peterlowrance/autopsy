@@ -1,0 +1,1193 @@
+namespace autopsy.pdf_ext
+
+/// Standard 32-byte PDF password padding string (ISO 32000-1 §7.6.3.3).
+priv fn pdf_password_padding() -> [u8; 32] {
+    [
+        0x28u8, 0xBFu8, 0x4Eu8, 0x5Eu8, 0x4Eu8, 0x75u8, 0x8Au8, 0x41u8,
+        0x64u8, 0x00u8, 0x4Eu8, 0x56u8, 0xFFu8, 0xFAu8, 0x01u8, 0x08u8,
+        0x2Eu8, 0x2Eu8, 0x00u8, 0xB6u8, 0xD0u8, 0x68u8, 0x3Eu8, 0x80u8,
+        0x2Fu8, 0x0Cu8, 0xA9u8, 0xFEu8, 0x64u8, 0x53u8, 0x69u8, 0x7Au8,
+    ]
+}
+
+/// Pure-Blood RC4 (KSA + PRGA).
+pub fn rc4_crypt(key: [u8], input: [u8]) -> Vec<u8> {
+    if key.is_empty() {
+        return input.to_vec()
+    }
+    let s: [u8; 256] = [0u8; 256]
+    for i in 0u64..256u64 {
+        s[i] = i.to_u8()
+    }
+    let j: u64 = 0u64
+    let klen = key.len()
+    for i in 0u64..256u64 {
+        j = (j + s[i].to_u64() + key[i % klen].to_u64()) & 0xFFu64
+        let tmp = s[i]
+        s[i] = s[j]
+        s[j] = tmp
+    }
+    let out: Vec<u8> = Vec.with_capacity(input.len())
+    let ii: u64 = 0u64
+    let jj: u64 = 0u64
+    for idx in 0u64..input.len() {
+        ii = (ii + 1u64) & 0xFFu64
+        jj = (jj + s[ii].to_u64()) & 0xFFu64
+        let tmp = s[ii]
+        s[ii] = s[jj]
+        s[jj] = tmp
+        let k = s[(s[ii].to_u64() + s[jj].to_u64()) & 0xFFu64]
+        out.push(input[idx] ^ k)
+    }
+    out
+}
+
+/// FIPS 197 AES S-box (256 bytes, used for AES-128 key expansion).
+priv fn aes_sbox(i: u8) -> u8 {
+    let t: [u8; 256] = [
+        0x63u8,0x7cu8,0x77u8,0x7bu8,0xf2u8,0x6bu8,0x6fu8,0xc5u8,0x30u8,0x01u8,0x67u8,0x2bu8,0xfeu8,0xd7u8,0xabu8,0x76u8,
+        0xcau8,0x82u8,0xc9u8,0x7du8,0xfau8,0x59u8,0x47u8,0xf0u8,0xadu8,0xd4u8,0xa2u8,0xafu8,0x9cu8,0xa4u8,0x72u8,0xc0u8,
+        0xb7u8,0xfdu8,0x93u8,0x26u8,0x36u8,0x3fu8,0xf7u8,0xccu8,0x34u8,0xa5u8,0xe5u8,0xf1u8,0x71u8,0xd8u8,0x31u8,0x15u8,
+        0x04u8,0xc7u8,0x23u8,0xc3u8,0x18u8,0x96u8,0x05u8,0x9au8,0x07u8,0x12u8,0x80u8,0xe2u8,0xebu8,0x27u8,0xb2u8,0x75u8,
+        0x09u8,0x83u8,0x2cu8,0x1au8,0x1bu8,0x6eu8,0x5au8,0xa0u8,0x52u8,0x3bu8,0xd6u8,0xb3u8,0x29u8,0xe3u8,0x2fu8,0x84u8,
+        0x53u8,0xd1u8,0x00u8,0xedu8,0x20u8,0xfcu8,0xb1u8,0x5bu8,0x6au8,0xcbu8,0xbeu8,0x39u8,0x4au8,0x4cu8,0x58u8,0xcfu8,
+        0xd0u8,0xefu8,0xaau8,0xfbu8,0x43u8,0x4du8,0x33u8,0x85u8,0x45u8,0xf9u8,0x02u8,0x7fu8,0x50u8,0x3cu8,0x9fu8,0xa8u8,
+        0x51u8,0xa3u8,0x40u8,0x8fu8,0x92u8,0x9du8,0x38u8,0xf5u8,0xbcu8,0xb6u8,0xdau8,0x21u8,0x10u8,0xffu8,0xf3u8,0xd2u8,
+        0xcdu8,0x0cu8,0x13u8,0xecu8,0x5fu8,0x97u8,0x44u8,0x17u8,0xc4u8,0xa7u8,0x7eu8,0x3du8,0x64u8,0x5du8,0x19u8,0x73u8,
+        0x60u8,0x81u8,0x4fu8,0xdcu8,0x22u8,0x2au8,0x90u8,0x88u8,0x46u8,0xeeu8,0xb8u8,0x14u8,0xdeu8,0x5eu8,0x0bu8,0xdbu8,
+        0xe0u8,0x32u8,0x3au8,0x0au8,0x49u8,0x06u8,0x24u8,0x5cu8,0xc2u8,0xd3u8,0xacu8,0x62u8,0x91u8,0x95u8,0xe4u8,0x79u8,
+        0xe7u8,0xc8u8,0x37u8,0x6du8,0x8du8,0xd5u8,0x4eu8,0xa9u8,0x6cu8,0x56u8,0xf4u8,0xeau8,0x65u8,0x7au8,0xaeu8,0x08u8,
+        0xbau8,0x78u8,0x25u8,0x2eu8,0x1cu8,0xa6u8,0xb4u8,0xc6u8,0xe8u8,0xddu8,0x74u8,0x1fu8,0x4bu8,0xbdu8,0x8bu8,0x8au8,
+        0x70u8,0x3eu8,0xb5u8,0x66u8,0x48u8,0x03u8,0xf6u8,0x0eu8,0x61u8,0x35u8,0x57u8,0xb9u8,0x86u8,0xc1u8,0x1du8,0x9eu8,
+        0xe1u8,0xf8u8,0x98u8,0x11u8,0x69u8,0xd9u8,0x8eu8,0x94u8,0x9bu8,0x1eu8,0x87u8,0xe9u8,0xceu8,0x55u8,0x28u8,0xdfu8,
+        0x8cu8,0xa1u8,0x89u8,0x0du8,0xbfu8,0xe6u8,0x42u8,0x68u8,0x41u8,0x99u8,0x2du8,0x0fu8,0xb0u8,0x54u8,0xbbu8,0x16u8,
+    ]
+    t[i.to_u64()]
+}
+
+/// FIPS 197 AES inverse S-box (256 bytes, used for AES-128 decryption).
+priv fn aes_inv_sbox(i: u8) -> u8 {
+    let t: [u8; 256] = [
+        0x52u8,0x09u8,0x6au8,0xd5u8,0x30u8,0x36u8,0xa5u8,0x38u8,0xbfu8,0x40u8,0xa3u8,0x9eu8,0x81u8,0xf3u8,0xd7u8,0xfbu8,
+        0x7cu8,0xe3u8,0x39u8,0x82u8,0x9bu8,0x2fu8,0xffu8,0x87u8,0x34u8,0x8eu8,0x43u8,0x44u8,0xc4u8,0xdeu8,0xe9u8,0xcbu8,
+        0x54u8,0x7bu8,0x94u8,0x32u8,0xa6u8,0xc2u8,0x23u8,0x3du8,0xeeu8,0x4cu8,0x95u8,0x0bu8,0x42u8,0xfau8,0xc3u8,0x4eu8,
+        0x08u8,0x2eu8,0xa1u8,0x66u8,0x28u8,0xd9u8,0x24u8,0xb2u8,0x76u8,0x5bu8,0xa2u8,0x49u8,0x6du8,0x8bu8,0xd1u8,0x25u8,
+        0x72u8,0xf8u8,0xf6u8,0x64u8,0x86u8,0x68u8,0x98u8,0x16u8,0xd4u8,0xa4u8,0x5cu8,0xccu8,0x5du8,0x65u8,0xb6u8,0x92u8,
+        0x6cu8,0x70u8,0x48u8,0x50u8,0xfdu8,0xedu8,0xb9u8,0xdau8,0x5eu8,0x15u8,0x46u8,0x57u8,0xa7u8,0x8du8,0x9du8,0x84u8,
+        0x90u8,0xd8u8,0xabu8,0x00u8,0x8cu8,0xbcu8,0xd3u8,0x0au8,0xf7u8,0xe4u8,0x58u8,0x05u8,0xb8u8,0xb3u8,0x45u8,0x06u8,
+        0xd0u8,0x2cu8,0x1eu8,0x8fu8,0xcau8,0x3fu8,0x0fu8,0x02u8,0xc1u8,0xafu8,0xbdu8,0x03u8,0x01u8,0x13u8,0x8au8,0x6bu8,
+        0x3au8,0x91u8,0x11u8,0x41u8,0x4fu8,0x67u8,0xdcu8,0xeau8,0x97u8,0xf2u8,0xcfu8,0xceu8,0xf0u8,0xb4u8,0xe6u8,0x73u8,
+        0x96u8,0xacu8,0x74u8,0x22u8,0xe7u8,0xadu8,0x35u8,0x85u8,0xe2u8,0xf9u8,0x37u8,0xe8u8,0x1cu8,0x75u8,0xdfu8,0x6eu8,
+        0x47u8,0xf1u8,0x1au8,0x71u8,0x1du8,0x29u8,0xc5u8,0x89u8,0x6fu8,0xb7u8,0x62u8,0x0eu8,0xaau8,0x18u8,0xbeu8,0x1bu8,
+        0xfcu8,0x56u8,0x3eu8,0x4bu8,0xc6u8,0xd2u8,0x79u8,0x20u8,0x9au8,0xdbu8,0xc0u8,0xfeu8,0x78u8,0xcdu8,0x5au8,0xf4u8,
+        0x1fu8,0xddu8,0xa8u8,0x33u8,0x88u8,0x07u8,0xc7u8,0x31u8,0xb1u8,0x12u8,0x10u8,0x59u8,0x27u8,0x80u8,0xecu8,0x5fu8,
+        0x60u8,0x51u8,0x7fu8,0xa9u8,0x19u8,0xb5u8,0x4au8,0x0du8,0x2du8,0xe5u8,0x7au8,0x9fu8,0x93u8,0xc9u8,0x9cu8,0xefu8,
+        0xa0u8,0xe0u8,0x3bu8,0x4du8,0xaeu8,0x2au8,0xf5u8,0xb0u8,0xc8u8,0xebu8,0xbbu8,0x3cu8,0x83u8,0x53u8,0x99u8,0x61u8,
+        0x17u8,0x2bu8,0x04u8,0x7eu8,0xbau8,0x77u8,0xd6u8,0x26u8,0xe1u8,0x69u8,0x14u8,0x63u8,0x55u8,0x21u8,0x0cu8,0x7du8,
+    ]
+    t[i.to_u64()]
+}
+
+priv fn gf_mul(a: u8, b: u8) -> u8 {
+    let p: u8 = 0u8
+    let aa = a
+    let bb = b
+    for _ in 0u64..8u64 {
+        if (bb & 1u8) != 0u8 { p = p ^ aa }
+        let hi = aa & 0x80u8
+        aa = aa << 1u8
+        if hi != 0u8 { aa = aa ^ 0x1Bu8 }
+        bb = bb >> 1u8
+    }
+    p
+}
+
+priv fn aes128_expand_key(key: [u8]) -> [u8; 176] {
+    let rk: [u8; 176] = [0u8; 176]
+    let rcon: [u8; 10] = [0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x20u8, 0x40u8, 0x80u8, 0x1Bu8, 0x36u8]
+    for i in 0u64..16u64 {
+        rk[i] = if i < key.len() { key[i] } else { 0u8 }
+    }
+    for i in 4u64..44u64 {
+        let base = i * 4u64
+        let t0 = rk[base - 4u64]
+        let t1 = rk[base - 3u64]
+        let t2 = rk[base - 2u64]
+        let t3 = rk[base - 1u64]
+        if (i % 4u64) == 0u64 {
+            let tmp = t0
+            t0 = aes_sbox(t1) ^ rcon[i / 4u64 - 1u64]
+            t1 = aes_sbox(t2)
+            t2 = aes_sbox(t3)
+            t3 = aes_sbox(tmp)
+        }
+        rk[base] = rk[base - 16u64] ^ t0
+        rk[base + 1u64] = rk[base - 15u64] ^ t1
+        rk[base + 2u64] = rk[base - 14u64] ^ t2
+        rk[base + 3u64] = rk[base - 13u64] ^ t3
+    }
+    rk
+}
+
+priv fn aes128_decrypt_block(rk: [u8; 176], block: [u8]) -> [u8; 16] {
+    let st: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        st[i] = block[i] ^ rk[160u64 + i]
+    }
+    let round: u64 = 9u64
+    loop {
+        // InvShiftRows (column-major layout: st[row + 4*col])
+        let tmp = st[13]
+        st[13] = st[9]; st[9] = st[5]; st[5] = st[1]; st[1] = tmp
+        let tmp2 = st[2]
+        st[2] = st[10]; st[10] = tmp2
+        let tmp3 = st[6]
+        st[6] = st[14]; st[14] = tmp3
+        let tmp4 = st[3]
+        st[3] = st[7]; st[7] = st[11]; st[11] = st[15]; st[15] = tmp4
+
+        // InvSubBytes
+        for i in 0u64..16u64 { st[i] = aes_inv_sbox(st[i]) }
+
+        // AddRoundKey
+        let rbase = round * 16u64
+        for i in 0u64..16u64 { st[i] = st[i] ^ rk[rbase + i] }
+
+        if round == 0u64 { break }
+
+        // InvMixColumns
+        for c in 0u64..4u64 {
+            let b = c * 4u64
+            let s0 = st[b]; let s1 = st[b + 1u64]; let s2 = st[b + 2u64]; let s3 = st[b + 3u64]
+            st[b] = gf_mul(s0, 14u8) ^ gf_mul(s1, 11u8) ^ gf_mul(s2, 13u8) ^ gf_mul(s3, 9u8)
+            st[b + 1u64] = gf_mul(s0, 9u8) ^ gf_mul(s1, 14u8) ^ gf_mul(s2, 11u8) ^ gf_mul(s3, 13u8)
+            st[b + 2u64] = gf_mul(s0, 13u8) ^ gf_mul(s1, 9u8) ^ gf_mul(s2, 14u8) ^ gf_mul(s3, 11u8)
+            st[b + 3u64] = gf_mul(s0, 11u8) ^ gf_mul(s1, 13u8) ^ gf_mul(s2, 9u8) ^ gf_mul(s3, 14u8)
+        }
+        round -= 1u64
+    }
+    st
+}
+
+/// Pure-Blood AES-128-CBC decryption with 16-byte leading IV and PKCS#7 unpadding.
+pub fn aes128_cbc_decrypt(key: [u8], input: [u8]) -> Option<Vec<u8>> {
+    if input.len() < 16u64 {
+        return .None
+    }
+    if input.len() == 16u64 {
+        return .Some([])
+    }
+    let body_len = input.len() - 16u64
+    if body_len % 16u64 != 0u64 {
+        return .None
+    }
+    let rk = aes128_expand_key(key)
+    let out: Vec<u8> = Vec.with_capacity(body_len)
+    let nblocks = body_len / 16u64
+    for b in 0u64..nblocks {
+        let off = 16u64 + b * 16u64
+        let dec = aes128_decrypt_block(rk, input[off..off + 16u64])
+        let prev_off = b * 16u64
+        for i in 0u64..16u64 {
+            out.push(dec[i] ^ input[prev_off + i])
+        }
+    }
+    // PKCS#7 unpadding
+    if out.is_empty() { return .Some(out) }
+    let pad = out[out.len() - 1u64].to_u64()
+    if pad == 0u64 || pad > 16u64 || pad > out.len() {
+        return .Some(out)
+    }
+    let valid_pad = for i in 0u64..pad {
+        if out[out.len() - 1u64 - i].to_u64() != pad {
+            break false
+        }
+    } else {
+        true
+    }
+    if valid_pad {
+        return .Some(out.view_of()[0u64..out.len() - pad].to_vec())
+    }
+    .Some(out)
+}
+
+/// Parsed PDF Standard Security Handler parameters.
+@derive(Eq, Show)
+pub struct EncryptInfo {
+    pub v: i64
+    pub r: i64
+    pub key_len: u64
+    pub p: i32
+    pub o: Vec<u8>
+    pub u: Vec<u8>
+    pub id0: Vec<u8>
+    pub encrypt_metadata: bool
+    pub is_aes_stm: bool
+    pub is_aes_str: bool
+    pub encrypt_obj_num: Option<u32>
+    pub root_ref: Option<(u32, u16)>
+    pub info_ref: Option<(u32, u16)>
+}
+
+/// Pad or truncate a password to 32 bytes per PDF spec.
+priv fn pad_password(pw: [u8]) -> [u8; 32] {
+    let pad = pdf_password_padding()
+    let out: [u8; 32] = [0u8; 32]
+    let n = std.num.min<u64>(pw.len(), 32u64)
+    for i in 0u64..n { out[i] = pw[i] }
+    for i in n..32u64 { out[i] = pad[i - n] }
+    out
+}
+
+/// ISO 32000-1 Algorithm 2: Compute the file encryption key.
+priv fn compute_file_key(info: EncryptInfo, password: [u8]) -> Vec<u8> {
+    let padded = pad_password(password)
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(padded)
+    let o_len = std.num.min<u64>(info.o.len(), 32u64)
+    buf.push_bytes(info.o.view_of()[0u64..o_len])
+    buf.push_u32_le(bitcast_i32_u32(info.p))
+    buf.push_bytes(info.id0.view_of())
+    if info.r >= 4i64 && !info.encrypt_metadata {
+        buf.push_bytes([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])
+    }
+    let digest = std.crypto.md5(buf.view_of())
+    let klen = std.num.min<u64>(info.key_len, 16u64)
+    if info.r >= 3i64 {
+        let cur: [u8; 16] = digest
+        for _ in 0u64..50u64 {
+            cur = std.crypto.md5(cur[0u64..klen])
+        }
+        return cur[0u64..klen].to_vec()
+    }
+    digest[0u64..klen].to_vec()
+}
+
+priv fn bitcast_i32_u32(v: i32) -> u32 {
+    v.to_u32()
+}
+
+/// ISO 32000-1 Algorithm 3: Recover user password from owner password.
+priv fn compute_owner_user_pw(info: EncryptInfo, owner_pw: [u8]) -> Vec<u8> {
+    let padded = pad_password(owner_pw)
+    let digest = std.crypto.md5(padded)
+    let klen = std.num.min<u64>(info.key_len, 16u64)
+    let key: [u8; 16] = digest
+    if info.r >= 3i64 {
+        for _ in 0u64..50u64 {
+            key = std.crypto.md5(key[0u64..klen])
+        }
+    }
+    if info.r == 2i64 {
+        return rc4_crypt(key[0u64..klen], info.o.view_of())
+    }
+    let cur = info.o.view_of().to_vec()
+    let step: u8 = 19u8
+    loop {
+        let tkey: [u8; 16] = [0u8; 16]
+        for i in 0u64..klen { tkey[i] = key[i] ^ step }
+        cur = rc4_crypt(tkey[0u64..klen], cur.view_of())
+        if step == 0u8 { break }
+        step -= 1u8
+    }
+    cur
+}
+
+/// ISO 32000-1 Algorithm 4 & 5: Verify whether `user_pw` matches `/U`.
+priv fn verify_user_password(info: EncryptInfo, user_pw: [u8]) -> Option<Vec<u8>> {
+    let fkey = compute_file_key(info, user_pw)
+    if info.r == 2i64 {
+        let pad = pdf_password_padding()
+        let u_calc = rc4_crypt(fkey.view_of(), pad)
+        if info.u.len() >= 32u64 && std.bytes.eq(u_calc.view_of()[0u64..32u64], info.u.view_of()[0u64..32u64]) {
+            return .Some(fkey)
+        }
+        return .None
+    }
+    // R >= 3
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(pdf_password_padding())
+    buf.push_bytes(info.id0.view_of())
+    let cur = std.crypto.md5(buf.view_of()).to_vec()
+    cur = rc4_crypt(fkey.view_of(), cur.view_of())
+    for step in 1u8..=19u8 {
+        let tkey = fkey.view_of().to_vec()
+        for i in 0u64..tkey.len() { tkey[i] = tkey[i] ^ step }
+        cur = rc4_crypt(tkey.view_of(), cur.view_of())
+    }
+    if info.u.len() >= 16u64 && std.bytes.eq(cur.view_of()[0u64..16u64], info.u.view_of()[0u64..16u64]) {
+        return .Some(fkey)
+    }
+    .None
+}
+
+/// Authenticate empty password first (auto-unlock!), then explicit `password` (user & owner).
+pub fn authenticate_pdf(info: EncryptInfo, password: Option<str>) -> Option<Vec<u8>> {
+    // 1. Auto-unlock empty user password (owner-only restrictions).
+    if verify_user_password(info, []) is .Some(fk) {
+        return .Some(fk)
+    }
+    // 2. Try explicit user or owner password if provided.
+    let .Some(pw_str) = password else { return .None }
+    let pw = std.bytes.of_str(pw_str)
+    if verify_user_password(info, pw.view_of()) is .Some(fk) {
+        return .Some(fk)
+    }
+    // Try as owner password -> recover padded user password -> verify.
+    let recovered = compute_owner_user_pw(info, pw.view_of())
+    verify_user_password(info, recovered.view_of())
+}
+
+/// ISO 32000-1 Algorithm 1: Compute per-object key.
+pub fn object_key(file_key: [u8], obj_num: u32, gen_num: u16, is_aes: bool) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(file_key)
+    buf.push_byte((obj_num & 0xFFu32).to_u8())
+    buf.push_byte(((obj_num >> 8u32) & 0xFFu32).to_u8())
+    buf.push_byte(((obj_num >> 16u32) & 0xFFu32).to_u8())
+    buf.push_byte((gen_num & 0xFFu16).to_u8())
+    buf.push_byte(((gen_num >> 8u16) & 0xFFu16).to_u8())
+    if is_aes {
+        buf.push_bytes("sAlT")
+    }
+    let digest = std.crypto.md5(buf.view_of())
+    let out_len = std.num.min<u64>(file_key.len() + 5u64, 16u64)
+    digest[0u64..out_len].to_vec()
+}
+
+/// Decrypt a raw payload (string or stream) with per-object key.
+pub fn decrypt_bytes(file_key: [u8], obj_num: u32, gen_num: u16, is_aes: bool, raw: [u8]) -> Option<Vec<u8>> {
+    if raw.is_empty() { return .Some([]) }
+    let okey = object_key(file_key, obj_num, gen_num, is_aes)
+    if is_aes {
+        aes128_cbc_decrypt(okey.view_of(), raw)
+    } else {
+        .Some(rc4_crypt(okey.view_of(), raw))
+    }
+}
+
+// =============================================================================
+// Raw PDF trailer / Encrypt dictionary / object scanner & decrypter
+// =============================================================================
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0Cu8 || b == 0u8
+}
+
+priv fn is_delim(b: u8) -> bool {
+    b == '(' || b == ')' || b == '<' || b == '>' || b == '[' || b == ']'
+        || b == '{' || b == '}' || b == '/' || b == '%'
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn find_bytes(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
+    if needle.is_empty() || hay.len() < needle.len() || start >= hay.len() {
+        return .None
+    }
+    let limit = hay.len() - needle.len()
+    let i = start
+    while i <= limit {
+        if hay[i] == needle[0] {
+            let ok = for j in 1u64..needle.len() {
+                if hay[i + j] != needle[j] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok { return .Some(i) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn rfind_bytes(hay: [u8], needle: [u8]) -> Option<u64> {
+    if needle.is_empty() || hay.len() < needle.len() { return .None }
+    let i = hay.len() - needle.len()
+    loop {
+        if hay[i] == needle[0] {
+            let ok = for j in 1u64..needle.len() {
+                if hay[i + j] != needle[j] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok { return .Some(i) }
+        }
+        if i == 0u64 { break }
+        i -= 1u64
+    }
+    .None
+}
+
+priv fn skip_ws(data: [u8], pos: u64) -> u64 {
+    let i = pos
+    let n = data.len()
+    while i < n {
+        if is_ws(data[i]) {
+            i += 1u64
+        } else if data[i] == '%' {
+            while i < n && data[i] != '\n' && data[i] != '\r' { i += 1u64 }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn parse_u64_at(data: [u8], pos: u64) -> Option<(u64, u64)> {
+    let i = skip_ws(data, pos)
+    let start = i
+    let val: u64 = 0u64
+    while i < data.len() && is_digit(data[i]) {
+        val = val * 10u64 + (data[i] - '0').to_u64()
+        i += 1u64
+    }
+    if i == start { .None } else { .Some((val, i)) }
+}
+
+priv fn parse_i64_at(data: [u8], pos: u64) -> Option<(i64, u64)> {
+    let i = skip_ws(data, pos)
+    let neg = false
+    if i < data.len() && data[i] == '-' { neg = true; i += 1u64 }
+    else if i < data.len() && data[i] == '+' { i += 1u64 }
+    let start = i
+    let val: i64 = 0i64
+    while i < data.len() && is_digit(data[i]) {
+        val = val * 10i64 + (data[i] - '0').to_i64()
+        i += 1u64
+    }
+    if i == start { return .None }
+    .Some((if neg { -val } else { val }, i))
+}
+
+priv fn parse_ref_at(data: [u8], pos: u64) -> Option<(u32, u16, u64)> {
+    let .Some((obj_u, p1)) = parse_u64_at(data, pos) else { return .None }
+    let .Some((gen_u, p2)) = parse_u64_at(data, p1) else { return .None }
+    let p3 = skip_ws(data, p2)
+    if p3 < data.len() && data[p3] == 'R' {
+        let after = p3 + 1u64
+        if after >= data.len() || is_ws(data[after]) || is_delim(data[after]) {
+            return .Some((obj_u.to_u32(), gen_u.to_u16(), after))
+        }
+    }
+    .None
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else { .None }
+}
+
+priv fn parse_hex_string_at(data: [u8], pos: u64) -> Option<(Vec<u8>, u64)> {
+    let i = skip_ws(data, pos)
+    if i >= data.len() || data[i] != '<' { return .None }
+    if i + 1u64 < data.len() && data[i + 1u64] == '<' { return .None }
+    i += 1u64
+    let out: Vec<u8> = []
+    let have_hi = false
+    let hi: u8 = 0u8
+    while i < data.len() {
+        let b = data[i]
+        i += 1u64
+        if b == '>' {
+            if have_hi { out.push(hi << 4u8) }
+            return .Some((out, i))
+        }
+        if is_ws(b) { continue }
+        let .Some(v) = hex_nibble(b) else { return .None }
+        if !have_hi { hi = v; have_hi = true }
+        else { out.push((hi << 4u8) | v); have_hi = false }
+    }
+    .None
+}
+
+priv fn parse_literal_string_at(data: [u8], pos: u64) -> Option<(Vec<u8>, u64)> {
+    let i = skip_ws(data, pos)
+    if i >= data.len() || data[i] != '(' { return .None }
+    i += 1u64
+    let out: Vec<u8> = []
+    let depth: u64 = 1u64
+    while i < data.len() {
+        let b = data[i]
+        i += 1u64
+        if b == '\\' && i < data.len() {
+            let e = data[i]
+            i += 1u64
+            if e == 'n' { out.push('\n') }
+            else if e == 'r' { out.push('\r') }
+            else if e == 't' { out.push('\t') }
+            else if e == 'b' { out.push(0x08u8) }
+            else if e == 'f' { out.push(0x0Cu8) }
+            else if e == '(' { out.push('(') }
+            else if e == ')' { out.push(')') }
+            else if e == '\\' { out.push('\\') }
+            else if e == '\r' {
+                if i < data.len() && data[i] == '\n' { i += 1u64 }
+            } else if e == '\n' {
+                // line continuation
+            } else if e >= '0' && e <= '7' {
+                let oct = (e - '0').to_u32()
+                let count = 1u64
+                while count < 3u64 && i < data.len() && data[i] >= '0' && data[i] <= '7' {
+                    oct = oct * 8u32 + (data[i] - '0').to_u32()
+                    i += 1u64
+                    count += 1u64
+                }
+                out.push((oct & 0xFFu32).to_u8())
+            } else {
+                out.push(e)
+            }
+        } else if b == '(' {
+            depth += 1u64
+            out.push('(')
+        } else if b == ')' {
+            depth -= 1u64
+            if depth == 0u64 {
+                return .Some((out, i))
+            }
+            out.push(')')
+        } else {
+            out.push(b)
+        }
+    }
+    .None
+}
+
+priv fn parse_pdf_string_at(data: [u8], pos: u64) -> Option<(Vec<u8>, u64)> {
+    let i = skip_ws(data, pos)
+    if i >= data.len() { return .None }
+    if data[i] == '(' { return parse_literal_string_at(data, i) }
+    if data[i] == '<' { return parse_hex_string_at(data, i) }
+    .None
+}
+
+/// Find the end offset (exclusive, right after matching `>>`) of a dict starting at `dict_start`.
+priv fn find_dict_end(data: [u8], dict_start: u64) -> Option<u64> {
+    let i = skip_ws(data, dict_start)
+    if i + 1u64 >= data.len() || data[i] != '<' || data[i + 1u64] != '<' {
+        return .None
+    }
+    let depth: u64 = 1u64
+    i += 2u64
+    let n = data.len()
+    while i < n {
+        let b = data[i]
+        if b == '(' {
+            if parse_literal_string_at(data, i) is .Some((_, next)) {
+                i = next
+                continue
+            }
+            i += 1u64
+        } else if b == '%' {
+            while i < n && data[i] != '\n' && data[i] != '\r' { i += 1u64 }
+        } else if b == '<' && i + 1u64 < n && data[i + 1u64] == '<' {
+            depth += 1u64
+            i += 2u64
+        } else if b == '>' && i + 1u64 < n && data[i + 1u64] == '>' {
+            depth -= 1u64
+            i += 2u64
+            if depth == 0u64 {
+                return .Some(i)
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    .None
+}
+
+/// Find the start of a key's value inside a dict slice `[dstart..dend]`.
+priv fn dict_find_val_pos(data: [u8], dstart: u64, dend: u64, key: [u8]) -> Option<u64> {
+    let slice = data[dstart..dend]
+    let klen = key.len()
+    let i: u64 = 2u64 // skip leading <<
+    let n = slice.len()
+    let depth: u64 = 0u64
+    while i < n {
+        let b = slice[i]
+        if b == '(' {
+            if parse_literal_string_at(slice, i) is .Some((_, next)) {
+                i = next
+                continue
+            }
+            i += 1u64
+        } else if b == '%' {
+            while i < n && slice[i] != '\n' && slice[i] != '\r' { i += 1u64 }
+        } else if b == '<' && i + 1u64 < n && slice[i + 1u64] == '<' {
+            depth += 1u64
+            i += 2u64
+        } else if b == '>' && i + 1u64 < n && slice[i + 1u64] == '>' {
+            if depth > 0u64 { depth -= 1u64 }
+            i += 2u64
+        } else if depth == 0u64 && b == '/' {
+            let ns = i + 1u64
+            let ne = ns
+            while ne < n && !is_ws(slice[ne]) && !is_delim(slice[ne]) { ne += 1u64 }
+            if ne - ns == klen && std.bytes.eq(slice[ns..ne], key) {
+                return .Some(skip_ws(data, dstart + ne))
+            }
+            i = ne
+        } else {
+            i += 1u64
+        }
+    }
+    .None
+}
+
+/// Locate the raw byte range `(body_start, body_end)` of indirect object `obj_num`.
+priv fn find_indirect_obj(data: [u8], obj_num: u32) -> Option<(u32, u16, u64, u64)> {
+    let needle = std.bytes.of_str("$obj_num ")
+    let pos: u64 = 0u64
+    while pos < data.len() {
+        let .Some(idx) = find_bytes(data, needle.view_of(), pos) else { return .None }
+        let at_boundary = idx == 0u64 || is_ws(data[idx - 1u64]) || data[idx - 1u64] == '\n' || data[idx - 1u64] == '\r'
+        if at_boundary {
+            let after_num = idx + needle.len()
+            if parse_u64_at(data, after_num) is .Some((gen_u, p2)) {
+                let p3 = skip_ws(data, p2)
+                if p3 + 3u64 <= data.len() && std.bytes.eq(data[p3..p3 + 3u64], "obj") {
+                    let bstart = skip_ws(data, p3 + 3u64)
+                    if find_bytes(data, "endobj", bstart) is .Some(bend) {
+                        return .Some((obj_num, gen_u.to_u16(), bstart, bend))
+                    }
+                }
+            }
+        }
+        pos = idx + 1u64
+    }
+    .None
+}
+
+priv fn parse_name_at(data: [u8], pos: u64) -> Option<(str, u64)> {
+    let i = skip_ws(data, pos)
+    if i >= data.len() || data[i] != '/' { return .None }
+    let s = i + 1u64
+    let e = s
+    while e < data.len() && !is_ws(data[e]) && !is_delim(data[e]) { e += 1u64 }
+    let name = (try std.text.from_utf8_slice(data[s..e])).ok() ?? ""
+    .Some((name, e))
+}
+
+priv fn parse_bool_at(data: [u8], pos: u64) -> Option<bool> {
+    let i = skip_ws(data, pos)
+    if i + 4u64 <= data.len() && std.bytes.eq(data[i..i + 4u64], "true") { return .Some(true) }
+    if i + 5u64 <= data.len() && std.bytes.eq(data[i..i + 5u64], "false") { return .Some(false) }
+    .None
+}
+
+/// Extract trailer metadata (`/Encrypt`, `/ID`, `/Root`, `/Info`), following `/Prev` chain.
+priv fn scan_trailer_encrypt_info(data: [u8]) -> Option<EncryptInfo> {
+    let encrypt_obj: Option<u32> = .None
+    let encrypt_dict_range: Option<(u64, u64)> = .None
+    let id0: Vec<u8> = []
+    let root_ref: Option<(u32, u16)> = .None
+    let info_ref: Option<(u32, u16)> = .None
+
+    let .Some(sxref_pos) = rfind_bytes(data, "startxref") else { return .None }
+    let .Some((cur_xref, _)) = parse_u64_at(data, sxref_pos + 9u64) else { return .None }
+
+    let hops: u64 = 0u64
+    let xref_off = cur_xref
+    while hops < 16u64 && xref_off < data.len() {
+        hops += 1u64
+        let p = skip_ws(data, xref_off)
+        let dstart_opt: Option<u64> = .None
+
+        if p + 4u64 <= data.len() && std.bytes.eq(data[p..p + 4u64], "xref") {
+            if find_bytes(data, "trailer", p) is .Some(tpos) {
+                let ds = skip_ws(data, tpos + 7u64)
+                if ds + 1u64 < data.len() && data[ds] == '<' && data[ds + 1u64] == '<' {
+                    dstart_opt = .Some(ds)
+                }
+            }
+        } else if is_digit(data[p]) {
+            // XRef stream object: `N G obj << ... >> stream ...`
+            if find_bytes(data, "obj", p) is .Some(opos) {
+                let ds = skip_ws(data, opos + 3u64)
+                if ds + 1u64 < data.len() && data[ds] == '<' && data[ds + 1u64] == '<' {
+                    dstart_opt = .Some(ds)
+                }
+            }
+        }
+
+        // Fallback when startxref is shifted (e.g., CRLF -> LF conversion in file)
+        if dstart_opt is .None {
+            if rfind_bytes(data, "trailer") is .Some(tpos) {
+                let ds = skip_ws(data, tpos + 7u64)
+                if ds + 1u64 < data.len() && data[ds] == '<' && data[ds + 1u64] == '<' {
+                    dstart_opt = .Some(ds)
+                }
+            }
+        }
+
+        let .Some(dstart) = dstart_opt else { break }
+        let .Some(dend) = find_dict_end(data, dstart) else { break }
+
+        if encrypt_obj is .None && encrypt_dict_range is .None {
+            if dict_find_val_pos(data, dstart, dend, "Encrypt") is .Some(epos) {
+                if parse_ref_at(data, epos) is .Some((eobj, _, _)) {
+                    encrypt_obj = .Some(eobj)
+                } else if epos + 1u64 < data.len() && data[epos] == '<' && data[epos + 1u64] == '<' {
+                    if find_dict_end(data, epos) is .Some(eend) {
+                        encrypt_dict_range = .Some((epos, eend))
+                    }
+                }
+            }
+        }
+        if id0.is_empty() {
+            if dict_find_val_pos(data, dstart, dend, "ID") is .Some(ipos) {
+                if ipos < data.len() && data[ipos] == '[' {
+                    if parse_pdf_string_at(data, ipos + 1u64) is .Some((sbytes, _)) {
+                        id0 = sbytes
+                    }
+                }
+            }
+        }
+        if root_ref is .None {
+            if dict_find_val_pos(data, dstart, dend, "Root") is .Some(rpos) {
+                if parse_ref_at(data, rpos) is .Some((robj, rgen, _)) {
+                    root_ref = .Some((robj, rgen))
+                }
+            }
+        }
+        if info_ref is .None {
+            if dict_find_val_pos(data, dstart, dend, "Info") is .Some(ipos2) {
+                if parse_ref_at(data, ipos2) is .Some((iobj, igen, _)) {
+                    info_ref = .Some((iobj, igen))
+                }
+            }
+        }
+
+        if dict_find_val_pos(data, dstart, dend, "Prev") is .Some(ppos) {
+            if parse_u64_at(data, ppos) is .Some((prev_off, _)) {
+                if prev_off == xref_off { break }
+                xref_off = prev_off
+                continue
+            }
+        }
+        break
+    }
+
+    // Resolve /Encrypt dictionary range.
+    let (ed_start, ed_end): (u64, u64) = match encrypt_dict_range {
+        .Some(pair) => pair,
+        .None => {
+            let .Some(eobj) = encrypt_obj else { return .None }
+            let .Some((_, _, bstart, _)) = find_indirect_obj(data, eobj) else { return .None }
+            let .Some(bend) = find_dict_end(data, bstart) else { return .None }
+            (bstart, bend)
+        },
+    }
+
+    // Require /Filter /Standard.
+    if dict_find_val_pos(data, ed_start, ed_end, "Filter") is .Some(fpos) {
+        if parse_name_at(data, fpos) is .Some((fname, _)) {
+            if fname != "Standard" { return .None }
+        }
+    } else {
+        return .None
+    }
+
+    let v: i64 = match dict_find_val_pos(data, ed_start, ed_end, "V") {
+        .Some(vp) => match parse_i64_at(data, vp) { .Some((vv, _)) => vv, .None => 0i64 },
+        .None => 0i64,
+    }
+    let r: i64 = match dict_find_val_pos(data, ed_start, ed_end, "R") {
+        .Some(rp) => match parse_i64_at(data, rp) { .Some((rv, _)) => rv, .None => 0i64 },
+        .None => 0i64,
+    }
+    // Only support V=1,2,4 and R=2,3,4 (V=5/R=5/6 fail cleanly with Error.Encrypted).
+    if (v != 1i64 && v != 2i64 && v != 4i64) || (r != 2i64 && r != 3i64 && r != 4i64) {
+        return .None
+    }
+
+    let len_bits: i64 = if v == 1i64 { 40i64 } else {
+        match dict_find_val_pos(data, ed_start, ed_end, "Length") {
+            .Some(lp) => match parse_i64_at(data, lp) { .Some((lv, _)) => lv, .None => 128i64 },
+            .None => if v == 2i64 || v == 4i64 { 128i64 } else { 40i64 },
+        }
+    }
+    let key_len: u64 = if len_bits >= 40i64 && len_bits <= 128i64 && len_bits % 8i64 == 0i64 {
+        (len_bits / 8i64).to_u64()
+    } else {
+        16u64
+    }
+
+    let p_i64: i64 = match dict_find_val_pos(data, ed_start, ed_end, "P") {
+        .Some(pp) => match parse_i64_at(data, pp) { .Some((pv, _)) => pv, .None => 0i64 },
+        .None => 0i64,
+    }
+
+    let o_bytes: Vec<u8> = match dict_find_val_pos(data, ed_start, ed_end, "O") {
+        .Some(op) => match parse_pdf_string_at(data, op) { .Some((ov, _)) => ov, .None => return .None },
+        .None => return .None,
+    }
+    let u_bytes: Vec<u8> = match dict_find_val_pos(data, ed_start, ed_end, "U") {
+        .Some(up) => match parse_pdf_string_at(data, up) { .Some((uv, _)) => uv, .None => return .None },
+        .None => return .None,
+    }
+
+    let encrypt_metadata = match dict_find_val_pos(data, ed_start, ed_end, "EncryptMetadata") {
+        .Some(mp) => parse_bool_at(data, mp) ?? true,
+        .None => true,
+    }
+
+    let is_aes_stm = false
+    let is_aes_str = false
+    if v == 4i64 {
+        let stmf = match dict_find_val_pos(data, ed_start, ed_end, "StmF") {
+            .Some(sp) => match parse_name_at(data, sp) { .Some((sn, _)) => sn, .None => "Identity" },
+            .None => "Identity",
+        }
+        let strf = match dict_find_val_pos(data, ed_start, ed_end, "StrF") {
+            .Some(sp) => match parse_name_at(data, sp) { .Some((sn, _)) => sn, .None => "Identity" },
+            .None => "Identity",
+        }
+        if dict_find_val_pos(data, ed_start, ed_end, "CF") is .Some(cf_pos) {
+            if find_dict_end(data, cf_pos) is .Some(cf_end) {
+                if stmf != "Identity" {
+                    if dict_find_val_pos(data, cf_pos, cf_end, std.bytes.of_str(stmf).view_of()) is .Some(spos) {
+                        if find_dict_end(data, spos) is .Some(send) {
+                            if dict_find_val_pos(data, spos, send, "CFM") is .Some(cmpos) {
+                                if parse_name_at(data, cmpos) is .Some((cfm, _)) {
+                                    if cfm == "AESV2" { is_aes_stm = true }
+                                }
+                            }
+                        }
+                    }
+                }
+                if strf != "Identity" {
+                    if dict_find_val_pos(data, cf_pos, cf_end, std.bytes.of_str(strf).view_of()) is .Some(spos) {
+                        if find_dict_end(data, spos) is .Some(send) {
+                            if dict_find_val_pos(data, spos, send, "CFM") is .Some(cmpos) {
+                                if parse_name_at(data, cmpos) is .Some((cfm, _)) {
+                                    if cfm == "AESV2" { is_aes_str = true }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    .Some(EncryptInfo {
+        v,
+        r,
+        key_len,
+        p: p_i64.to_i32(),
+        o: o_bytes,
+        u: u_bytes,
+        id0,
+        encrypt_metadata,
+        is_aes_stm,
+        is_aes_str,
+        encrypt_obj_num: encrypt_obj,
+        root_ref,
+        info_ref,
+    })
+}
+
+/// Format raw bytes as an uppercase PDF hex string `<...>`.
+priv fn push_hex_string(mut out: std.bytes.Bytes, bytes: [u8]) {
+    let hex: [u8; 16] = ['0','1','2','3','4','5','6','7','8','9','A','B','C','D','E','F']
+    out.push_byte('<')
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        out.push_byte(hex[(b >> 4u8).to_u64()])
+        out.push_byte(hex[(b & 0x0Fu8).to_u64()])
+    }
+    out.push_byte('>')
+}
+
+/// Decrypt all strings inside a PDF object header/dictionary slice, emitting valid PDF syntax.
+priv fn decrypt_dict_or_body(
+    slice: [u8],
+    file_key: [u8],
+    obj_num: u32,
+    gen_num: u16,
+    is_aes_str: bool,
+    new_stream_len: Option<u64>,
+    mut out: std.bytes.Bytes,
+) {
+    let i: u64 = 0u64
+    let n = slice.len()
+    let skip_len_val = false
+    while i < n {
+        let b = slice[i]
+        if b == '/' && new_stream_len is .Some(nlen) {
+            let ns = i + 1u64
+            let ne = ns
+            while ne < n && !is_ws(slice[ne]) && !is_delim(slice[ne]) { ne += 1u64 }
+            if ne - ns == 6u64 && std.bytes.eq(slice[ns..ne], "Length") {
+                out.push_str("/Length ")
+                out.push_u64(nlen)
+                // Skip original /Length value (int or indirect ref N G R)
+                let vp = skip_ws(slice, ne)
+                if parse_ref_at(slice, vp) is .Some((_, _, after_ref)) {
+                    i = after_ref
+                } else if parse_u64_at(slice, vp) is .Some((_, after_int)) {
+                    i = after_int
+                } else {
+                    i = ne
+                }
+                skip_len_val = true
+                continue
+            }
+            out.push_bytes(slice[i..ne])
+            i = ne
+            continue
+        }
+        let _ = skip_len_val
+        if b == '(' {
+            if parse_literal_string_at(slice, i) is .Some((sbytes, next)) {
+                match decrypt_bytes(file_key, obj_num, gen_num, is_aes_str, sbytes.view_of()) {
+                    .Some(pt) => push_hex_string(mut out, pt.view_of()),
+                    .None => out.push_bytes(slice[i..next]),
+                }
+                i = next
+                continue
+            }
+        } else if b == '<' && (i + 1u64 >= n || slice[i + 1u64] != '<') {
+            if parse_hex_string_at(slice, i) is .Some((hbytes, next)) {
+                match decrypt_bytes(file_key, obj_num, gen_num, is_aes_str, hbytes.view_of()) {
+                    .Some(pt) => push_hex_string(mut out, pt.view_of()),
+                    .None => out.push_bytes(slice[i..next]),
+                }
+                i = next
+                continue
+            }
+        } else if b == '<' && i + 1u64 < n && slice[i + 1u64] == '<' {
+            out.push_bytes("<<")
+            i += 2u64
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+}
+
+priv fn dict_is_type(data: [u8], dstart: u64, dend: u64, tname: str) -> bool {
+    if dict_find_val_pos(data, dstart, dend, "Type") is .Some(tp) {
+        if parse_name_at(data, tp) is .Some((nm, _)) {
+            return nm == tname
+        }
+    }
+    false
+}
+
+/// Fast check whether a raw PDF appears to have a Standard Security Handler `/Encrypt` dict.
+pub fn looks_encrypted_pdf(data: [u8]) -> bool {
+    scan_trailer_encrypt_info(data) is .Some(_)
+}
+
+/// Attempt to decrypt an encrypted PDF buffer using auto-unlock `""` first,
+/// then `password` (user or owner). Returns `autopsy.Error.Encrypted` if locked
+/// or unsupported.
+pub fn try_decrypt_pdf(data: [u8], password: Option<str>) -> Vec<u8> fails { autopsy.Error } {
+    let .Some(info) = scan_trailer_encrypt_info(data) else {
+        fail autopsy.Error.Encrypted
+    }
+    let .Some(file_key) = authenticate_pdf(info, password) else {
+        fail autopsy.Error.Encrypted
+    }
+
+    // Collect all indirect objects `N G obj ... endobj` in the file.
+    let out = std.bytes.Bytes.with_capacity(data.len() + 4096u64)
+    out.push_str("%PDF-1.5\n")
+    out.push_bytes(['%', 0xE2u8, 0xE3u8, 0xCFu8, 0xD3u8, '\n'])
+
+    let offsets: Map<u32, u64> = Map.new()
+    let gens: Map<u32, u16> = Map.new()
+    let max_obj: u32 = 0u32
+
+    let pos: u64 = 0u64
+    let n = data.len()
+    while pos < n {
+        // Seek to next line start beginning with digits
+        let ls = pos
+        while ls < n && (data[ls] == '\r' || data[ls] == '\n' || data[ls] == ' ' || data[ls] == '\t') {
+            ls += 1u64
+        }
+        if ls >= n { break }
+
+        let parsed_hdr = false
+        if is_digit(data[ls]) {
+            if parse_u64_at(data, ls) is .Some((obj_u, p1)) {
+                if obj_u > 0u64 && obj_u < 1_000_000u64 {
+                    if parse_u64_at(data, p1) is .Some((gen_u, p2)) {
+                        let p3 = skip_ws(data, p2)
+                        if p3 + 3u64 <= n && std.bytes.eq(data[p3..p3 + 3u64], "obj") {
+                            let after_obj = p3 + 3u64
+                            if after_obj >= n || is_ws(data[after_obj]) || is_delim(data[after_obj]) {
+                                let obj_num = obj_u.to_u32()
+                                let gen_num = gen_u.to_u16()
+                                let bstart = skip_ws(data, after_obj)
+                                if find_bytes(data, "endobj", bstart) is .Some(bend) {
+                                    parsed_hdr = true
+                                    pos = bend + 6u64
+
+                                    let is_encrypt_obj = match info.encrypt_obj_num {
+                                        .Some(e) => e == obj_num,
+                                        .None => false,
+                                    }
+                                    if is_encrypt_obj {
+                                        continue
+                                    }
+
+                                    // Check if this object contains a stream.
+                                    let dstart = bstart
+                                    let has_dict = dstart + 1u64 < bend && data[dstart] == '<' && data[dstart + 1u64] == '<'
+                                    let dend_opt: Option<u64> = if has_dict { find_dict_end(data, dstart) } else { .None }
+                                    let is_xref_stm = match dend_opt {
+                                        .Some(de) => dict_is_type(data, dstart, de, "XRef"),
+                                        .None => false,
+                                    }
+                                    if is_xref_stm {
+                                        continue
+                                    }
+                                    let is_meta_stm = match dend_opt {
+                                        .Some(de) => dict_is_type(data, dstart, de, "Metadata"),
+                                        .None => false,
+                                    }
+
+                                    offsets.insert(obj_num, out.len())
+                                    gens.insert(obj_num, gen_num)
+                                    if obj_num > max_obj { max_obj = obj_num }
+
+                                    out.push_u64(obj_num.to_u64())
+                                    out.push_byte(' ')
+                                    out.push_u64(gen_num.to_u64())
+                                    out.push_str(" obj\n")
+
+                                    if dend_opt is .Some(de) {
+                                        let sp = skip_ws(data, de)
+                                        if sp + 6u64 <= bend && std.bytes.eq(data[sp..sp + 6u64], "stream") {
+                                            let sdata_start = sp + 6u64
+                                            if sdata_start < bend && data[sdata_start] == '\r' { sdata_start += 1u64 }
+                                            if sdata_start < bend && data[sdata_start] == '\n' { sdata_start += 1u64 }
+                                            if find_bytes(data[0u64..bend], "endstream", sdata_start) is .Some(es_pos) {
+                                                let sdata_end = es_pos
+                                                if sdata_end > sdata_start && data[sdata_end - 1u64] == '\n' { sdata_end -= 1u64 }
+                                                if sdata_end > sdata_start && data[sdata_end - 1u64] == '\r' { sdata_end -= 1u64 }
+                                                let sraw = data[sdata_start..sdata_end]
+                                                let exempt = is_meta_stm && !info.encrypt_metadata
+                                                let sdec = if exempt {
+                                                    sraw.to_vec()
+                                                } else {
+                                                    match decrypt_bytes(file_key.view_of(), obj_num, gen_num, info.is_aes_stm, sraw) {
+                                                        .Some(v) => v,
+                                                        .None => sraw.to_vec(),
+                                                    }
+                                                }
+                                                decrypt_dict_or_body(
+                                                    data[dstart..de],
+                                                    file_key.view_of(),
+                                                    obj_num,
+                                                    gen_num,
+                                                    info.is_aes_str,
+                                                    .Some(sdec.len()),
+                                                    mut out,
+                                                )
+                                                out.push_str("\nstream\n")
+                                                out.push_bytes(sdec.view_of())
+                                                out.push_str("\nendstream\nendobj\n")
+                                                continue
+                                            }
+                                        }
+                                    }
+
+                                    // Non-stream object
+                                    decrypt_dict_or_body(
+                                        data[bstart..bend],
+                                        file_key.view_of(),
+                                        obj_num,
+                                        gen_num,
+                                        info.is_aes_str,
+                                        .None,
+                                        mut out,
+                                    )
+                                    out.push_str("\nendobj\n")
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !parsed_hdr {
+            // Advance to next newline.
+            let nl = ls
+            while nl < n && data[nl] != '\n' && data[nl] != '\r' { nl += 1u64 }
+            pos = if nl > ls { nl } else { ls + 1u64 }
+        }
+    }
+
+    if offsets.len() == 0u64 {
+        fail autopsy.Error.Encrypted
+    }
+
+    // Write classic xref table
+    let xref_off = out.len()
+    let size = max_obj.to_u64() + 1u64
+    out.push_str("xref\n0 ")
+    out.push_u64(size)
+    out.push_byte('\n')
+    out.push_str("0000000000 65535 f \n")
+    for obj_i in 1u64..size {
+        let onum = obj_i.to_u32()
+        match offsets.lookup(onum) {
+            .Some(off) => {
+                let g = gens.lookup(onum) ?? 0u16
+                push_padded_u64(mut out, off, 10u64)
+                out.push_byte(' ')
+                push_padded_u64(mut out, g.to_u64(), 5u64)
+                out.push_str(" n \n")
+            },
+            .None => {
+                out.push_str("0000000000 65535 f \n")
+            },
+        }
+    }
+
+    out.push_str("trailer\n<< /Size ")
+    out.push_u64(size)
+    if info.root_ref is .Some((ro, rg)) {
+        out.push_str(" /Root ")
+        out.push_u64(ro.to_u64())
+        out.push_byte(' ')
+        out.push_u64(rg.to_u64())
+        out.push_str(" R")
+    }
+    if info.info_ref is .Some((io, ig)) {
+        out.push_str(" /Info ")
+        out.push_u64(io.to_u64())
+        out.push_byte(' ')
+        out.push_u64(ig.to_u64())
+        out.push_str(" R")
+    }
+    out.push_str(" >>\nstartxref\n")
+    out.push_u64(xref_off)
+    out.push_str("\n%%EOF\n")
+
+    out.into_vec()
+}
+
+priv fn push_padded_u64(mut out: std.bytes.Bytes, v: u64, width: u64) {
+    let s = std.text.show(v)
+    let i = s.len()
+    while i < width {
+        out.push_byte('0')
+        i += 1u64
+    }
+    out.push_str(s)
+}

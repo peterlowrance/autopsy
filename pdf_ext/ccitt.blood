@@ -1,0 +1,762 @@
+namespace autopsy.pdf_ext
+
+/// Parameters parsed from a PDF `/DecodeParms` dictionary for `CCITTFaxDecode` (`/CCF`).
+@derive(Copy, Eq, Show)
+pub struct CcittParams {
+    pub k: i64
+    pub columns: u64
+    pub rows: u64
+    pub end_of_line: bool
+    pub encoded_byte_align: bool
+    pub end_of_block: bool
+    pub black_is_1: bool
+}
+
+pub fn CcittParams.default(width: u64, height: u64) -> CcittParams {
+    CcittParams {
+        k: 0i64,
+        columns: if width > 0u64 { width } else { 1728u64 },
+        rows: height,
+        end_of_line: false,
+        encoded_byte_align: false,
+        end_of_block: true,
+        black_is_1: false,
+    }
+}
+
+/// Bit reader operating MSB-first over a byte slice.
+@derive(Copy)
+priv struct BitReader {
+    data: [u8]
+    byte_pos: u64
+    bit_pos: u8
+}
+
+priv fn BitReader.new(data: [u8]) -> BitReader {
+    BitReader { data, byte_pos: 0u64, bit_pos: 0u8 }
+}
+
+priv fn BitReader.eof(br: BitReader) -> bool {
+    br.byte_pos >= br.data.len()
+}
+
+priv fn BitReader.read_bit(mut br: BitReader) -> Option<u8> {
+    if br.byte_pos >= br.data.len() {
+        return .None
+    }
+    let b = br.data[br.byte_pos]
+    let bit = (b >> (7u8 - br.bit_pos)) & 1u8
+    br.bit_pos += 1u8
+    if br.bit_pos >= 8u8 {
+        br.bit_pos = 0u8
+        br.byte_pos += 1u64
+    }
+    .Some(bit)
+}
+
+priv fn BitReader.peek_bits(br: BitReader, count: u64) -> u32 {
+    let bp = br.byte_pos
+    let bitp = br.bit_pos
+    let val: u32 = 0u32
+    let n = br.data.len()
+    for _ in 0u64..count {
+        val = val << 1u32
+        if bp < n {
+            val = val | ((br.data[bp] >> (7u8 - bitp)) & 1u8).to_u32()
+            bitp += 1u8
+            if bitp >= 8u8 {
+                bitp = 0u8
+                bp += 1u64
+            }
+        }
+    }
+    val
+}
+
+priv fn BitReader.skip_bits(mut br: BitReader, count: u64) {
+    let total = br.byte_pos * 8u64 + br.bit_pos.to_u64() + count
+    let max_bits = br.data.len() * 8u64
+    let clamped = if total <= max_bits { total } else { max_bits }
+    br.byte_pos = clamped / 8u64
+    br.bit_pos = (clamped % 8u64).to_u8()
+}
+
+priv fn BitReader.align_byte(mut br: BitReader) {
+    if br.bit_pos != 0u8 {
+        br.bit_pos = 0u8
+        br.byte_pos += 1u64
+    }
+}
+
+/// Decoded Huffman run-length token.
+@derive(Copy, Eq, Show)
+priv enum RunTok {
+    Run { len: u64, is_term: bool }
+    Eol
+    Invalid
+}
+
+/// Match ITU-T T.4 white run Huffman code (prefix-free, up to 12 bits).
+priv fn match_white_code(br: BitReader) -> (RunTok, u64) {
+    // Check 12-bit EOL (000000000001) first.
+    let b12 = br.peek_bits(12u64)
+    if b12 == 0x001u32 { return (.Eol, 12u64) }
+
+    // 4-bit codes
+    match b12 >> 8u32 {
+        0b0111u32 => return (.Run { len: 2u64, is_term: true }, 4u64),
+        0b1000u32 => return (.Run { len: 3u64, is_term: true }, 4u64),
+        0b1011u32 => return (.Run { len: 4u64, is_term: true }, 4u64),
+        0b1100u32 => return (.Run { len: 5u64, is_term: true }, 4u64),
+        0b1110u32 => return (.Run { len: 6u64, is_term: true }, 4u64),
+        0b1111u32 => return (.Run { len: 7u64, is_term: true }, 4u64),
+        _ => {},
+    }
+    // 5-bit codes
+    match b12 >> 7u32 {
+        0b10011u32 => return (.Run { len: 8u64, is_term: true }, 5u64),
+        0b10100u32 => return (.Run { len: 9u64, is_term: true }, 5u64),
+        0b00111u32 => return (.Run { len: 10u64, is_term: true }, 5u64),
+        0b01000u32 => return (.Run { len: 11u64, is_term: true }, 5u64),
+        0b11011u32 => return (.Run { len: 64u64, is_term: false }, 5u64),
+        0b10010u32 => return (.Run { len: 128u64, is_term: false }, 5u64),
+        _ => {},
+    }
+    // 6-bit codes
+    match b12 >> 6u32 {
+        0b000111u32 => return (.Run { len: 1u64, is_term: true }, 6u64),
+        0b001000u32 => return (.Run { len: 12u64, is_term: true }, 6u64),
+        0b000011u32 => return (.Run { len: 13u64, is_term: true }, 6u64),
+        0b110100u32 => return (.Run { len: 14u64, is_term: true }, 6u64),
+        0b110101u32 => return (.Run { len: 15u64, is_term: true }, 6u64),
+        0b101010u32 => return (.Run { len: 16u64, is_term: true }, 6u64),
+        0b101011u32 => return (.Run { len: 17u64, is_term: true }, 6u64),
+        0b010111u32 => return (.Run { len: 192u64, is_term: false }, 6u64),
+        0b011011u32 => return (.Run { len: 1664u64, is_term: false }, 6u64),
+        _ => {},
+    }
+    // 7-bit codes
+    match b12 >> 5u32 {
+        0b0100111u32 => return (.Run { len: 18u64, is_term: true }, 7u64),
+        0b0001100u32 => return (.Run { len: 19u64, is_term: true }, 7u64),
+        0b0001000u32 => return (.Run { len: 20u64, is_term: true }, 7u64),
+        0b0010111u32 => return (.Run { len: 21u64, is_term: true }, 7u64),
+        0b0000011u32 => return (.Run { len: 22u64, is_term: true }, 7u64),
+        0b0000100u32 => return (.Run { len: 23u64, is_term: true }, 7u64),
+        0b0101000u32 => return (.Run { len: 24u64, is_term: true }, 7u64),
+        0b0101011u32 => return (.Run { len: 25u64, is_term: true }, 7u64),
+        0b0010011u32 => return (.Run { len: 26u64, is_term: true }, 7u64),
+        0b0100100u32 => return (.Run { len: 27u64, is_term: true }, 7u64),
+        0b0011000u32 => return (.Run { len: 28u64, is_term: true }, 7u64),
+        0b0110111u32 => return (.Run { len: 256u64, is_term: false }, 7u64),
+        _ => {},
+    }
+    // 8-bit codes
+    match b12 >> 4u32 {
+        0b00110101u32 => return (.Run { len: 0u64, is_term: true }, 8u64),
+        0b00000010u32 => return (.Run { len: 29u64, is_term: true }, 8u64),
+        0b00000011u32 => return (.Run { len: 30u64, is_term: true }, 8u64),
+        0b00011010u32 => return (.Run { len: 31u64, is_term: true }, 8u64),
+        0b00011011u32 => return (.Run { len: 32u64, is_term: true }, 8u64),
+        0b00010010u32 => return (.Run { len: 33u64, is_term: true }, 8u64),
+        0b00010011u32 => return (.Run { len: 34u64, is_term: true }, 8u64),
+        0b00010100u32 => return (.Run { len: 35u64, is_term: true }, 8u64),
+        0b00010101u32 => return (.Run { len: 36u64, is_term: true }, 8u64),
+        0b00010110u32 => return (.Run { len: 37u64, is_term: true }, 8u64),
+        0b00010111u32 => return (.Run { len: 38u64, is_term: true }, 8u64),
+        0b00101000u32 => return (.Run { len: 39u64, is_term: true }, 8u64),
+        0b00101001u32 => return (.Run { len: 40u64, is_term: true }, 8u64),
+        0b00101010u32 => return (.Run { len: 41u64, is_term: true }, 8u64),
+        0b00101011u32 => return (.Run { len: 42u64, is_term: true }, 8u64),
+        0b00101100u32 => return (.Run { len: 43u64, is_term: true }, 8u64),
+        0b00101101u32 => return (.Run { len: 44u64, is_term: true }, 8u64),
+        0b00000100u32 => return (.Run { len: 45u64, is_term: true }, 8u64),
+        0b00000101u32 => return (.Run { len: 46u64, is_term: true }, 8u64),
+        0b00001010u32 => return (.Run { len: 47u64, is_term: true }, 8u64),
+        0b00001011u32 => return (.Run { len: 48u64, is_term: true }, 8u64),
+        0b01010010u32 => return (.Run { len: 49u64, is_term: true }, 8u64),
+        0b01010011u32 => return (.Run { len: 50u64, is_term: true }, 8u64),
+        0b01010100u32 => return (.Run { len: 51u64, is_term: true }, 8u64),
+        0b01010101u32 => return (.Run { len: 52u64, is_term: true }, 8u64),
+        0b00100100u32 => return (.Run { len: 53u64, is_term: true }, 8u64),
+        0b00100101u32 => return (.Run { len: 54u64, is_term: true }, 8u64),
+        0b01011000u32 => return (.Run { len: 55u64, is_term: true }, 8u64),
+        0b01011001u32 => return (.Run { len: 56u64, is_term: true }, 8u64),
+        0b01011010u32 => return (.Run { len: 57u64, is_term: true }, 8u64),
+        0b01011011u32 => return (.Run { len: 58u64, is_term: true }, 8u64),
+        0b01001010u32 => return (.Run { len: 59u64, is_term: true }, 8u64),
+        0b01001011u32 => return (.Run { len: 60u64, is_term: true }, 8u64),
+        0b00110010u32 => return (.Run { len: 61u64, is_term: true }, 8u64),
+        0b00110011u32 => return (.Run { len: 62u64, is_term: true }, 8u64),
+        0b00110100u32 => return (.Run { len: 63u64, is_term: true }, 8u64),
+        0b00110110u32 => return (.Run { len: 320u64, is_term: false }, 8u64),
+        0b00110111u32 => return (.Run { len: 384u64, is_term: false }, 8u64),
+        0b01100100u32 => return (.Run { len: 448u64, is_term: false }, 8u64),
+        0b01100101u32 => return (.Run { len: 512u64, is_term: false }, 8u64),
+        0b01101000u32 => return (.Run { len: 576u64, is_term: false }, 8u64),
+        0b01100111u32 => return (.Run { len: 640u64, is_term: false }, 8u64),
+        _ => {},
+    }
+    // 9-bit make-up codes
+    match b12 >> 3u32 {
+        0b011001100u32 => return (.Run { len: 704u64, is_term: false }, 9u64),
+        0b011001101u32 => return (.Run { len: 768u64, is_term: false }, 9u64),
+        0b011010010u32 => return (.Run { len: 832u64, is_term: false }, 9u64),
+        0b011010011u32 => return (.Run { len: 896u64, is_term: false }, 9u64),
+        0b011010100u32 => return (.Run { len: 960u64, is_term: false }, 9u64),
+        0b011010101u32 => return (.Run { len: 1024u64, is_term: false }, 9u64),
+        0b011010110u32 => return (.Run { len: 1088u64, is_term: false }, 9u64),
+        0b011010111u32 => return (.Run { len: 1152u64, is_term: false }, 9u64),
+        0b011011000u32 => return (.Run { len: 1216u64, is_term: false }, 9u64),
+        0b011011001u32 => return (.Run { len: 1280u64, is_term: false }, 9u64),
+        0b011011010u32 => return (.Run { len: 1344u64, is_term: false }, 9u64),
+        0b011011011u32 => return (.Run { len: 1408u64, is_term: false }, 9u64),
+        0b010011000u32 => return (.Run { len: 1472u64, is_term: false }, 9u64),
+        0b010011001u32 => return (.Run { len: 1536u64, is_term: false }, 9u64),
+        0b010011010u32 => return (.Run { len: 1600u64, is_term: false }, 9u64),
+        0b010011011u32 => return (.Run { len: 1728u64, is_term: false }, 9u64),
+        _ => {},
+    }
+    // Extended make-up codes (shared between white & black)
+    match_ext_makeup(br)
+}
+
+/// Match ITU-T T.4 black run Huffman code (prefix-free, up to 13 bits).
+priv fn match_black_code(br: BitReader) -> (RunTok, u64) {
+    let b13 = br.peek_bits(13u64)
+    if (b13 >> 1u32) == 0x001u32 { return (.Eol, 12u64) }
+
+    // 2-bit codes
+    match b13 >> 11u32 {
+        0b11u32 => return (.Run { len: 2u64, is_term: true }, 2u64),
+        0b10u32 => return (.Run { len: 3u64, is_term: true }, 2u64),
+        _ => {},
+    }
+    // 3-bit codes
+    match b13 >> 10u32 {
+        0b010u32 => return (.Run { len: 1u64, is_term: true }, 3u64),
+        0b011u32 => return (.Run { len: 4u64, is_term: true }, 3u64),
+        _ => {},
+    }
+    // 4-bit codes
+    match b13 >> 9u32 {
+        0b0011u32 => return (.Run { len: 5u64, is_term: true }, 4u64),
+        0b0010u32 => return (.Run { len: 6u64, is_term: true }, 4u64),
+        _ => {},
+    }
+    // 5-bit codes
+    if (b13 >> 8u32) == 0b00011u32 {
+        return (.Run { len: 7u64, is_term: true }, 5u64)
+    }
+    // 6-bit codes
+    match b13 >> 7u32 {
+        0b000101u32 => return (.Run { len: 8u64, is_term: true }, 6u64),
+        0b000100u32 => return (.Run { len: 9u64, is_term: true }, 6u64),
+        _ => {},
+    }
+    // 7-bit codes
+    match b13 >> 6u32 {
+        0b0000100u32 => return (.Run { len: 10u64, is_term: true }, 7u64),
+        0b0000101u32 => return (.Run { len: 11u64, is_term: true }, 7u64),
+        0b0000111u32 => return (.Run { len: 12u64, is_term: true }, 7u64),
+        _ => {},
+    }
+    // 8-bit codes
+    match b13 >> 5u32 {
+        0b00000100u32 => return (.Run { len: 13u64, is_term: true }, 8u64),
+        0b00000111u32 => return (.Run { len: 14u64, is_term: true }, 8u64),
+        _ => {},
+    }
+    // 9-bit codes
+    if (b13 >> 4u32) == 0b000011000u32 {
+        return (.Run { len: 15u64, is_term: true }, 9u64)
+    }
+    // 10-bit codes
+    match b13 >> 3u32 {
+        0b0000110111u32 => return (.Run { len: 0u64, is_term: true }, 10u64),
+        0b0000010111u32 => return (.Run { len: 16u64, is_term: true }, 10u64),
+        0b0000011000u32 => return (.Run { len: 17u64, is_term: true }, 10u64),
+        0b0000001000u32 => return (.Run { len: 18u64, is_term: true }, 10u64),
+        0b0000001111u32 => return (.Run { len: 64u64, is_term: false }, 10u64),
+        _ => {},
+    }
+    // 11-bit codes
+    match b13 >> 2u32 {
+        0b00001100111u32 => return (.Run { len: 19u64, is_term: true }, 11u64),
+        0b00001101000u32 => return (.Run { len: 20u64, is_term: true }, 11u64),
+        0b00001101100u32 => return (.Run { len: 21u64, is_term: true }, 11u64),
+        0b00000110111u32 => return (.Run { len: 22u64, is_term: true }, 11u64),
+        0b00000101000u32 => return (.Run { len: 23u64, is_term: true }, 11u64),
+        0b00000010111u32 => return (.Run { len: 24u64, is_term: true }, 11u64),
+        0b00000011000u32 => return (.Run { len: 25u64, is_term: true }, 11u64),
+        _ => {},
+    }
+    // 12-bit codes
+    match b13 >> 1u32 {
+        0b000011001010u32 => return (.Run { len: 26u64, is_term: true }, 12u64),
+        0b000011001011u32 => return (.Run { len: 27u64, is_term: true }, 12u64),
+        0b000011001100u32 => return (.Run { len: 28u64, is_term: true }, 12u64),
+        0b000011001101u32 => return (.Run { len: 29u64, is_term: true }, 12u64),
+        0b000001101000u32 => return (.Run { len: 30u64, is_term: true }, 12u64),
+        0b000001101001u32 => return (.Run { len: 31u64, is_term: true }, 12u64),
+        0b000001101010u32 => return (.Run { len: 32u64, is_term: true }, 12u64),
+        0b000001101011u32 => return (.Run { len: 33u64, is_term: true }, 12u64),
+        0b000011010010u32 => return (.Run { len: 34u64, is_term: true }, 12u64),
+        0b000011010011u32 => return (.Run { len: 35u64, is_term: true }, 12u64),
+        0b000011010100u32 => return (.Run { len: 36u64, is_term: true }, 12u64),
+        0b000011010101u32 => return (.Run { len: 37u64, is_term: true }, 12u64),
+        0b000011010110u32 => return (.Run { len: 38u64, is_term: true }, 12u64),
+        0b000011010111u32 => return (.Run { len: 39u64, is_term: true }, 12u64),
+        0b000001101100u32 => return (.Run { len: 40u64, is_term: true }, 12u64),
+        0b000001101101u32 => return (.Run { len: 41u64, is_term: true }, 12u64),
+        0b000011011010u32 => return (.Run { len: 42u64, is_term: true }, 12u64),
+        0b000011011011u32 => return (.Run { len: 43u64, is_term: true }, 12u64),
+        0b000001010100u32 => return (.Run { len: 44u64, is_term: true }, 12u64),
+        0b000001010101u32 => return (.Run { len: 45u64, is_term: true }, 12u64),
+        0b000001010110u32 => return (.Run { len: 46u64, is_term: true }, 12u64),
+        0b000001010111u32 => return (.Run { len: 47u64, is_term: true }, 12u64),
+        0b000001100100u32 => return (.Run { len: 48u64, is_term: true }, 12u64),
+        0b000001100101u32 => return (.Run { len: 49u64, is_term: true }, 12u64),
+        0b000001010010u32 => return (.Run { len: 50u64, is_term: true }, 12u64),
+        0b000001010011u32 => return (.Run { len: 51u64, is_term: true }, 12u64),
+        0b000000100100u32 => return (.Run { len: 52u64, is_term: true }, 12u64),
+        0b000000110111u32 => return (.Run { len: 53u64, is_term: true }, 12u64),
+        0b000000111000u32 => return (.Run { len: 54u64, is_term: true }, 12u64),
+        0b000000100111u32 => return (.Run { len: 55u64, is_term: true }, 12u64),
+        0b000000101000u32 => return (.Run { len: 56u64, is_term: true }, 12u64),
+        0b000001011000u32 => return (.Run { len: 57u64, is_term: true }, 12u64),
+        0b000001011001u32 => return (.Run { len: 58u64, is_term: true }, 12u64),
+        0b000000101011u32 => return (.Run { len: 59u64, is_term: true }, 12u64),
+        0b000000101100u32 => return (.Run { len: 60u64, is_term: true }, 12u64),
+        0b000001011010u32 => return (.Run { len: 61u64, is_term: true }, 12u64),
+        0b000001100110u32 => return (.Run { len: 62u64, is_term: true }, 12u64),
+        0b000001100111u32 => return (.Run { len: 63u64, is_term: true }, 12u64),
+        0b000011001000u32 => return (.Run { len: 128u64, is_term: false }, 12u64),
+        0b000011001001u32 => return (.Run { len: 192u64, is_term: false }, 12u64),
+        0b000001011011u32 => return (.Run { len: 256u64, is_term: false }, 12u64),
+        0b000000110011u32 => return (.Run { len: 320u64, is_term: false }, 12u64),
+        0b000000110100u32 => return (.Run { len: 384u64, is_term: false }, 12u64),
+        0b000000110101u32 => return (.Run { len: 448u64, is_term: false }, 12u64),
+        _ => {},
+    }
+    // 13-bit make-up codes
+    match b13 {
+        0b0000001101100u32 => return (.Run { len: 512u64, is_term: false }, 13u64),
+        0b0000001101101u32 => return (.Run { len: 576u64, is_term: false }, 13u64),
+        0b0000001001010u32 => return (.Run { len: 640u64, is_term: false }, 13u64),
+        0b0000001001011u32 => return (.Run { len: 704u64, is_term: false }, 13u64),
+        0b0000001001100u32 => return (.Run { len: 768u64, is_term: false }, 13u64),
+        0b0000001001101u32 => return (.Run { len: 832u64, is_term: false }, 13u64),
+        0b0000001110010u32 => return (.Run { len: 896u64, is_term: false }, 13u64),
+        0b0000001110011u32 => return (.Run { len: 960u64, is_term: false }, 13u64),
+        0b0000001110100u32 => return (.Run { len: 1024u64, is_term: false }, 13u64),
+        0b0000001110101u32 => return (.Run { len: 1088u64, is_term: false }, 13u64),
+        0b0000001110110u32 => return (.Run { len: 1152u64, is_term: false }, 13u64),
+        0b0000001110111u32 => return (.Run { len: 1216u64, is_term: false }, 13u64),
+        0b0000001010010u32 => return (.Run { len: 1280u64, is_term: false }, 13u64),
+        0b0000001010011u32 => return (.Run { len: 1344u64, is_term: false }, 13u64),
+        0b0000001010100u32 => return (.Run { len: 1408u64, is_term: false }, 13u64),
+        0b0000001010101u32 => return (.Run { len: 1472u64, is_term: false }, 13u64),
+        0b0000001011010u32 => return (.Run { len: 1536u64, is_term: false }, 13u64),
+        0b0000001011011u32 => return (.Run { len: 1600u64, is_term: false }, 13u64),
+        0b0000001100100u32 => return (.Run { len: 1664u64, is_term: false }, 13u64),
+        0b0000001100101u32 => return (.Run { len: 1728u64, is_term: false }, 13u64),
+        _ => {},
+    }
+    match_ext_makeup(br)
+}
+
+/// Shared ITU-T T.4/T.6 extended make-up codes (1792..2560).
+priv fn match_ext_makeup(br: BitReader) -> (RunTok, u64) {
+    let b12 = br.peek_bits(12u64)
+    match b12 >> 1u32 {
+        0b00000001000u32 => return (.Run { len: 1792u64, is_term: false }, 11u64),
+        0b00000001100u32 => return (.Run { len: 1856u64, is_term: false }, 11u64),
+        0b00000001101u32 => return (.Run { len: 1920u64, is_term: false }, 11u64),
+        _ => {},
+    }
+    match b12 {
+        0b000000010010u32 => (.Run { len: 1984u64, is_term: false }, 12u64),
+        0b000000010011u32 => (.Run { len: 2048u64, is_term: false }, 12u64),
+        0b000000010100u32 => (.Run { len: 2112u64, is_term: false }, 12u64),
+        0b000000010101u32 => (.Run { len: 2176u64, is_term: false }, 12u64),
+        0b000000010110u32 => (.Run { len: 2240u64, is_term: false }, 12u64),
+        0b000000010111u32 => (.Run { len: 2304u64, is_term: false }, 12u64),
+        0b000000011100u32 => (.Run { len: 2368u64, is_term: false }, 12u64),
+        0b000000011101u32 => (.Run { len: 2432u64, is_term: false }, 12u64),
+        0b000000011110u32 => (.Run { len: 2496u64, is_term: false }, 12u64),
+        0b000000011111u32 => (.Run { len: 2560u64, is_term: false }, 12u64),
+        _ => (.Invalid, 0u64),
+    }
+}
+
+/// Read a complete run length (zero or more make-up codes followed by a terminating code).
+priv fn read_run(mut br: BitReader, is_white: bool) -> RunTok {
+    let total: u64 = 0u64
+    let iters: u64 = 0u64
+    while iters < 64u64 {
+        iters += 1u64
+        let (tok, bits) = if is_white { match_white_code(br) } else { match_black_code(br) }
+        match tok {
+            .Run { len, is_term } => {
+                br.skip_bits(bits)
+                total += len
+                if is_term {
+                    return .Run { len: total, is_term: true }
+                }
+            },
+            .Eol => {
+                br.skip_bits(bits)
+                return .Eol
+            },
+            .Invalid => return .Invalid,
+        }
+    }
+    .Invalid
+}
+
+/// Skip optional fill zeros followed by an EOL (`000000000001`).
+priv fn try_consume_eol(mut br: BitReader) -> bool {
+    let save_byte = br.byte_pos
+    let save_bit = br.bit_pos
+    let zeros: u64 = 0u64
+    while !br.eof() {
+        let .Some(b) = br.read_bit() else { break }
+        if b == 0u8 {
+            zeros += 1u64
+            if zeros > 64u64 {
+                br.byte_pos = save_byte
+                br.bit_pos = save_bit
+                return false
+            }
+        } else {
+            if zeros >= 11u64 {
+                return true
+            }
+            br.byte_pos = save_byte
+            br.bit_pos = save_bit
+            return false
+        }
+    }
+    br.byte_pos = save_byte
+    br.bit_pos = save_bit
+    false
+}
+
+/// Find the next changing element strictly after `start` in `line` (1=black, 0=white)
+/// whose color differs from `from_color`. Returns `cols` if none exists.
+priv fn find_changing(line: [u8], cols: u64, start: u64, target_color: u8) -> u64 {
+    let i = start
+    while i < cols {
+        if line[i] == target_color {
+            return i
+        }
+        i += 1u64
+    }
+    cols
+}
+
+/// Find `b1` (first changing element on `ref_line` strictly to the right of `a0` with color
+/// opposite to `cur_color`, starting with a color change if `a0` itself is inside `ref_line`).
+priv fn find_b1(ref_line: [u8], cols: u64, a0: u64, is_start: bool, cur_color: u8) -> u64 {
+    let opp: u8 = if cur_color == 0u8 { 1u8 } else { 0u8 }
+    let i: u64 = if is_start { 0u64 } else { a0 }
+    if i >= cols { return cols }
+    if is_start {
+        // Imaginary a0 = -1 is white; first white->black transition at or after 0.
+        return find_changing(ref_line, cols, 0u64, opp)
+    }
+    // Advance past any run of `opp` starting at a0 so we detect a transition *to* `opp`.
+    if ref_line[i] == opp {
+        while i < cols && ref_line[i] == opp {
+            i += 1u64
+        }
+    }
+    find_changing(ref_line, cols, i, opp)
+}
+
+/// Decode a single 2D-coded line (ITU-T T.4 2D / T.6 Group 4).
+/// Returns `false` on EOFB / unrecoverable error.
+priv fn decode_2d_line(
+    mut br: BitReader,
+    cols: u64,
+    ref_line: [u8],
+    mut cur_line: [u8],
+) -> bool {
+    let a0: u64 = 0u64
+    let is_start = true
+    let cur_color: u8 = 0u8 // 0 = white, 1 = black
+
+    while a0 < cols {
+        if br.eof() { return false }
+        let b7 = br.peek_bits(7u64)
+
+        // Check EOFB (12-bit 000000000001) if top 7 bits are zero.
+        if b7 == 0u32 {
+            let b12 = br.peek_bits(12u64)
+            if b12 == 0x001u32 {
+                br.skip_bits(12u64)
+                return false
+            }
+            return false
+        }
+
+        // V(0): 1
+        if (b7 >> 6u32) == 1u32 {
+            br.skip_bits(1u64)
+            let b1 = find_b1(ref_line, cols, a0, is_start, cur_color)
+            let end = if b1 <= cols { b1 } else { cols }
+            for x in a0..end { cur_line[x] = cur_color }
+            a0 = end
+            is_start = false
+            cur_color = if cur_color == 0u8 { 1u8 } else { 0u8 }
+            continue
+        }
+        // V_R(1): 011
+        if (b7 >> 4u32) == 0b011u32 {
+            br.skip_bits(3u64)
+            let b1 = find_b1(ref_line, cols, a0, is_start, cur_color)
+            let end = std.num.min<u64>(b1 + 1u64, cols)
+            for x in a0..end { cur_line[x] = cur_color }
+            a0 = end
+            is_start = false
+            cur_color = if cur_color == 0u8 { 1u8 } else { 0u8 }
+            continue
+        }
+        // V_L(1): 010
+        if (b7 >> 4u32) == 0b010u32 {
+            br.skip_bits(3u64)
+            let b1 = find_b1(ref_line, cols, a0, is_start, cur_color)
+            let raw_end = if b1 > 1u64 { b1 - 1u64 } else { 0u64 }
+            let end = std.num.min<u64>(std.num.max<u64>(raw_end, a0), cols)
+            for x in a0..end { cur_line[x] = cur_color }
+            a0 = end
+            is_start = false
+            cur_color = if cur_color == 0u8 { 1u8 } else { 0u8 }
+            continue
+        }
+        // Horizontal mode: 001 + run(cur_color) + run(opp_color)
+        if (b7 >> 4u32) == 0b001u32 {
+            br.skip_bits(3u64)
+            let is_white = cur_color == 0u8
+            let r1 = match read_run(mut br, is_white) {
+                .Run { len, .. } => len,
+                _ => return false,
+            }
+            let r2 = match read_run(mut br, !is_white) {
+                .Run { len, .. } => len,
+                _ => return false,
+            }
+            let end1 = std.num.min<u64>(a0 + r1, cols)
+            for x in a0..end1 { cur_line[x] = cur_color }
+            let opp: u8 = if cur_color == 0u8 { 1u8 } else { 0u8 }
+            let end2 = std.num.min<u64>(end1 + r2, cols)
+            for x in end1..end2 { cur_line[x] = opp }
+            a0 = end2
+            is_start = false
+            continue
+        }
+        // Pass mode: 0001
+        if (b7 >> 3u32) == 0b0001u32 {
+            br.skip_bits(4u64)
+            let b1 = find_b1(ref_line, cols, a0, is_start, cur_color)
+            let b2 = find_changing(ref_line, cols, b1, cur_color)
+            let end = std.num.min<u64>(b2, cols)
+            for x in a0..end { cur_line[x] = cur_color }
+            a0 = end
+            is_start = false
+            continue
+        }
+        // V_R(2): 000011
+        if (b7 >> 1u32) == 0b000011u32 {
+            br.skip_bits(6u64)
+            let b1 = find_b1(ref_line, cols, a0, is_start, cur_color)
+            let end = std.num.min<u64>(b1 + 2u64, cols)
+            for x in a0..end { cur_line[x] = cur_color }
+            a0 = end
+            is_start = false
+            cur_color = if cur_color == 0u8 { 1u8 } else { 0u8 }
+            continue
+        }
+        // V_L(2): 000010
+        if (b7 >> 1u32) == 0b000010u32 {
+            br.skip_bits(6u64)
+            let b1 = find_b1(ref_line, cols, a0, is_start, cur_color)
+            let raw_end = if b1 > 2u64 { b1 - 2u64 } else { 0u64 }
+            let end = std.num.min<u64>(std.num.max<u64>(raw_end, a0), cols)
+            for x in a0..end { cur_line[x] = cur_color }
+            a0 = end
+            is_start = false
+            cur_color = if cur_color == 0u8 { 1u8 } else { 0u8 }
+            continue
+        }
+        // V_R(3): 0000011
+        if b7 == 0b0000011u32 {
+            br.skip_bits(7u64)
+            let b1 = find_b1(ref_line, cols, a0, is_start, cur_color)
+            let end = std.num.min<u64>(b1 + 3u64, cols)
+            for x in a0..end { cur_line[x] = cur_color }
+            a0 = end
+            is_start = false
+            cur_color = if cur_color == 0u8 { 1u8 } else { 0u8 }
+            continue
+        }
+        // V_L(3): 0000010
+        if b7 == 0b0000010u32 {
+            br.skip_bits(7u64)
+            let b1 = find_b1(ref_line, cols, a0, is_start, cur_color)
+            let raw_end = if b1 > 3u64 { b1 - 3u64 } else { 0u64 }
+            let end = std.num.min<u64>(std.num.max<u64>(raw_end, a0), cols)
+            for x in a0..end { cur_line[x] = cur_color }
+            a0 = end
+            is_start = false
+            cur_color = if cur_color == 0u8 { 1u8 } else { 0u8 }
+            continue
+        }
+        return false
+    }
+    true
+}
+
+/// Decode a single 1D-coded line (ITU-T T.4 Group 3 1D).
+/// Returns `false` if we hit EOF/error before decoding pixels.
+priv fn decode_1d_line(
+    mut br: BitReader,
+    cols: u64,
+    mut cur_line: [u8],
+) -> bool {
+    let x: u64 = 0u64
+    let is_white = true
+    let any_run = false
+    while x < cols {
+        if br.eof() {
+            return any_run
+        }
+        match read_run(mut br, is_white) {
+            .Run { len, .. } => {
+                any_run = true
+                let color: u8 = if is_white { 0u8 } else { 1u8 }
+                let end = std.num.min<u64>(x + len, cols)
+                for p in x..end { cur_line[p] = color }
+                x = end
+                is_white = !is_white
+            },
+            .Eol => {
+                return any_run
+            },
+            .Invalid => {
+                return any_run
+            },
+        }
+    }
+    true
+}
+
+/// Pack a decoded line (`0`=white, `1`=black per byte) into PDF 1bpc grayscale packed row.
+/// With `black_is_1 == false` (PDF default), white maps to `1` (255) and black maps to `0` (0).
+/// With `black_is_1 == true`, black maps to `1` (255) and white maps to `0` (0).
+priv fn pack_ccitt_row(cur_line: [u8], cols: u64, black_is_1: bool, mut out: std.bytes.Bytes) {
+    let byte_val: u8 = 0u8
+    let bits_in: u8 = 0u8
+    for x in 0u64..cols {
+        let is_black = cur_line[x] != 0u8
+        let out_bit: u8 = if black_is_1 {
+            if is_black { 1u8 } else { 0u8 }
+        } else {
+            if is_black { 0u8 } else { 1u8 }
+        }
+        byte_val = (byte_val << 1u8) | out_bit
+        bits_in += 1u8
+        if bits_in == 8u8 {
+            out.push_byte(byte_val)
+            byte_val = 0u8
+            bits_in = 0u8
+        }
+    }
+    if bits_in != 0u8 {
+        byte_val = byte_val << (8u8 - bits_in)
+        out.push_byte(byte_val)
+    }
+}
+
+/// Pure-Blood ITU-T T.4 (Group 3 1D/mixed, `K >= 0`) and ITU-T T.6 (Group 4 2D, `K < 0`)
+/// CCITT Fax bi-level decoder.
+/// Returns 1bpc MSB-first packed grayscale bytes (`((columns + 7) / 8) * decoded_rows`).
+pub fn decode_ccitt(raw: [u8], params: CcittParams, limit: u64) -> Vec<u8> fails { autopsy.Error } {
+    if params.columns == 0u64 || params.columns > 32768u64 {
+        fail autopsy.Error.Malformed
+    }
+    let row_bytes = (params.columns + 7u64) / 8u64
+    let max_rows = if params.rows > 0u64 { params.rows } else { 32768u64 }
+    let max_by_limit = if row_bytes > 0u64 { limit / row_bytes } else { 0u64 }
+    let row_cap = std.num.min<u64>(max_rows, max_by_limit)
+    if row_cap == 0u64 {
+        fail autopsy.Error.LimitExceeded
+    }
+
+    let out = std.bytes.Bytes.with_capacity(std.num.min<u64>(row_cap * row_bytes, limit))
+    let ref_line: Vec<u8> = Vec.filled(params.columns, 0u8)
+    let cur_line: Vec<u8> = Vec.filled(params.columns, 0u8)
+    let br = BitReader.new(raw)
+
+    // Group 4 (T.6): K < 0
+    if params.k < 0i64 {
+        for _r in 0u64..row_cap {
+            if br.eof() { break }
+            if params.encoded_byte_align { br.align_byte() }
+            for i in 0u64..params.columns { cur_line[i] = 0u8 }
+            let ok = decode_2d_line(mut br, params.columns, ref_line.view_of(), mut cur_line.items.slice_mut(0u64, params.columns))
+            if !ok { break }
+            pack_ccitt_row(cur_line.view_of(), params.columns, params.black_is_1, mut out)
+            // Swap current into reference for next row.
+            let tmp = ref_line
+            ref_line = cur_line
+            cur_line = tmp
+        }
+        return out.into_vec()
+    }
+
+    // Group 3 (T.4): K == 0 (1D) or K > 0 (mixed 1D/2D).
+    // Consume optional leading EOL before first line.
+    if params.end_of_line {
+        let _ = try_consume_eol(mut br)
+    }
+
+    let r: u64 = 0u64
+    while r < row_cap {
+        if br.eof() { break }
+        if params.encoded_byte_align { br.align_byte() }
+        for i in 0u64..params.columns { cur_line[i] = 0u8 }
+
+        let use_1d = true
+        if params.k > 0i64 {
+            let .Some(tag) = br.read_bit() else { break }
+            use_1d = tag == 1u8
+        }
+
+        let ok = if use_1d {
+            decode_1d_line(mut br, params.columns, mut cur_line.items.slice_mut(0u64, params.columns))
+        } else {
+            decode_2d_line(mut br, params.columns, ref_line.view_of(), mut cur_line.items.slice_mut(0u64, params.columns))
+        }
+        if !ok { break }
+
+        pack_ccitt_row(cur_line.view_of(), params.columns, params.black_is_1, mut out)
+        let tmp = ref_line
+        ref_line = cur_line
+        cur_line = tmp
+        r += 1u64
+
+        // Handle optional trailing EOL / RTC (multiple EOLs).
+        if params.end_of_line || params.end_of_block {
+            if try_consume_eol(mut br) {
+                // Check for second consecutive EOL (EOFB/RTC).
+                if params.end_of_block && try_consume_eol(mut br) {
+                    break
+                }
+            }
+        }
+    }
+
+    out.into_vec()
+}

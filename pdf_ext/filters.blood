@@ -53,8 +53,12 @@ pub fn is_rl_filter(name: str) -> bool {
     name == "RunLengthDecode" || name == "RL"
 }
 
+pub fn is_ccitt_filter(name: str) -> bool {
+    name == "CCITTFaxDecode" || name == "CCF"
+}
+
 pub fn is_unsupported_image_filter(name: str) -> bool {
-    name == "CCITTFaxDecode" || name == "CCF" || name == "JBIG2Decode"
+    name == "JBIG2Decode"
 }
 
 priv fn parm_for_index(doc: pdf.Doc, parms_opt: Option<pdf.ObjId>, idx: u64) -> Option<pdf.ObjId> {
