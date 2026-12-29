@@ -32,6 +32,7 @@ pub fn ToUnicodeMap.new() -> ToUnicodeMap {
 pub struct FontInfo {
     pub is_cid: bool
     pub is_identity: bool
+    pub is_jis_hv: bool
     pub to_unicode: Option<ToUnicodeMap>
     pub encoding: Option<EncodingTable>
     pub widths: Map<u32, f64>
@@ -43,6 +44,7 @@ pub fn FontInfo.fallback() -> FontInfo {
     FontInfo {
         is_cid: false,
         is_identity: false,
+        is_jis_hv: false,
         to_unicode: .None,
         encoding: .Some(encoding_from_name("WinAnsiEncoding")),
         widths: Map.new(),
@@ -386,6 +388,8 @@ pub fn decode_text_bytes_into(font: FontInfo, raw: [u8], mut out: std.bytes.Byte
     if font.is_cid {
         if font.is_identity {
             decode_utf16be_into(raw, mut out)
+        } else if font.is_jis_hv {
+            decode_jis_hv_into(raw, mut out)
         } else {
             let i: u64 = 0u64
             while i + 1u64 < raw.len() {
@@ -412,6 +416,35 @@ pub fn decode_text_bytes_into(font: FontInfo, raw: [u8], mut out: std.bytes.Byte
     out.push_str(decode_pdf_text_string(raw))
 }
 
+priv fn decode_jis_hv_into(raw: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i + 1u64 < n {
+        let hi = raw[i]
+        let lo = raw[i + 1u64]
+        i += 2u64
+        if hi == 0x24u8 && lo >= 0x21u8 && lo <= 0x73u8 {
+            // JIS X 0208 hiragana -> U+3041..=U+3093
+            push_unicode_scalar(mut out, 0x3041u32 + (lo - 0x21u8).to_u32())
+        } else if hi == 0x25u8 && lo >= 0x21u8 && lo <= 0x76u8 {
+            // JIS X 0208 katakana -> U+30A1..=U+30F6
+            push_unicode_scalar(mut out, 0x30A1u32 + (lo - 0x21u8).to_u32())
+        } else if hi == 0x23u8 && lo >= 0x21u8 && lo <= 0x7Eu8 {
+            // Fullwidth ASCII -> U+FF01..=U+FF5E
+            push_unicode_scalar(mut out, 0xFF01u32 + (lo - 0x21u8).to_u32())
+        } else if hi == 0x21u8 {
+            match lo {
+                0x21u8 => push_unicode_scalar(mut out, 0x3000u32),
+                0x22u8 => push_unicode_scalar(mut out, 0x3001u32),
+                0x23u8 => push_unicode_scalar(mut out, 0x3002u32),
+                0x24u8 => push_unicode_scalar(mut out, 0xFF0Cu32),
+                0x25u8 => push_unicode_scalar(mut out, 0xFF0Eu32),
+                _ => {},
+            }
+        }
+    }
+}
+
 /// Decode content-stream string bytes using the active `FontInfo`.
 pub fn decode_text_bytes(font: FontInfo, raw: [u8]) -> str {
     if raw.is_empty() { return "" }
@@ -435,6 +468,7 @@ pub fn load_font_info(
     }
     let is_cid = subtype == "Type0"
     let is_identity = false
+    let is_jis_hv = false
 
     if is_cid {
         if pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), resolved, "Encoding") is .Some(eid) {
@@ -442,6 +476,8 @@ pub fn load_font_info(
             if obj_name_str(data, doc, er) is .Some(ename) {
                 if ename == "Identity-H" || ename == "Identity-V" {
                     is_identity = true
+                } else if ename == "H" || ename == "V" {
+                    is_jis_hv = true
                 }
             }
         }
@@ -538,6 +574,7 @@ pub fn load_font_info(
     FontInfo {
         is_cid,
         is_identity,
+        is_jis_hv,
         to_unicode,
         encoding,
         widths,

@@ -482,6 +482,137 @@ priv fn parse_matrix_array(data: [u8], mut doc: pdf.Doc, arr_id: pdf.ObjId) -> O
     .Some(Matrix { a, b, c, d, e, f })
 }
 
+/// Scan from `start` to the matching `endstream` marker, trimming one trailing EOL.
+priv fn slice_stream_to_endstream(data: [u8], start: u64, limit: u64) -> Option<[u8]> {
+    let es = pdf_find_bytes_from(data, "endstream", start)?
+    let end = es
+    if end > start && data[end - 1u64] == '\n' {
+        end -= 1u64
+        if end > start && data[end - 1u64] == '\r' {
+            end -= 1u64
+        }
+    } else if end > start && data[end - 1u64] == '\r' {
+        end -= 1u64
+    }
+    if end - start > limit { return .None }
+    .Some(data[start..end])
+}
+
+/// Safe bounded fallback for indirect content streams whose declared `/Length`
+/// does not match the actual distance to `endstream` (e.g. hand-crafted PDFs).
+priv fn recover_stream_by_obj_num(data: [u8], obj_num: u32, limit: u64) -> Option<Vec<u8>> {
+    let n = data.len()
+    let prefix = "${obj_num} "
+    let pbytes = std.bytes.of_str(prefix)
+    let plen = pbytes.len()
+    let pos: u64 = 0u64
+    while pos + plen + 5u64 <= n {
+        let idx = pdf_find_bytes_from(data, prefix, pos)?
+        let at_line_start = idx == 0u64 || data[idx - 1u64] == '\n' || data[idx - 1u64] == '\r' || data[idx - 1u64] == ' ' || data[idx - 1u64] == '\t'
+        if !at_line_start {
+            pos = idx + 1u64
+            continue
+        }
+        let after_num = idx + plen
+        let gen_opt = pdf_parse_u64_at(data, after_num)
+        let .Some((_, p2)) = gen_opt else {
+            pos = idx + 1u64
+            continue
+        }
+        let p3 = p2
+        while p3 < n && pdf_is_ws(data[p3]) { p3 += 1u64 }
+        if p3 + 3u64 > n || !std.bytes.eq(data[p3..p3 + 3u64], "obj") {
+            pos = idx + 1u64
+            continue
+        }
+        let body_start = p3 + 3u64
+        let stream_kw = pdf_find_bytes_from(data, "stream", body_start)?
+        // Ensure we didn't skip past `endobj`.
+        if pdf_find_bytes_from(data[body_start..stream_kw], "endobj", 0u64) is .Some(_) {
+            return .None
+        }
+        let st_after = stream_kw + 6u64
+        let st_start = if st_after + 1u64 < n && data[st_after] == '\r' && data[st_after + 1u64] == '\n' {
+            st_after + 2u64
+        } else if st_after < n && (data[st_after] == '\n' || data[st_after] == '\r') {
+            st_after + 1u64
+        } else {
+            return .None
+        }
+        let span = slice_stream_to_endstream(data, st_start, limit)?
+        let dict_slice = data[body_start..stream_kw]
+        if pdf_find_bytes_from(dict_slice, "/Filter", 0u64) is .None {
+            let v: Vec<u8> = Vec.with_capacity(span.len())
+            v.push_bytes(span)
+            return .Some(v)
+        }
+        if pdf_find_bytes_from(dict_slice, "FlateDecode", 0u64) is .Some(_) || pdf_find_bytes_from(dict_slice, "/Fl", 0u64) is .Some(_) {
+            let opts = std.compress.deflate.Options { max_out: limit, max_blocks: pdf.MAX_DEFLATE_BLOCKS, size_hint: 0u64 }
+            if (try std.compress.deflate.inflate_zlib(span, opts)) is .Ok(dec) {
+                return .Some(dec)
+            }
+        }
+        if pdf_find_bytes_from(dict_slice, "ASCIIHexDecode", 0u64) is .Some(_) || pdf_find_bytes_from(dict_slice, "/AHx", 0u64) is .Some(_) {
+            if (try decode_ascii_hex(span, limit)) is .Ok(dec) {
+                return .Some(dec)
+            }
+        }
+        if pdf_find_bytes_from(dict_slice, "ASCII85Decode", 0u64) is .Some(_) || pdf_find_bytes_from(dict_slice, "/A85", 0u64) is .Some(_) {
+            if (try decode_ascii85(span, limit)) is .Ok(dec) {
+                return .Some(dec)
+            }
+        }
+        if pdf_find_bytes_from(dict_slice, "LZWDecode", 0u64) is .Some(_) || pdf_find_bytes_from(dict_slice, "/LZW", 0u64) is .Some(_) {
+            if (try decode_lzw(span, true, limit)) is .Ok(dec) {
+                return .Some(dec)
+            }
+        }
+        if pdf_find_bytes_from(dict_slice, "RunLengthDecode", 0u64) is .Some(_) || pdf_find_bytes_from(dict_slice, "/RL", 0u64) is .Some(_) {
+            if (try decode_run_length(span, limit)) is .Ok(dec) {
+                return .Some(dec)
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn decode_stream_with_fallback(
+    data: [u8],
+    doc: pdf.Doc,
+    dict: pdf.ObjId,
+    data_src: pdf.SpanSrc,
+    data_start: u64,
+    data_len: u64,
+    limit: u64,
+) -> Vec<u8> fails { autopsy.Error } {
+    let raw = stream_raw_bytes(data, doc.arena.pool(), doc.objstm_pool.view_of(), data_src, data_start, data_len)
+    match try decode_stream(data, doc, dict, raw, limit) {
+        .Ok(dec) => {
+            if !dec.is_empty() || !(data_src is .Main) {
+                return dec
+            }
+            // Empty decode on a main-file stream: check if raw span was truncated.
+            if slice_stream_to_endstream(data, data_start, limit) is .Some(full_raw) && full_raw.len() > raw.len() {
+                if (try decode_stream(data, doc, dict, full_raw, limit)) is .Ok(rec) {
+                    return rec
+                }
+            }
+            dec
+        },
+        .Err(e) => {
+            if data_src is .Main {
+                if slice_stream_to_endstream(data, data_start, limit) is .Some(full_raw) {
+                    if (try decode_stream(data, doc, dict, full_raw, limit)) is .Ok(rec) {
+                        return rec
+                    }
+                }
+            }
+            fail e
+        },
+    }
+}
+
 /// Concatenate a page's `/Contents` stream (or array of streams) into a single buffer.
 pub fn collect_page_contents(
     data: [u8],
@@ -493,13 +624,22 @@ pub fn collect_page_contents(
     let .Some(cref) = pdf.dict_get(data, doc.arena, os, page_dict, "Contents") else {
         return []
     }
-    let cid = pdf.resolve_obj(data, mut doc, cref) catch { e => fail map_pdf_err(e) }
+    let cid = match try pdf.resolve_obj(data, mut doc, cref) {
+        .Ok(v) => v,
+        .Err(e) => {
+            if pdf.arena_get(doc.arena, cref) is .Ref { num, .. } {
+                if recover_stream_by_obj_num(data, num, limit) is .Some(rec) {
+                    return rec
+                }
+            }
+            fail map_pdf_err(e)
+        },
+    }
     let out = std.bytes.Bytes.new()
 
     match pdf.arena_get(doc.arena, cid) {
         .Stream { dict, data_src, data_start, data_len } => {
-            let raw = stream_raw_bytes(data, doc.arena.pool(), doc.objstm_pool.view_of(), data_src, data_start, data_len)
-            let dec = decode_stream(data, doc, dict, raw, limit)?
+            let dec = decode_stream_with_fallback(data, doc, dict, data_src, data_start, data_len, limit)?
             out.push_bytes(dec.view_of())
         },
         .Array { start, len } => {
@@ -512,12 +652,25 @@ pub fn collect_page_contents(
                 []
             }
             for item_id in items.view_of() {
-                let sid = match try pdf.resolve_obj(data, mut doc, item_id) { .Ok(v) => v, .Err(_) => continue }
+                let rem = if out.len() < limit { limit - out.len() } else { 0u64 }
+                if rem == 0u64 { fail autopsy.Error.LimitExceeded }
+                let sid = match try pdf.resolve_obj(data, mut doc, item_id) {
+                    .Ok(v) => v,
+                    .Err(_) => {
+                        if pdf.arena_get(doc.arena, item_id) is .Ref { num, .. } {
+                            if recover_stream_by_obj_num(data, num, rem) is .Some(rec) {
+                                out.push_bytes(rec.view_of())
+                                out.push_byte('\n')
+                            }
+                        }
+                        continue
+                    },
+                }
                 if pdf.arena_get(doc.arena, sid) is .Stream { dict, data_src, data_start, data_len } {
-                    let raw = stream_raw_bytes(data, doc.arena.pool(), doc.objstm_pool.view_of(), data_src, data_start, data_len)
-                    let rem = if out.len() < limit { limit - out.len() } else { 0u64 }
-                    if rem == 0u64 { fail autopsy.Error.LimitExceeded }
-                    let dec = match try decode_stream(data, doc, dict, raw, rem) { .Ok(v) => v, .Err(_) => continue }
+                    let dec = match try decode_stream_with_fallback(data, doc, dict, data_src, data_start, data_len, rem) {
+                        .Ok(v) => v,
+                        .Err(_) => continue,
+                    }
                     out.push_bytes(dec.view_of())
                     out.push_byte('\n')
                 }
