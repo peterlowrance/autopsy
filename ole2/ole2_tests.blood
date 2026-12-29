@@ -428,3 +428,16 @@ test "tika real corpus OneNote Publisher Visio PST" {
         assert pst2_out.metadata.page_count is .Some(_)
     }
 }
+
+test "pst bbt and nbt walkers reject u64 max ib without overflow" {
+    let dummy = Vec.filled<u8>(1024u64, 0u8)
+    let bbt: Map<u64, PstBbtEntry> = Map.new()
+    let visited_b: Set<u64> = Set.new()
+    walk_pst_bbt(dummy.view_of(), std.u64.MAX - 10u64, true, 0u64, mut bbt, mut visited_b)
+    assert bbt.len() == 0u64
+
+    let nbts: Vec<PstNbtEntry> = []
+    let visited_n: Set<u64> = Set.new()
+    walk_pst_nbt(dummy.view_of(), std.u64.MAX - 10u64, true, 0u64, mut nbts, mut visited_n)
+    assert nbts.len() == 0u64
+}

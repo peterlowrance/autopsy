@@ -13,14 +13,19 @@ Autopsy is a pure-Blood, zero-IO, OCR-free document detection and extraction lib
 
 ## Supported Formats
 
-| Family | Formats |
+| Family | Formats & Depth Features |
 |---|---|
-| **PDF** | `application/pdf` (text extraction with reading-order assembly, ToUnicode/encoding decoding, image XObject extraction, `FlateDecode`/`LZW`/`ASCII85`/`ASCIIHex`/`DCT`/`JPX` filters, `needs_ocr` accounting) |
-| **OOXML** | `.docx`, `.xlsx`, `.pptx` (plus metadata, Markdown tables, speaker notes, embedded media) |
-| **ODF & EPUB** | `.odt`, `.ods`, `.odp`, `.epub` (metadata, styles/lists/tables, safe repeat caps, speaker notes, embedded pictures) |
-| **OLE2 / CFB** | `.doc`, `.xls`, `.ppt`, `.msg` (plus `application/x-ole-storage` auto-dispatch) |
-| **Web, Email & Text** | `.html`, `.xhtml`, `.xml`, `.eml`, `.rtf`, `.csv`, `.json`, `.txt`, `.md` |
-| **Standalone Images** | `.jpg`, `.png`, `.webp`, `.gif`, `.tiff`, `.bmp`, `.svg` (header/viewport probe + passthrough) |
+| **PDF** | `application/pdf` (reading-order text, ToUnicode/encoding decoding, `Flate`/`LZW`/`ASCII85`/`ASCIIHex`/`DCT`/`JPX` filters, **CCITTFax G3/G4 -> PNG**, **AcroForms**, **XFA**, **page annotations & links**, **embedded file attachments**, **Standard Security Handler V=1/2/4 decryption (RC4-40/128, AES-128-CBC) with empty-password auto-unlock**, `needs_ocr` accounting) |
+| **OOXML** | `.docx`, `.xlsx`, `.pptx`, **`.xlsb`** (BIFF12), **`.vsdx`** (Visio), **`.xps`** (OpenXPS) — metadata, Markdown tables, speaker notes, **embedded OLE objects**, **WMF/EMF metafile text & preservation** |
+| **Apple iWork** | **`.pages`**, **`.numbers`**, **`.key`** (modern IWA/Snappy + legacy XML) |
+| **ODF & EPUB** | `.odt`, `.ods`, `.odp`, `.epub`, flat ODF (**`.fodt`**, **`.fods`**, **`.fodp`**) |
+| **Legacy Microsoft / OLE2** | `.doc`, `.xls`, `.ppt`, `.msg` (incl. **RTF `\fromhtml1`**), **`.one`** (OneNote), **`.pub`** (Publisher), **`.vsd`** (Visio), **`.pst`** (Outlook PST), plus `application/x-ole-storage` auto-dispatch |
+| **E-books, Archives & Misc** | **`.ipynb`**, **`.mbox`**, **`.tnef`** (`winmail.dat`), **`.ics`**, **`.vcf`**, **`.wpd`**, **`.hwp`**, **`.chm`**, **`.mobi`**, **`.fb2`**, **`.rss`**, **`.atom`**, **`.srt`**, **`.vtt`**, **`.warc`**, **`.wacz`** |
+| **Data, Media & Code** | **`.parquet`**, **`.arrow`**, **`.sqlite`**, **`.flac`**, **`.mp3`**, **`.ogg`**, **`.mp4`**, **`.m4a`**, **`.wav`**, **ELF / Mach-O / PE**, **source code** |
+| **Web, Email & Text** | `.html` (with optional **`readability: true`** boilerplate stripping), `.xhtml`, `.xml`, `.eml`, `.rtf` (with **embedded `\objdata` image extraction**), `.csv`, `.tsv`, `.yaml`, `.toml`, `.json`, `.txt`, `.md` |
+| **Standalone Images** | `.jpg`, `.png`, `.webp`, `.gif`, `.tiff`, `.bmp`, `.svg`, **`.heic`**, **`.heif`**, **`.avif`**, **`.jxl`**, **`.psd`**, **`.ico`** (header/viewport probe + **EXIF / XMP / IPTC** metadata + passthrough) |
+
+> **Security note on PDF decryption:** PDF Standard Security Handler decryption (`RC4-40/128`, `AES-128-CBC`) is implemented strictly for **reading** user-provided documents (including empty-password auto-unlock for owner-only permissions restrictions). Blood's cryptography (`std.crypto`) and these pure-Blood decryption helpers are pre-alpha and unaudited — do not rely on them for security-critical encryption.
 
 ## Usage
 
@@ -33,13 +38,15 @@ pub fn parse_doc(bytes: [u8]) -> str fails { autopsy.Error } {
 }
 ```
 
-For custom options (for example, disabling image extraction):
+For custom options (for example, providing a PDF password or enabling HTML readability mode):
 
 ```blood
 let opts = autopsy.Options {
-    extract_images: false,
+    extract_images: true,
     mime_hint: .None,
     filename_hint: .None,
+    password: .Some("secret"),
+    readability: true,
     limits: autopsy.Limits.default(),
 }
 let doc = autopsy.extract_with(bytes, opts)?

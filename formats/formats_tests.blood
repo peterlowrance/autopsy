@@ -405,3 +405,22 @@ test "tika corpus: rss, atom, srt, vtt, warc, wacz" {
         assert checked == 7u64
     }
 }
+
+test "chm lzx_build_tree rejects oversubscribed lengths without OOB panic" {
+    let lens = Vec.filled<u8>(20u64, 1u8)
+    let tree = lzx_build_tree(lens)
+    assert tree.max_len == 0u64
+}
+
+test "chm rejects u64 max dir_off and dir_len without overflow" {
+    let hdr = std.bytes.Bytes.new()
+    hdr.push_str("ITSF")
+    hdr.push_u32_le(3u32)
+    hdr.push_u32_le(96u32)
+    hdr.push_bytes([0u8; 60])
+    hdr.push_u64_le(std.u64.MAX)
+    hdr.push_u64_le(std.u64.MAX)
+    hdr.push_u64_le(0u64)
+    let res = try extract(hdr.into_vec().view_of(), "application/vnd.ms-htmlhelp", autopsy.Options.default())
+    assert res is .Err(autopsy.Error.Malformed)
+}

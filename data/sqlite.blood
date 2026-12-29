@@ -189,10 +189,11 @@ fn walk_table_btree(
     page_no: u32,
     is_page1: bool,
     max_rows: u64,
+    depth: u64,
     mut visited: Set<u32>,
     mut out_rows: Vec<Vec<str>>,
 ) {
-    if page_no == 0u32 || out_rows.len() >= max_rows {
+    if page_no == 0u32 || depth > 64u64 || out_rows.len() >= max_rows {
         return
     }
     if !visited.insert(page_no) {
@@ -221,10 +222,10 @@ fn walk_table_btree(
             let cell_off = pg_off + cell_rel
             if cell_off + 4u64 > data.len() { continue }
             let child_pg = rd_u32_be(data, cell_off)
-            walk_table_btree(data, page_size, usable_size, child_pg, false, max_rows, mut visited, mut out_rows)
+            walk_table_btree(data, page_size, usable_size, child_pg, false, max_rows, depth + 1u64, mut visited, mut out_rows)
         }
         let right_pg = rd_u32_be(data, hdr_off + 8u64)
-        walk_table_btree(data, page_size, usable_size, right_pg, false, max_rows, mut visited, mut out_rows)
+        walk_table_btree(data, page_size, usable_size, right_pg, false, max_rows, depth + 1u64, mut visited, mut out_rows)
     } else if pg_type == 0x0Du8 { // Leaf table B-tree page
         let ptr_off = hdr_off + 8u64
         let max_local = if usable_size > 35u64 { usable_size - 35u64 } else { 0u64 }
@@ -298,7 +299,7 @@ pub fn extract_sqlite(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput 
 
     let visited_master: Set<u32> = Set.new()
     let master_rows: Vec<Vec<str>> = []
-    walk_table_btree(data, page_size, usable_size, 1u32, true, 256u64, mut visited_master, mut master_rows)
+    walk_table_btree(data, page_size, usable_size, 1u32, true, 256u64, 0u64, mut visited_master, mut master_rows)
 
     let pages: Vec<autopsy.Page> = []
     let all_buf = std.bytes.Bytes.with_capacity(2048u64)
@@ -326,7 +327,7 @@ pub fn extract_sqlite(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput 
         let visited_t: Set<u32> = Set.new()
         let trows: Vec<Vec<str>> = []
         if root_pg > 0u32 {
-            walk_table_btree(data, page_size, usable_size, root_pg, false, 200u64, mut visited_t, mut trows)
+            walk_table_btree(data, page_size, usable_size, root_pg, false, 200u64, 0u64, mut visited_t, mut trows)
         }
 
         if !trows.is_empty() {

@@ -110,3 +110,76 @@ test "integration generic zip returns UnsupportedFormat" {
     let res = try extract(empty_zip.view_of())
     assert res is .Err(Error.UnsupportedFormat)
 }
+
+priv fn check_e2e_with_hint(path: str, hint: str, expect_mime: str) needs { std.sys.Fs } fails { std.sys.IoError, Error, std.json.Bad } {
+    let raw = std.sys.Fs.read(path)?
+    let opts = Options {
+        limits: Limits.default(),
+        extract_images: true,
+        filename_hint: .Some(hint.clone()),
+        mime_hint: .None,
+        password: .None,
+        readability: false,
+    }
+    let doc = extract_with(raw.view_of(), opts)?
+    assert doc.mime_type == expect_mime
+    let j = to_json(doc)
+    let decoded = std.json.decode<JsonDocument>(j)?
+    assert decoded.mime_type == expect_mime
+}
+
+test "integration e2e v0.2 new formats and depth features" {
+    let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/"
+    let itest = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-integration-tests/src/test/resources/test-documents/"
+    provide { std.sys.Host } {
+        // PDF depth: empty-password auto-unlock + AcroForm
+        check_e2e("${base}tika-parser-pdf-module/src/test/resources/test-documents/testPDF_protected.pdf", "application/pdf")?
+        check_e2e("${base}tika-parser-pdf-module/src/test/resources/test-documents/testPDF_acroform3.pdf", "application/pdf")?
+
+        // OOXML depth: .xlsb, .vsdx, .xps
+        check_e2e("${base}tika-parser-microsoft-module/src/test/resources/test-documents/testEXCEL.xlsb", "application/vnd.ms-excel.sheet.binary.macroenabled.12")?
+        check_e2e("${base}tika-parser-microsoft-module/src/test/resources/test-documents/testVISIO.vsdx", "application/vnd.ms-visio.drawing.main+xml")?
+        check_e2e("${base}tika-parser-microsoft-module/src/test/resources/test-documents/testXPS_various.xps", "application/vnd.ms-xpsdocument")?
+
+        // Legacy Microsoft depth: .one, .pub, .vsd, .pst
+        check_e2e("${base}tika-parser-microsoft-module/src/test/resources/test-documents/testOneNote.one", "application/onenote")?
+        check_e2e("${base}tika-parser-microsoft-module/src/test/resources/test-documents/testPUBLISHER.pub", "application/x-mspublisher")?
+        check_e2e("${base}tika-parser-microsoft-module/src/test/resources/test-documents/testVISIO.vsd", "application/vnd.visio")?
+        check_e2e("${base}tika-parser-microsoft-module/src/test/resources/test-documents/testPST.pst", "application/vnd.ms-outlook-pst")?
+
+        // Apple iWork
+        check_e2e_with_hint("${base}tika-parser-apple-module/src/test/resources/test-documents/testPages.pages", "testPages.pages", "application/vnd.apple.pages")?
+        check_e2e_with_hint("${base}tika-parser-apple-module/src/test/resources/test-documents/testNumbers.numbers", "testNumbers.numbers", "application/vnd.apple.numbers")?
+        check_e2e_with_hint("${base}tika-parser-apple-module/src/test/resources/test-documents/testKeynote.key", "testKeynote.key", "application/vnd.apple.keynote")?
+
+        // Misc formats: ipynb, mbox, chm, hwp, mobi, fb2, wpd, tnef, ics, warc
+        check_e2e("${base}tika-parser-miscoffice-module/src/test/resources/test-documents/testJupyter.ipynb", "application/x-ipynb+json")?
+        check_e2e_with_hint("${base}tika-parser-mail-module/src/test/resources/test-documents/simple.mbox", "simple.mbox", "application/mbox")?
+        check_e2e("${base}tika-parser-microsoft-module/src/test/resources/test-documents/testChm.chm", "application/vnd.ms-htmlhelp")?
+        check_e2e("${base}tika-parser-miscoffice-module/src/test/resources/test-documents/testHWP_5.0.hwp", "application/x-hwp")?
+        check_e2e("${base}tika-parser-miscoffice-module/src/test/resources/test-documents/testMOBI.mobi", "application/x-mobipocket-ebook")?
+        check_e2e("${base}tika-parser-xml-module/src/test/resources/test-documents/test.fb2", "application/x-fictionbook+xml")?
+        check_e2e("${base}tika-parser-miscoffice-module/src/test/resources/test-documents/testWordPerfect.wpd", "application/vnd.wordperfect")?
+        check_e2e("${base}tika-parser-microsoft-module/src/test/resources/test-documents/testWINMAIL.dat", "application/vnd.ms-tnef")?
+        check_e2e("${itest}testICalendar_w_prodId.ics", "text/calendar")?
+        check_e2e("${base}tika-parser-webarchive-module/src/test/resources/test-documents/testWARC_multiple.warc", "application/warc")?
+
+        // Media & HTML readability mode
+        check_e2e("${base}tika-parser-audiovideo-module/src/test/resources/test-documents/testMP3id3v2.mp3", "audio/mpeg")?
+        check_e2e("${base}tika-parser-audiovideo-module/src/test/resources/test-documents/testFLAC.flac", "audio/flac")?
+        check_e2e("${base}tika-parser-audiovideo-module/src/test/resources/test-documents/testMP4Video.mp4", "video/mp4")?
+
+        let html = "<html><body><nav>Menu Home About</nav><article><p>Main article body with plenty of useful text for readability extraction mode to prefer.</p></article><footer>Copyright 2026</footer></body></html>"
+        let ropts = Options {
+            limits: Limits.default(),
+            extract_images: true,
+            filename_hint: .Some("article.html"),
+            mime_hint: .Some("text/html"),
+            password: .None,
+            readability: true,
+        }
+        let hdoc = extract_with(std.bytes.of_str(html).view_of(), ropts)?
+        assert hdoc.content.contains("Main article body")
+        assert !hdoc.content.contains("Menu Home About")
+    }
+}

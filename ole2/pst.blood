@@ -112,7 +112,7 @@ priv fn walk_pst_bbt(
     mut bbt: Map<u64, PstBbtEntry>,
     mut visited: Set<u64>,
 ) {
-    if depth > 16u64 || ib + 512u64 > data.len() || visited.contains(ib) {
+    if depth > 16u64 || data.len() < 512u64 || ib > data.len() - 512u64 || visited.contains(ib) {
         return
     }
     let _ = visited.insert(ib)
@@ -169,7 +169,7 @@ priv fn walk_pst_nbt(
     mut nbts: Vec<PstNbtEntry>,
     mut visited: Set<u64>,
 ) {
-    if depth > 16u64 || ib + 512u64 > data.len() || visited.contains(ib) || nbts.len() >= 100000u64 {
+    if depth > 16u64 || data.len() < 512u64 || ib > data.len() - 512u64 || visited.contains(ib) || nbts.len() >= 100000u64 {
         return
     }
     let _ = visited.insert(ib)
@@ -257,8 +257,10 @@ priv fn read_pst_data_block(
                 (read_u32_le(raw, off) ?? 0u32).to_u64()
             }
             if cbid != 0u64 && (cbid & 0x02u64) == 0u64 {
+                let rem = max_bytes - out.len()
                 if read_pst_data_block(data, cbid, bbt, b_crypt, is_unicode, max_bytes) is .Some(chunk) {
-                    out.push_bytes(chunk.view_of())
+                    let take = if chunk.len() <= rem { chunk.len() } else { rem }
+                    out.push_bytes(chunk.view_of()[0u64..take])
                 }
             }
         }

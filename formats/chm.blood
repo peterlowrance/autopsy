@@ -153,22 +153,34 @@ fn lzx_build_tree(lens: Vec<u8>) -> LzxTree {
         }
     }
     let next_code = Vec.filled<u32>(17u64, 0u32)
-    let code: u32 = 0u32
-    for bits in 1..17 {
-        code = (code + counts[bits - 1]) << 1u32
-        next_code[bits] = code
+    let code: u64 = 0u64
+    let oversub = for bits in 1..17 {
+        code = (code + counts[bits - 1].to_u64()) << 1u64
+        if code > (1u64 << bits) {
+            break true
+        }
+        next_code[bits] = code.to_u32()
+    } else {
+        false
+    }
+    let table_bits: u64 = 12u64
+    let table_size: u64 = 1u64 << table_bits
+    let table = Vec.filled<u32>(table_size, 0u32)
+    if oversub {
+        return LzxTree { lens: [], codes: [], max_len: 0u64, table: table }
     }
     let codes = Vec.filled<u32>(n, 0u32)
     for i in 0..n {
         let l = lens[i].to_u64()
         if l > 0u64 && l <= 16u64 {
-            codes[i] = next_code[l]
-            next_code[l] = next_code[l] + 1u32
+            let nc = next_code[l]
+            if nc.to_u64() >= (1u64 << l) {
+                return LzxTree { lens: [], codes: [], max_len: 0u64, table: Vec.filled<u32>(table_size, 0u32) }
+            }
+            codes[i] = nc
+            next_code[l] = nc + 1u32
         }
     }
-    let table_bits: u64 = 12u64
-    let table_size: u64 = 1u64 << table_bits
-    let table = Vec.filled<u32>(table_size, 0u32)
     for i in 0..n {
         let l = lens[i].to_u64()
         if l > 0u64 && l <= table_bits {
@@ -176,6 +188,9 @@ fn lzx_build_tree(lens: Vec<u8>) -> LzxTree {
             let shift = table_bits - l
             let base = c << shift
             let span = 1u64 << shift
+            if base > table_size || span > table_size - base {
+                return LzxTree { lens: [], codes: [], max_len: 0u64, table: Vec.filled<u32>(table_size, 0u32) }
+            }
             let packed = (i.to_u32() << 5u32) | l.to_u32()
             for j in 0..span {
                 table[base + j] = packed
@@ -448,13 +463,16 @@ pub fn extract_chm(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
     // Section table at offset 0x40 (dir section is index 1)
     let dir_off = read_u64_le(data, 72u64) ?? 0u64
     let dir_len = read_u64_le(data, 80u64) ?? 0u64
-    let data_off = if version >= 3u32 && data.len() >= 96u64 {
-        read_u64_le(data, 88u64) ?? (dir_off + dir_len)
-    } else {
-        dir_off + dir_len
+    if data.len() < 84u64 || dir_off > data.len() - 84u64 || dir_off > data.len() || dir_len > data.len() - dir_off {
+        fail autopsy.Error.Malformed
     }
-
-    if dir_off + 84u64 > data.len() || dir_off + dir_len > data.len() {
+    let dir_end = dir_off + dir_len
+    let data_off = if version >= 3u32 && data.len() >= 96u64 {
+        read_u64_le(data, 88u64) ?? dir_end
+    } else {
+        dir_end
+    }
+    if data_off > data.len() {
         fail autopsy.Error.Malformed
     }
     // Verify "ITSP" directory header
@@ -466,7 +484,7 @@ pub fn extract_chm(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
     let first_pmgl = (read_u32_le(data, dir_off + 32u64) ?? 0u32).to_u64()
     let last_pmgl = (read_u32_le(data, dir_off + 36u64) ?? 0u32).to_u64()
     let num_chunks = (read_u32_le(data, dir_off + 44u64) ?? 0u32).to_u64()
-    if chunk_size < 64u64 || chunk_size > 65536u64 {
+    if chunk_size < 64u64 || chunk_size > 65536u64 || itsp_hdr_len > dir_len {
         fail autopsy.Error.Malformed
     }
 
@@ -480,8 +498,11 @@ pub fn extract_chm(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
     }
     let ci = first_pmgl
     while ci < end_chunk && entries.len() < max_entries {
+        if ci > (dir_end - chunks_base) / chunk_size {
+            break
+        }
         let cstart = chunks_base + ci * chunk_size
-        if cstart + chunk_size > dir_off + dir_len {
+        if cstart > dir_end || chunk_size > dir_end - cstart {
             break
         }
         chm_parse_pmgl(data, cstart, chunk_size, mut entries, max_entries)
@@ -499,8 +520,8 @@ pub fn extract_chm(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
     let html_count: u64 = 0u64
     for e in entries.view_of() {
         if e.section == 0u64 && e.length > 0u64 {
-            let abs_off = data_off + e.offset
-            if abs_off + e.length <= data.len() {
+            if e.offset <= data.len() - data_off && e.length <= data.len() - data_off - e.offset {
+                let abs_off = data_off + e.offset
                 let slice = data[abs_off..abs_off + e.length]
                 if is_html_entry_name(e.name) {
                     html_count += 1u64
@@ -537,12 +558,12 @@ pub fn extract_chm(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
     // Attempt MSCompressed section 1 LZX decompression
     let content_entry_opt = chm_find_entry(entries.view_of(), "::DataSpace/Storage/MSCompressed/Content")
     if (content_entry_opt) is .Some(ce) {
-        let abs_off = data_off + ce.offset
-        if abs_off + ce.length <= data.len() && ce.length > 0u64 {
+        if ce.length > 0u64 && ce.offset <= data.len() - data_off && ce.length <= data.len() - data_off - ce.offset {
+            let abs_off = data_off + ce.offset
             let window_size: u64 = 65536u64
             if (chm_find_entry(entries.view_of(), "::DataSpace/Storage/MSCompressed/ControlData")) is .Some(ctrl_e) {
-                let co = data_off + ctrl_e.offset
-                if co + 24u64 <= data.len() && ctrl_e.length >= 24u64 {
+                if ctrl_e.length >= 24u64 && ctrl_e.offset <= data.len() - data_off && 24u64 <= data.len() - data_off - ctrl_e.offset {
+                    let co = data_off + ctrl_e.offset
                     let w_code = (read_u32_le(data, co + 16u64) ?? 1u32).to_u64()
                     if w_code >= 1u64 && w_code <= 64u64 {
                         window_size = w_code * 32768u64
@@ -554,7 +575,7 @@ pub fn extract_chm(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
             if !decomp.is_empty() {
                 for e in entries.view_of() {
                     if e.section == 1u64 && e.length > 0u64 && is_html_entry_name(e.name) {
-                        if e.offset + e.length <= decomp.len() {
+                        if e.offset <= decomp.len() && e.length <= decomp.len() - e.offset {
                             html_count += 1u64
                             let parsed = try {
                                 autopsy.text.extract(decomp[e.offset..e.offset + e.length], "text/html", opts)?
