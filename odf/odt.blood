@@ -30,7 +30,9 @@ pub fn extract_odt(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
         let link_href: Option<str> = .None
         let link_buf = std.bytes.Bytes.new()
         let page_num: u64 = 1
-        let in_note = false
+        let note_depth: u64 = 0u64
+        let in_note_p = false
+        let note_buf = std.bytes.Bytes.new()
 
         loop {
             let .Some(tok) = next_token(mut sc) else { break }
@@ -38,7 +40,14 @@ pub fn extract_odt(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
             match tok.kind {
                 xml.TokenKind.StartTag => {
                     let q = tok.qualified(buf)
-                    if std.bytes.eq(q, "text:h") {
+                    if std.bytes.eq(q, "text:note-body") || std.bytes.eq(q, "office:annotation") {
+                        note_depth += 1u64
+                    } else if note_depth > 0u64 {
+                        if std.bytes.eq(q, "text:p") || std.bytes.eq(q, "text:h") {
+                            in_note_p = true
+                            note_buf.clear()
+                        }
+                    } else if std.bytes.eq(q, "text:h") {
                         block_kind = 1u8
                         block_buf.clear()
                         if attr_str(tok, buf, "text:outline-level") is .Some(lv_s) {
@@ -63,8 +72,6 @@ pub fn extract_odt(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
                     } else if std.bytes.eq(q, "text:a") {
                         link_href = attr_str(tok, buf, "xlink:href")
                         link_buf.clear()
-                    } else if std.bytes.eq(q, "text:note-body") || std.bytes.eq(q, "office:annotation") {
-                        in_note = true
                     } else if std.bytes.eq(q, "table:table") {
                         in_table = true
                         table_rows.clear()
@@ -88,7 +95,13 @@ pub fn extract_odt(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
                 },
                 xml.TokenKind.EmptyTag => {
                     let q = tok.qualified(buf)
-                    if std.bytes.eq(q, "text:s") {
+                    if note_depth > 0u64 {
+                        if in_note_p {
+                            if std.bytes.eq(q, "text:s") { note_buf.push_byte(32u8) }
+                            else if std.bytes.eq(q, "text:tab") { note_buf.push_byte(9u8) }
+                            else if std.bytes.eq(q, "text:line-break") { note_buf.push_byte(32u8) }
+                        }
+                    } else if std.bytes.eq(q, "text:s") {
                         let count: u64 = 1
                         if attr_str(tok, buf, "text:c") is .Some(cs) {
                             if parse_u64_opt(cs) is .Some(c) {
@@ -133,17 +146,40 @@ pub fn extract_odt(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
                     }
                 },
                 xml.TokenKind.Text | xml.TokenKind.Cdata => {
-                    if in_cell {
+                    if note_depth > 0u64 {
+                        if in_note_p {
+                            decode_text_into(tok, buf, mut note_buf)
+                        }
+                    } else if in_cell {
                         decode_text_into(tok, buf, mut cell_buf)
                     } else if link_href.is_some() {
                         decode_text_into(tok, buf, mut link_buf)
-                    } else if block_kind != 0u8 || in_note {
+                    } else if block_kind != 0u8 {
                         decode_text_into(tok, buf, mut block_buf)
                     }
                 },
                 xml.TokenKind.EndTag => {
                     let q = tok.qualified(buf)
-                    if std.bytes.eq(q, "text:a") {
+                    if std.bytes.eq(q, "text:note-body") || std.bytes.eq(q, "office:annotation") {
+                        if note_depth > 0u64 {
+                            note_depth -= 1u64
+                        }
+                        if note_depth == 0u64 {
+                            in_note_p = false
+                            note_buf.clear()
+                        }
+                    } else if note_depth > 0u64 {
+                        if (std.bytes.eq(q, "text:p") || std.bytes.eq(q, "text:h")) && in_note_p {
+                            let nt = trim_odf_bytes(note_buf.view_of())
+                            if !nt.is_empty() {
+                                page_buf.push_str("> ")
+                                page_buf.push_bytes(nt)
+                                page_buf.push_str("\n\n")
+                            }
+                            note_buf.clear()
+                            in_note_p = false
+                        }
+                    } else if std.bytes.eq(q, "text:a") {
                         if link_href is .Some(href) {
                             let lt = trim_odf_bytes(link_buf.view_of())
                             if !lt.is_empty() {
@@ -183,10 +219,6 @@ pub fn extract_odt(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
                                     page_buf.push_str("- ")
                                     page_buf.push_bytes(t)
                                     page_buf.push_byte(10u8)
-                                } else if in_note {
-                                    page_buf.push_str("> ")
-                                    page_buf.push_bytes(t)
-                                    page_buf.push_str("\n\n")
                                 } else {
                                     page_buf.push_bytes(t)
                                     page_buf.push_str("\n\n")
@@ -200,8 +232,6 @@ pub fn extract_odt(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
                         if list_depth == 0u64 {
                             page_buf.push_byte(10u8)
                         }
-                    } else if std.bytes.eq(q, "text:note-body") || std.bytes.eq(q, "office:annotation") {
-                        in_note = false
                     } else if (std.bytes.eq(q, "table:table-cell") || std.bytes.eq(q, "table:covered-table-cell")) && in_table {
                         let trimmed = bytes_to_str(trim_odf_bytes(cell_buf.view_of()))
                         if cell_repeat == 1u64 {
@@ -256,6 +286,13 @@ pub fn extract_odt(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
     }
 
     let content = join_pages_content(pages.view_of())
+    if read_entry_opt(archive, "styles.xml", opts) is .Some(sb) {
+        let hf = parse_styles_header_footer(sb.view_of())
+        if !hf.is_empty() {
+            if !content.is_empty() { content.push("\n\n") }
+            content.push(hf)
+        }
+    }
     let images = extract_pictures(archive, opts, image_pages, mut warnings)
     if metadata.page_count.is_none() && !pages.is_empty() {
         metadata.page_count = .Some(pages.len())

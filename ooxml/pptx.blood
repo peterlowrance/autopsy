@@ -126,6 +126,121 @@ fn extract_a_text(xml_bytes: [u8]) -> str {
     out.trim()
 }
 
+fn parse_comment_authors(xml_bytes: [u8]) -> Map<str, str> {
+    let authors: Map<str, str> = Map.new()
+    let sc = xml.Scanner.with_options(xml_opts())
+    sc.push(xml_bytes)
+    sc.finish()
+    loop {
+        let step = sc.next() catch { xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => break }
+        match step {
+            .Token { token } => {
+                if token.kind is .StartTag || token.kind is .EmptyTag {
+                    let buf = sc.buffer()
+                    if tok_local(token, buf) == "cmAuthor" {
+                        let id = attr_by_local(token, buf, "id") ?? ""
+                        let name = attr_by_local(token, buf, "name") ?? ""
+                        let initials = attr_by_local(token, buf, "initials") ?? ""
+                        if !id.is_empty() && !name.is_empty() {
+                            let label = if !initials.is_empty() {
+                                "$name ($initials)"
+                            } else {
+                                name
+                            }
+                            authors.insert(id, label)
+                        }
+                    }
+                }
+            }
+            .NeedMore | .Eof => break,
+        }
+    }
+    authors
+}
+
+fn extract_pptx_comments(
+    archive: zip.Archive,
+    zopts: zip.Options,
+    mut full_parts: Vec<str>,
+) {
+    let authors: Map<str, str> = match read_entry_opt(archive, "ppt/commentAuthors.xml", zopts) {
+        .Some(b) => parse_comment_authors(b.view_of()),
+        .None => Map.new(),
+    }
+    let entries = archive.entries()
+    for ei in 0..entries.len() {
+        let entry = entries[ei]
+        if !entry.path.starts_with("ppt/comments/") || !entry.path.ends_with(".xml") {
+            continue
+        }
+        let .Some(cb) = (try archive.bytes_at(ei, zopts)).ok() else {
+            continue
+        }
+        let sc = xml.Scanner.with_options(xml_opts())
+        sc.push(cb.view_of())
+        sc.finish()
+        let out = std.bytes.Bytes.new()
+        let cur_author = ""
+        let cur_text = std.bytes.Bytes.new()
+        let in_cm = false
+        let in_text = false
+        loop {
+            let step = sc.next() catch { xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => break }
+            match step {
+                .Token { token } => {
+                    let buf = sc.buffer()
+                    let tag = tok_local(token, buf)
+                    match token.kind {
+                        .StartTag => {
+                            if tag == "cm" {
+                                in_cm = true
+                                cur_text.clear()
+                                let aid = attr_by_local(token, buf, "authorId") ?? ""
+                                cur_author = if !aid.is_empty() {
+                                    authors.lookup(aid) ?? ""
+                                } else {
+                                    ""
+                                }
+                            } else if tag == "text" && in_cm {
+                                in_text = true
+                            }
+                        }
+                        .Text | .Cdata => {
+                            if in_text {
+                                xml.decode_into(token.content(buf), mut cur_text)
+                            }
+                        }
+                        .EndTag => {
+                            if tag == "text" {
+                                in_text = false
+                            } else if tag == "cm" && in_cm {
+                                in_cm = false
+                                let t = (try cur_text.to_str()).unwrap_or("").trim()
+                                if !t.is_empty() {
+                                    if !out.is_empty() { out.push_byte(10u8) }
+                                    if !cur_author.is_empty() {
+                                        out.push_str(cur_author)
+                                        out.push_str(": ")
+                                    }
+                                    out.push_str(t)
+                                }
+                                cur_author = ""
+                                cur_text.clear()
+                            }
+                        }
+                        _ => (),
+                    }
+                }
+                .NeedMore | .Eof => break,
+            }
+        }
+        let ctext = (try out.to_str()).unwrap_or("").trim()
+        if !ctext.is_empty() {
+            full_parts.push(ctext)
+        }
+    }
+}
+
 pub fn extract_pptx(
     archive: zip.Archive,
     zopts: zip.Options,
@@ -306,6 +421,8 @@ pub fn extract_pptx(
 
     extract_remaining_media(archive, "ppt/media/", zopts, opts, mut images, mut warnings, mut seen_media)
     extract_metafile_texts_in_prefix(archive, "ppt/media/", zopts, opts, mut full_parts)
+    extract_diagrams_in_prefix(archive, "ppt/diagrams/", zopts, mut full_parts)
+    extract_pptx_comments(archive, zopts, mut full_parts)
     extract_embedded_ole_objects(archive, "ppt/embeddings/", zopts, opts, mut full_parts, mut images, mut warnings)
 
     if meta.page_count is .None {

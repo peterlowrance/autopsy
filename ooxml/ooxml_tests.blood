@@ -604,3 +604,26 @@ test "ooxml_xlsx_backslash_and_renamed_workbook" {
     assert out3.content.contains("Hello")
 }
 
+
+test "recall fixes: PPTX/XLSX comments and SmartArt diagramData" {
+    let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents"
+    let opts = autopsy.Options.default()
+    provide { std.sys.Host } {
+        let ppt_d = std.sys.Fs.read("$base/testPPT_comment.pptx")?
+        let ppt_o = extract(ppt_d.view_of(), PPTX_MIME, opts)?
+        assert ppt_o.content.contains("Allison")
+        assert ppt_o.content.contains("ATB")
+        assert ppt_o.content.contains("tps deck")
+
+        let xlsx_c_d = std.sys.Fs.read("$base/testComment.xlsx")?
+        let xlsx_c_o = extract(xlsx_c_d.view_of(), XLSX_MIME, opts)?
+        assert xlsx_c_o.content.contains("Author")
+        assert xlsx_c_o.content.contains("Here is a comment")
+
+        let xlsx_d_d = std.sys.Fs.read("$base/testEXCEL_diagramData.xlsx")?
+        let xlsx_d_o = extract(xlsx_d_d.view_of(), XLSX_MIME, opts)?
+        assert xlsx_d_o.content.contains("SmartArt text#1.")
+        assert xlsx_d_o.content.contains("SmartArt text#2.")
+        assert xlsx_d_o.content.contains("SmartArt text#3.")
+    }
+}

@@ -216,6 +216,100 @@ pub fn parse_meta_xml(data: [u8]) -> autopsy.Metadata {
     meta
 }
 
+pub fn parse_styles_header_footer(data: [u8]) -> str {
+    let sc = new_scanner(data)
+    let out = std.bytes.Bytes.new()
+    let line_buf = std.bytes.Bytes.new()
+    let hf_depth: u64 = 0u64
+    let skip_depth: u64 = 0u64
+    let in_p = false
+
+    loop {
+        let .Some(tok) = next_token(mut sc) else { break }
+        let buf = sc.buffer()
+        match tok.kind {
+            xml.TokenKind.StartTag => {
+                let q = tok.qualified(buf)
+                if skip_depth > 0u64 {
+                    if std.bytes.eq(q, "style:header") || std.bytes.eq(q, "style:header-left") || std.bytes.eq(q, "style:footer") || std.bytes.eq(q, "style:footer-left") || std.bytes.eq(q, "draw:frame") {
+                        skip_depth += 1u64
+                    }
+                    continue
+                }
+                if std.bytes.eq(q, "style:header") || std.bytes.eq(q, "style:header-left") || std.bytes.eq(q, "style:footer") || std.bytes.eq(q, "style:footer-left") {
+                    if attr_str(tok, buf, "style:display") is .Some(disp) && disp == "false" {
+                        skip_depth = 1u64
+                    } else {
+                        hf_depth += 1u64
+                    }
+                } else if std.bytes.eq(q, "draw:frame") {
+                    let is_hf_class = if attr_str(tok, buf, "presentation:class") is .Some(cls) {
+                        cls == "header" || cls == "footer"
+                    } else {
+                        false
+                    }
+                    if is_hf_class {
+                        let is_ph = if attr_str(tok, buf, "presentation:placeholder") is .Some(ph) {
+                            ph == "true"
+                        } else {
+                            false
+                        }
+                        if is_ph {
+                            skip_depth = 1u64
+                        } else {
+                            hf_depth += 1u64
+                        }
+                    }
+                } else if hf_depth > 0u64 && (std.bytes.eq(q, "text:p") || std.bytes.eq(q, "text:h")) {
+                    in_p = true
+                    line_buf.clear()
+                }
+            },
+            xml.TokenKind.EmptyTag => {
+                if skip_depth == 0u64 && hf_depth > 0u64 && in_p {
+                    let q = tok.qualified(buf)
+                    if std.bytes.eq(q, "text:s") {
+                        line_buf.push_byte(32u8)
+                    } else if std.bytes.eq(q, "text:tab") {
+                        line_buf.push_byte(9u8)
+                    } else if std.bytes.eq(q, "text:line-break") {
+                        line_buf.push_byte(32u8)
+                    }
+                }
+            },
+            xml.TokenKind.Text | xml.TokenKind.Cdata => {
+                if skip_depth == 0u64 && hf_depth > 0u64 && in_p {
+                    decode_text_into(tok, buf, mut line_buf)
+                }
+            },
+            xml.TokenKind.EndTag => {
+                let q = tok.qualified(buf)
+                if skip_depth > 0u64 {
+                    if std.bytes.eq(q, "style:header") || std.bytes.eq(q, "style:header-left") || std.bytes.eq(q, "style:footer") || std.bytes.eq(q, "style:footer-left") || std.bytes.eq(q, "draw:frame") {
+                        skip_depth -= 1u64
+                    }
+                    continue
+                }
+                if hf_depth > 0u64 && (std.bytes.eq(q, "text:p") || std.bytes.eq(q, "text:h")) && in_p {
+                    let t = trim_odf_bytes(line_buf.view_of())
+                    if !t.is_empty() {
+                        if !out.is_empty() {
+                            out.push_byte(10u8)
+                        }
+                        out.push_bytes(t)
+                    }
+                    line_buf.clear()
+                    in_p = false
+                } else if hf_depth > 0u64 && (std.bytes.eq(q, "style:header") || std.bytes.eq(q, "style:header-left") || std.bytes.eq(q, "style:footer") || std.bytes.eq(q, "style:footer-left") || std.bytes.eq(q, "draw:frame")) {
+                    hf_depth -= 1u64
+                }
+            },
+            _ => {},
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
 pub fn lower_ascii(s: str) -> str {
     let raw: [u8] = s
     let out = std.bytes.Bytes.with_capacity(raw.len())

@@ -171,6 +171,98 @@ fn parse_worksheet(xml_bytes: [u8], shared: [str]) -> Vec<Vec<str>> {
     rows
 }
 
+fn extract_xlsx_comments(
+    archive: zip.Archive,
+    zopts: zip.Options,
+    mut full_parts: Vec<str>,
+) {
+    let entries = archive.entries()
+    for ei in 0..entries.len() {
+        let entry = entries[ei]
+        if !entry.path.starts_with("xl/comments") || !entry.path.ends_with(".xml") {
+            continue
+        }
+        let .Some(cb) = (try archive.bytes_at(ei, zopts)).ok() else {
+            continue
+        }
+        let sc = xml.Scanner.with_options(xml_opts())
+        sc.push(cb.view_of())
+        sc.finish()
+        let authors: Vec<str> = []
+        let in_author = false
+        let author_buf = std.bytes.Bytes.new()
+        let in_comment = false
+        let in_t = false
+        let cur_author = ""
+        let cur_text = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        loop {
+            let step = sc.next() catch { xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => break }
+            match step {
+                .Token { token } => {
+                    let buf = sc.buffer()
+                    let tag = tok_local(token, buf)
+                    match token.kind {
+                        .StartTag => {
+                            if tag == "author" {
+                                in_author = true
+                                author_buf.clear()
+                            } else if tag == "comment" {
+                                in_comment = true
+                                cur_text.clear()
+                                cur_author = ""
+                                if attr_by_local(token, buf, "authorId") is .Some(aid_s) {
+                                    let aid = std.num.parse_u64(aid_s.trim()) catch { std.Malformed | std.Overflow => authors.len() }
+                                    if aid < authors.len() {
+                                        cur_author = authors[aid].clone()
+                                    }
+                                }
+                            } else if tag == "t" && in_comment {
+                                in_t = true
+                            }
+                        }
+                        .Text | .Cdata => {
+                            if in_author {
+                                xml.decode_into(token.content(buf), mut author_buf)
+                            } else if in_t {
+                                xml.decode_into(token.content(buf), mut cur_text)
+                            }
+                        }
+                        .EndTag => {
+                            if tag == "author" && in_author {
+                                in_author = false
+                                authors.push((try author_buf.to_str()).unwrap_or("").trim())
+                                author_buf.clear()
+                            } else if tag == "t" {
+                                in_t = false
+                            } else if tag == "comment" && in_comment {
+                                in_comment = false
+                                let t = (try cur_text.to_str()).unwrap_or("").trim()
+                                if !t.is_empty() {
+                                    if !out.is_empty() { out.push_byte(10u8) }
+                                    if !cur_author.is_empty() && !t.starts_with(cur_author) {
+                                        out.push_str(cur_author)
+                                        out.push_str(": ")
+                                    }
+                                    out.push_str(t)
+                                }
+                                cur_author = ""
+                                cur_text.clear()
+                            }
+                        }
+                        _ => (),
+                    }
+                }
+                .NeedMore | .Eof => break,
+            }
+        }
+        let ctext = (try out.to_str()).unwrap_or("").trim()
+        if !ctext.is_empty() {
+            full_parts.push(ctext)
+        }
+    }
+}
+
 pub fn extract_xlsx(
     archive: zip.Archive,
     zopts: zip.Options,
@@ -260,6 +352,8 @@ pub fn extract_xlsx(
     let seen_media: Set<str> = Set.new()
     extract_remaining_media(archive, "xl/media/", zopts, opts, mut images, mut warnings, mut seen_media)
     extract_metafile_texts_in_prefix(archive, "xl/media/", zopts, opts, mut full_parts)
+    extract_diagrams_in_prefix(archive, "xl/diagrams/", zopts, mut full_parts)
+    extract_xlsx_comments(archive, zopts, mut full_parts)
     extract_embedded_ole_objects(archive, "xl/embeddings/", zopts, opts, mut full_parts, mut images, mut warnings)
 
     if meta.page_count is .None {

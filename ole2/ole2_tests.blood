@@ -463,3 +463,41 @@ test "pst walk_pst_nbt preserves is_internal bit on bid_data" {
     assert (nbts[0].bid_data & 0x02u64) == 0x02u64
     assert nbts[0].bid_data == 0x102u64
 }
+
+test "recall fixes: PPT master/embedded OLE, DOC EQ/ObjectPool, XLS TXO/dates" {
+    let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents"
+    let p_large = "/home/antigravity/tika/tika-pipes/tika-pipes-integration-tests/src/test/resources/test-documents/testLargeOLEDoc.doc"
+    let opts = autopsy.Options.default()
+    provide { std.sys.Host } {
+        let pm_d = std.sys.Fs.read("$base/testPPT_masterText2.ppt")?
+        let pm_o = extract(pm_d.view_of(), "application/vnd.ms-powerpoint", opts)?
+        assert pm_o.content.contains("Text that I added to the master slide")
+
+        let pw_d = std.sys.Fs.read("$base/testWPSAttachment.ppt")?
+        let pw_o = extract(pw_d.view_of(), "application/vnd.ms-powerpoint", opts)?
+        assert pw_o.content.contains("doc_content")
+        assert pw_o.content.contains("xls_content")
+        assert pw_o.content.contains("ppt_content")
+
+        let dp_d = std.sys.Fs.read("$base/testWORD_phonetic.doc")?
+        let dp_o = extract(dp_d.view_of(), "application/msword", opts)?
+        assert dp_o.content.contains("EQ ")
+        assert dp_o.content.contains("MS Mincho")
+        assert dp_o.content.contains("東京")
+
+        let dl_d = std.sys.Fs.read(p_large)?
+        let dl_o = extract(dl_d.view_of(), "application/msword", opts)?
+        assert dl_o.content.contains("_2147483647")
+        assert dl_o.content.contains("This is an embedded file.")
+
+        let xh_d = std.sys.Fs.read("$base/testEXCEL_hyperlinks.xls")?
+        let xh_o = extract(xh_d.view_of(), "application/vnd.ms-excel", opts)?
+        assert xh_o.content.contains("Text box")
+        assert xh_o.content.contains("getting started page")
+
+        let xd_d = std.sys.Fs.read("$base/testEXCEL_dateFormats.xls")?
+        let xd_o = extract(xd_d.view_of(), "application/vnd.ms-excel", opts)?
+        assert xd_o.content.contains("9/20/2018")
+        assert xd_o.content.contains("8/10/1996")
+    }
+}
