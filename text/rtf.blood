@@ -6,6 +6,7 @@ struct RtfState {
     info_field: str
     in_pict: bool
     pict_fmt: str
+    in_objdata: bool
     uc: i64
 }
 
@@ -16,6 +17,7 @@ fn rtf_state_default() -> RtfState {
         info_field: "",
         in_pict: false,
         pict_fmt: "",
+        in_objdata: false,
         uc: 1i64,
     }
 }
@@ -27,6 +29,7 @@ fn rtf_state_clone(s: RtfState) -> RtfState {
         info_field: s.info_field.clone(),
         in_pict: s.in_pict,
         pict_fmt: s.pict_fmt.clone(),
+        in_objdata: s.in_objdata,
         uc: s.uc,
     }
 }
@@ -148,6 +151,91 @@ fn flush_rtf_info(mut meta: autopsy.Metadata, field: str, buf: std.bytes.Bytes) 
     }
 }
 
+fn rtf_u32_le(data: [u8], off: u64) -> Option<u32> {
+    if off + 4u64 > data.len() {
+        return .None
+    }
+    let b0 = data[off].to_u32()
+    let b1 = data[off + 1u64].to_u32()
+    let b2 = data[off + 2u64].to_u32()
+    let b3 = data[off + 3u64].to_u32()
+    .Some(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+}
+
+fn detect_embedded_image_format(payload: [u8]) -> Option<str> {
+    if payload.len() >= 3u64 && payload[0] == 0xffu8 && payload[1] == 0xd8u8 && payload[2] == 0xffu8 {
+        return .Some("jpeg")
+    }
+    if payload.len() >= 8u64 && payload[0] == 0x89u8 && payload[1] == 0x50u8 && payload[2] == 0x4eu8 && payload[3] == 0x47u8 {
+        return .Some("png")
+    }
+    if payload.len() >= 6u64 && payload[0] == 0x47u8 && payload[1] == 0x49u8 && payload[2] == 0x46u8 && payload[3] == 0x38u8 {
+        return .Some("gif")
+    }
+    if payload.len() >= 14u64 && payload[0] == 0x42u8 && payload[1] == 0x4du8 {
+        return .Some("bmp")
+    }
+    if payload.len() >= 4u64
+        && ((payload[0] == 0x49u8 && payload[1] == 0x49u8 && payload[2] == 0x2au8 && payload[3] == 0x00u8)
+            || (payload[0] == 0x4du8 && payload[1] == 0x4du8 && payload[2] == 0x00u8 && payload[3] == 0x2au8)) {
+        return .Some("tiff")
+    }
+    .None
+}
+
+fn process_ole_objdata(
+    raw: [u8],
+    page_num: u64,
+    opts: autopsy.Options,
+    mut meta: autopsy.Metadata,
+    mut images: Vec<autopsy.ExtractedImage>,
+    mut warnings: Vec<str>,
+) {
+    // OLE 1.0 ObjectHeader: version (4B), format_id (4B: 0x00000001/02/05),
+    // class_name (len-prefixed), topic (len-prefixed), item (len-prefixed), data_size (4B), data
+    if raw.len() < 16u64 {
+        return
+    }
+    let pos: u64 = 8u64
+    let .Some(cls_len_u32) = rtf_u32_le(raw, pos) else { return }
+    let cls_len = cls_len_u32.to_u64()
+    pos += 4u64
+    if pos + cls_len > raw.len() {
+        return
+    }
+    if cls_len > 0u64 {
+        let trim_len = if raw[pos + cls_len - 1u64] == 0u8 { cls_len - 1u64 } else { cls_len }
+        let cls_name = bytes_to_str_lossy(raw[pos..pos + trim_len]).trim()
+        if !cls_name.is_empty() {
+            meta.add_extra("ole_object_class", cls_name)
+        }
+    }
+    pos += cls_len
+    // Skip topic length-prefixed string
+    let .Some(topic_len_u32) = rtf_u32_le(raw, pos) else { return }
+    pos = pos + 4u64 + topic_len_u32.to_u64()
+    if pos + 4u64 > raw.len() {
+        return
+    }
+    // Skip item length-prefixed string
+    let .Some(item_len_u32) = rtf_u32_le(raw, pos) else { return }
+    pos = pos + 4u64 + item_len_u32.to_u64()
+    if pos + 4u64 > raw.len() {
+        return
+    }
+    let .Some(data_len_u32) = rtf_u32_le(raw, pos) else { return }
+    pos += 4u64
+    let data_len = data_len_u32.to_u64()
+    if data_len == 0u64 || pos + data_len > raw.len() {
+        return
+    }
+    let payload = raw[pos..pos + data_len]
+    if detect_embedded_image_format(payload) is .Some(fmt) {
+        let img_vec = slice_to_vec(payload)
+        probe_and_push_image(mut images, move img_vec, fmt, .Some(page_num), opts, mut warnings)
+    }
+}
+
 pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
     let warnings: Vec<str> = []
     let n = data.len()
@@ -197,6 +285,12 @@ pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
                 pict_buf = std.bytes.Bytes.new()
                 pict_hi = -1i64
                 probe_and_push_image(mut images, move img_vec, cur.pict_fmt, .Some(page_num), opts, mut warnings)
+            }
+            if cur.in_objdata && pict_buf.len() > 0u64 {
+                let raw_obj = pict_buf.view_of()
+                process_ole_objdata(raw_obj, page_num, opts, mut meta, mut images, mut warnings)
+                pict_buf.clear()
+                pict_hi = -1i64
             }
             if !stack.is_empty() {
                 cur = try {
@@ -338,6 +432,16 @@ pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
                     continue
                 }
             }
+            if word == "objdata" {
+                cur.in_objdata = true
+                cur.skip = false
+                pict_buf.clear()
+                pict_hi = -1i64
+                continue
+            }
+            if cur.in_objdata {
+                continue
+            }
             if word == "pict" {
                 cur.in_pict = true
                 cur.pict_fmt = ""
@@ -443,8 +547,8 @@ pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
             }
             i += 1u64
         }
-        if cur.in_pict {
-            if !cur.pict_fmt.is_empty() && pict_buf.len() < opts.limits.max_image_bytes {
+        if cur.in_pict || cur.in_objdata {
+            if (!cur.pict_fmt.is_empty() || cur.in_objdata) && pict_buf.len() < opts.limits.max_image_bytes {
                 let p = run_start
                 while p < i && pict_buf.len() < opts.limits.max_image_bytes {
                     let hv = hex_digit_value(data[p])
