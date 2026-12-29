@@ -595,6 +595,41 @@ pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
                 }
                 continue
             }
+            if rtf_word_eq(wb, "rquote") {
+                if cur.info_field != .None { push_unicode_scalar(mut info_buf, 8217u32) }
+                else if !cur.in_info { push_unicode_scalar(mut all_out, 8217u32) }
+                continue
+            }
+            if rtf_word_eq(wb, "lquote") {
+                if cur.info_field != .None { push_unicode_scalar(mut info_buf, 8216u32) }
+                else if !cur.in_info { push_unicode_scalar(mut all_out, 8216u32) }
+                continue
+            }
+            if rtf_word_eq(wb, "ldblquote") {
+                if cur.info_field != .None { push_unicode_scalar(mut info_buf, 8220u32) }
+                else if !cur.in_info { push_unicode_scalar(mut all_out, 8220u32) }
+                continue
+            }
+            if rtf_word_eq(wb, "rdblquote") {
+                if cur.info_field != .None { push_unicode_scalar(mut info_buf, 8221u32) }
+                else if !cur.in_info { push_unicode_scalar(mut all_out, 8221u32) }
+                continue
+            }
+            if rtf_word_eq(wb, "emdash") {
+                if cur.info_field != .None { push_unicode_scalar(mut info_buf, 8212u32) }
+                else if !cur.in_info { push_unicode_scalar(mut all_out, 8212u32) }
+                continue
+            }
+            if rtf_word_eq(wb, "endash") {
+                if cur.info_field != .None { push_unicode_scalar(mut info_buf, 8211u32) }
+                else if !cur.in_info { push_unicode_scalar(mut all_out, 8211u32) }
+                continue
+            }
+            if rtf_word_eq(wb, "bullet") {
+                if cur.info_field != .None { push_unicode_scalar(mut info_buf, 8226u32) }
+                else if !cur.in_info { push_unicode_scalar(mut all_out, 8226u32) }
+                continue
+            }
             if rtf_word_eq(wb, "page") {
                 if !cur.in_info {
                     let ptext = bytes_to_str_lossy(all_out.view_of()[page_start..all_out.len()]).trim()

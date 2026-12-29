@@ -517,8 +517,13 @@ fn flush_table_row(mut out: std.bytes.Bytes, mut row: Vec<str>, is_header: bool)
 pub fn extract_html(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
     let warnings: Vec<str> = []
     let meta = autopsy.Metadata.empty()
-    let declared_cs = sniff_html_charset(data)
-    let (legacy_opt, detected_cs) = decode_to_utf8_if_legacy(data, declared_cs)
+    let (legacy_opt, detected_cs): (Option<Vec<u8>>, Option<str>) = if data.len() >= 4u64 && (data[0] == 0u8 || data[1] == 0u8 || data[2] == 0u8 || data[3] == 0u8) {
+        decode_to_utf8_if_legacy(data, sniff_html_charset(data))
+    } else if !has_byte(data, 27u8) && (try std.bytes.validate_utf8(data)).is_ok() {
+        (.None, .None)
+    } else {
+        decode_to_utf8_if_legacy(data, sniff_html_charset(data))
+    }
     if detected_cs is .Some(cs) {
         if cs != "utf-8" {
             meta.add_extra("charset", cs)
@@ -571,34 +576,43 @@ pub fn extract_html(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
             break
         }
         if src[i] == 60u8 {
-            // Comment <!-- ... -->
-            if match_bytes_at(src, i, "<!--") {
-                match find_bytes_from(src, i + 4u64, "-->") {
-                    .Some(end_pos) => { i = end_pos + 3u64 },
-                    .None => { i = n },
+            if i + 1u64 < n && src[i + 1u64] == 33u8 {
+                // Comment <!-- ... -->
+                if match_bytes_at(src, i, "<!--") {
+                    match find_bytes_from(src, i + 4u64, "-->") {
+                        .Some(end_pos) => { i = end_pos + 3u64 },
+                        .None => { i = n },
+                    }
+                    continue
                 }
-                continue
-            }
-            // CDATA <![CDATA[ ... ]]>
-            if match_bytes_at(src, i, "<![CDATA[") {
-                match find_bytes_from(src, i + 9u64, "]]>") {
-                    .Some(end_pos) => {
-                        if skip_tag_len == 0u64 && !in_title {
-                            let cdata = src[i + 9u64..end_pos]
-                            if in_cell {
-                                cell_buf.push_bytes(cdata)
-                            } else {
-                                out.push_bytes(cdata)
+                // CDATA <![CDATA[ ... ]]>
+                if match_bytes_at(src, i, "<![CDATA[") {
+                    match find_bytes_from(src, i + 9u64, "]]>") {
+                        .Some(end_pos) => {
+                            if skip_tag_len == 0u64 && !in_title {
+                                let cdata = src[i + 9u64..end_pos]
+                                if in_cell {
+                                    cell_buf.push_bytes(cdata)
+                                } else {
+                                    out.push_bytes(cdata)
+                                }
                             }
-                        }
-                        i = end_pos + 3u64
-                    },
-                    .None => { i = n },
+                            i = end_pos + 3u64
+                        },
+                        .None => { i = n },
+                    }
+                    continue
                 }
+                // Doctype / decl <!...>
+                let j = i + 2u64
+                while j < n && src[j] != 62u8 {
+                    j += 1u64
+                }
+                i = if j < n { j + 1u64 } else { n }
                 continue
             }
-            // Doctype / PI <!...> or <?...>
-            if i + 1u64 < n && (src[i + 1u64] == 33u8 || src[i + 1u64] == 63u8) {
+            // Processing instruction <?...>
+            if i + 1u64 < n && src[i + 1u64] == 63u8 {
                 let j = i + 2u64
                 while j < n && src[j] != 62u8 {
                     j += 1u64
@@ -766,24 +780,24 @@ pub fn extract_html(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
                     let mv = mval.trim()
                     if !mv.is_empty() {
                         if name_opt is .Some(mname) {
-                            let mn = ascii_lower(mname)
-                            if mn == "author" && meta.author.is_none() {
+                            let mb: [u8] = mname
+                            if slice_eq_ci(mb, "author") && meta.author.is_none() {
                                 meta.author = .Some(mv)
-                            } else if mn == "description" && meta.subject.is_none() {
+                            } else if slice_eq_ci(mb, "description") && meta.subject.is_none() {
                                 meta.subject = .Some(mv)
-                            } else if mn == "keywords" {
+                            } else if slice_eq_ci(mb, "keywords") {
                                 meta.add_extra("keywords", mv)
-                            } else if mn == "generator" {
+                            } else if slice_eq_ci(mb, "generator") {
                                 meta.creator = .Some(mv)
                             }
                         } else if prop_opt is .Some(prop) {
-                            let p = ascii_lower(prop)
-                            if p == "og:title" {
+                            let pb: [u8] = prop
+                            if slice_eq_ci(pb, "og:title") {
                                 meta.add_extra("og:title", mv)
                                 if meta.title.is_none() {
                                     meta.title = .Some(mv)
                                 }
-                            } else if p == "og:description" && meta.subject.is_none() {
+                            } else if slice_eq_ci(pb, "og:description") && meta.subject.is_none() {
                                 meta.subject = .Some(mv)
                             }
                         }

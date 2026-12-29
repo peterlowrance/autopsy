@@ -64,6 +64,61 @@ priv const ISO8859_15_HIGH: [u16; 128] = [
     240u16, 241u16, 242u16, 243u16, 244u16, 245u16, 246u16, 247u16, 248u16, 249u16, 250u16, 251u16, 252u16, 253u16, 254u16, 255u16,
 ]
 
+priv const WIN1256_HIGH: [u16; 128] = [
+    8364u16, 1662u16, 8218u16, 402u16, 8222u16, 8230u16, 8224u16, 8225u16, 710u16, 8240u16, 1657u16, 8249u16, 338u16, 1670u16, 1688u16, 1672u16,
+    1711u16, 8216u16, 8217u16, 8220u16, 8221u16, 8226u16, 8211u16, 8212u16, 1705u16, 8482u16, 1681u16, 8250u16, 339u16, 8204u16, 8205u16, 1722u16,
+    160u16, 1548u16, 162u16, 163u16, 164u16, 165u16, 166u16, 167u16, 168u16, 169u16, 1726u16, 171u16, 172u16, 173u16, 174u16, 175u16,
+    176u16, 177u16, 178u16, 179u16, 180u16, 181u16, 182u16, 183u16, 184u16, 185u16, 1563u16, 187u16, 188u16, 189u16, 190u16, 1567u16,
+    1729u16, 1569u16, 1570u16, 1571u16, 1572u16, 1573u16, 1574u16, 1575u16, 1576u16, 1577u16, 1578u16, 1579u16, 1580u16, 1581u16, 1582u16, 1583u16,
+    1584u16, 1585u16, 1586u16, 1587u16, 1588u16, 1589u16, 1590u16, 215u16, 1591u16, 1592u16, 1593u16, 1594u16, 1600u16, 1601u16, 1602u16, 1603u16,
+    224u16, 1604u16, 226u16, 1605u16, 1606u16, 1607u16, 1608u16, 231u16, 232u16, 233u16, 234u16, 235u16, 1609u16, 1610u16, 238u16, 239u16,
+    1611u16, 1612u16, 1613u16, 1614u16, 244u16, 1615u16, 1616u16, 247u16, 1617u16, 249u16, 1618u16, 251u16, 252u16, 8206u16, 8207u16, 1746u16,
+]
+
+priv const WIN1255_HIGH: [u16; 128] = [
+    8364u16, 65533u16, 8218u16, 402u16, 8222u16, 8230u16, 8224u16, 8225u16, 710u16, 8240u16, 65533u16, 8249u16, 65533u16, 65533u16, 65533u16, 65533u16,
+    65533u16, 8216u16, 8217u16, 8220u16, 8221u16, 8226u16, 8211u16, 8212u16, 732u16, 8482u16, 65533u16, 8250u16, 65533u16, 65533u16, 65533u16, 65533u16,
+    160u16, 161u16, 162u16, 163u16, 8362u16, 165u16, 166u16, 167u16, 168u16, 169u16, 215u16, 171u16, 172u16, 173u16, 174u16, 175u16,
+    176u16, 177u16, 178u16, 179u16, 180u16, 181u16, 182u16, 183u16, 184u16, 185u16, 247u16, 187u16, 188u16, 189u16, 190u16, 191u16,
+    1456u16, 1457u16, 1458u16, 1459u16, 1460u16, 1461u16, 1462u16, 1463u16, 1464u16, 1465u16, 65533u16, 1467u16, 1468u16, 1469u16, 1470u16, 1471u16,
+    1472u16, 1473u16, 1474u16, 1475u16, 1520u16, 1521u16, 1522u16, 1523u16, 1524u16, 65533u16, 65533u16, 65533u16, 65533u16, 65533u16, 65533u16, 65533u16,
+    1488u16, 1489u16, 1490u16, 1491u16, 1492u16, 1493u16, 1494u16, 1495u16, 1496u16, 1497u16, 1498u16, 1499u16, 1500u16, 1501u16, 1502u16, 1503u16,
+    1504u16, 1505u16, 1506u16, 1507u16, 1508u16, 1509u16, 1510u16, 1511u16, 1512u16, 1513u16, 1514u16, 65533u16, 65533u16, 8206u16, 8207u16, 65533u16,
+]
+
+priv const WIN1253_HIGH: [u16; 128] = [
+    8364u16, 65533u16, 8218u16, 402u16, 8222u16, 8230u16, 8224u16, 8225u16, 65533u16, 8240u16, 65533u16, 8249u16, 65533u16, 65533u16, 65533u16, 65533u16,
+    65533u16, 8216u16, 8217u16, 8220u16, 8221u16, 8226u16, 8211u16, 8212u16, 65533u16, 8482u16, 65533u16, 8250u16, 65533u16, 65533u16, 65533u16, 65533u16,
+    160u16, 901u16, 902u16, 163u16, 164u16, 165u16, 166u16, 167u16, 168u16, 169u16, 65533u16, 171u16, 172u16, 173u16, 174u16, 8213u16,
+    176u16, 177u16, 178u16, 179u16, 900u16, 181u16, 182u16, 183u16, 904u16, 905u16, 906u16, 187u16, 908u16, 189u16, 910u16, 911u16,
+    912u16, 913u16, 914u16, 915u16, 916u16, 917u16, 918u16, 919u16, 920u16, 921u16, 922u16, 923u16, 924u16, 925u16, 926u16, 927u16,
+    928u16, 929u16, 65533u16, 931u16, 932u16, 933u16, 934u16, 935u16, 936u16, 937u16, 938u16, 939u16, 940u16, 941u16, 942u16, 943u16,
+    944u16, 945u16, 946u16, 947u16, 948u16, 949u16, 950u16, 951u16, 952u16, 953u16, 954u16, 955u16, 956u16, 957u16, 958u16, 959u16,
+    960u16, 961u16, 962u16, 963u16, 964u16, 965u16, 966u16, 967u16, 968u16, 969u16, 970u16, 971u16, 972u16, 973u16, 974u16, 65533u16,
+]
+
+priv const WIN1254_HIGH: [u16; 128] = [
+    8364u16, 65533u16, 8218u16, 402u16, 8222u16, 8230u16, 8224u16, 8225u16, 710u16, 8240u16, 352u16, 8249u16, 338u16, 65533u16, 65533u16, 65533u16,
+    65533u16, 8216u16, 8217u16, 8220u16, 8221u16, 8226u16, 8211u16, 8212u16, 732u16, 8482u16, 353u16, 8250u16, 339u16, 65533u16, 65533u16, 376u16,
+    160u16, 161u16, 162u16, 163u16, 164u16, 165u16, 166u16, 167u16, 168u16, 169u16, 170u16, 171u16, 172u16, 173u16, 174u16, 175u16,
+    176u16, 177u16, 178u16, 179u16, 180u16, 181u16, 182u16, 183u16, 184u16, 185u16, 186u16, 187u16, 188u16, 189u16, 190u16, 191u16,
+    192u16, 193u16, 194u16, 195u16, 196u16, 197u16, 198u16, 199u16, 200u16, 201u16, 202u16, 203u16, 204u16, 205u16, 206u16, 207u16,
+    286u16, 209u16, 210u16, 211u16, 212u16, 213u16, 214u16, 215u16, 216u16, 217u16, 218u16, 219u16, 220u16, 304u16, 350u16, 223u16,
+    224u16, 225u16, 226u16, 227u16, 228u16, 229u16, 230u16, 231u16, 232u16, 233u16, 234u16, 235u16, 236u16, 237u16, 238u16, 239u16,
+    287u16, 241u16, 242u16, 243u16, 244u16, 245u16, 246u16, 247u16, 248u16, 249u16, 250u16, 251u16, 252u16, 305u16, 351u16, 255u16,
+]
+
+priv const TIS620_HIGH: [u16; 128] = [
+    8364u16, 65533u16, 65533u16, 65533u16, 65533u16, 8230u16, 65533u16, 65533u16, 65533u16, 65533u16, 65533u16, 65533u16, 65533u16, 65533u16, 65533u16, 65533u16,
+    65533u16, 8216u16, 8217u16, 8220u16, 8221u16, 8226u16, 8211u16, 8212u16, 65533u16, 65533u16, 65533u16, 65533u16, 65533u16, 65533u16, 65533u16, 65533u16,
+    160u16, 3585u16, 3586u16, 3587u16, 3588u16, 3589u16, 3590u16, 3591u16, 3592u16, 3593u16, 3594u16, 3595u16, 3596u16, 3597u16, 3598u16, 3599u16,
+    3600u16, 3601u16, 3602u16, 3603u16, 3604u16, 3605u16, 3606u16, 3607u16, 3608u16, 3609u16, 3610u16, 3611u16, 3612u16, 3613u16, 3614u16, 3615u16,
+    3616u16, 3617u16, 3618u16, 3619u16, 3620u16, 3621u16, 3622u16, 3623u16, 3624u16, 3625u16, 3626u16, 3627u16, 3628u16, 3629u16, 3630u16, 3631u16,
+    3632u16, 3633u16, 3634u16, 3635u16, 3636u16, 3637u16, 3638u16, 3639u16, 3640u16, 3641u16, 3642u16, 65533u16, 65533u16, 65533u16, 65533u16, 3647u16,
+    3648u16, 3649u16, 3650u16, 3651u16, 3652u16, 3653u16, 3654u16, 3655u16, 3656u16, 3657u16, 3658u16, 3659u16, 3660u16, 3661u16, 3662u16, 3663u16,
+    3664u16, 3665u16, 3666u16, 3667u16, 3668u16, 3669u16, 3670u16, 3671u16, 3672u16, 3673u16, 3674u16, 3675u16, 65533u16, 65533u16, 65533u16, 65533u16,
+]
+
 fn b64_val(b: u8) -> u32 {
     if b >= 65u8 && b <= 90u8 {
         (b - 65u8).to_u32()
@@ -111,6 +166,12 @@ pub fn normalize_charset_name(raw: str) -> Option<str> {
         "iso-8859-1" | "iso8859-1" | "iso_8859-1" | "latin1" | "latin-1" | "l1" | "csisolatin1" | "iso-ir-100" => .Some("iso-8859-1"),
         "iso-8859-2" | "iso8859-2" | "iso_8859-2" | "latin2" | "latin-2" | "l2" | "csisolatin2" => .Some("iso-8859-2"),
         "iso-8859-15" | "iso8859-15" | "iso_8859-15" | "latin9" | "latin-9" | "l9" | "csisolatin9" => .Some("iso-8859-15"),
+        "windows-1256" | "cp1256" | "windows1256" | "win-1256" | "win1256" | "x-cp1256" => .Some("windows-1256"),
+        "windows-1255" | "cp1255" | "windows1255" | "win-1255" | "win1255" | "x-cp1255" | "iso-8859-8" | "iso8859-8" => .Some("windows-1255"),
+        "windows-1253" | "cp1253" | "windows1253" | "win-1253" | "win1253" | "x-cp1253" => .Some("windows-1253"),
+        "windows-1254" | "cp1254" | "windows1254" | "win-1254" | "win1254" | "x-cp1254" | "iso-8859-9" | "iso8859-9" | "latin5" | "latin-5" | "l5" | "csisolatin5" => .Some("windows-1254"),
+        "tis-620" | "tis620" | "windows-874" | "windows874" | "cp874" | "win-874" | "iso-8859-11" | "iso8859-11" => .Some("tis-620"),
+        "iso-2022-jp" | "iso2022-jp" | "iso_2022-jp" | "csiso2022jp" => .Some("iso-2022-jp"),
         _ => .None,
     }
 }
@@ -445,18 +506,169 @@ fn decode_euc_kr(data: [u8]) -> str {
     finish_utf8(move out)
 }
 
+fn decode_iso2022_jp(data: [u8]) -> str {
+    // state: 0=ASCII, 1=Roman(JIS X 0201), 2=Half-width Katakana, 3=JIS X 0208
+    let n = data.len()
+    let out = std.bytes.Bytes.with_capacity(n * 2u64)
+    let state: u8 = 0u8
+    let i: u64 = 0u64
+    while i < n {
+        let b = data[i]
+        if b == 27u8 {
+            // ESC sequences
+            if i + 2u64 < n {
+                let b1 = data[i + 1u64]
+                let b2 = data[i + 2u64]
+                if b1 == 40u8 && b2 == 66u8 {
+                    // ESC ( B -> ASCII
+                    state = 0u8
+                    i += 3u64
+                    continue
+                }
+                if b1 == 40u8 && b2 == 74u8 {
+                    // ESC ( J -> Roman
+                    state = 1u8
+                    i += 3u64
+                    continue
+                }
+                if b1 == 40u8 && b2 == 73u8 {
+                    // ESC ( I -> Half-width Katakana
+                    state = 2u8
+                    i += 3u64
+                    continue
+                }
+                if b1 == 36u8 && (b2 == 66u8 || b2 == 64u8) {
+                    // ESC $ B or ESC $ @ -> JIS X 0208
+                    state = 3u8
+                    i += 3u64
+                    continue
+                }
+                if b1 == 38u8 && b2 == 64u8 {
+                    // ESC & @ prefix (JIS X 0208-1990)
+                    i += 3u64
+                    continue
+                }
+            }
+            push_fffd(mut out)
+            i += 1u64
+            continue
+        }
+        if b == 10u8 || b == 13u8 {
+            // Line breaks reset to ASCII in ISO-2022-JP
+            state = 0u8
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if state == 3u8 {
+            if b >= 33u8 && b <= 126u8 && i + 1u64 < n {
+                let b2 = data[i + 1u64]
+                if b2 >= 33u8 && b2 <= 126u8 {
+                    let idx = ((b - 33u8).to_u64() * 94u64) + (b2 - 33u8).to_u64()
+                    let cp = tbl_u16(JIS0208_TBL, idx)
+                    if cp != 0u32 {
+                        push_unicode_scalar(mut out, cp)
+                    } else {
+                        push_fffd(mut out)
+                    }
+                    i += 2u64
+                    continue
+                }
+            }
+            if b < 32u8 {
+                out.push_byte(b)
+            } else {
+                push_fffd(mut out)
+            }
+            i += 1u64
+        } else if state == 2u8 {
+            if b >= 33u8 && b <= 95u8 {
+                push_unicode_scalar(mut out, 65377u32 + (b - 33u8).to_u32())
+            } else if b < 32u8 || b == 32u8 {
+                out.push_byte(b)
+            } else {
+                push_fffd(mut out)
+            }
+            i += 1u64
+        } else if state == 1u8 {
+            if b == 92u8 {
+                // ¥ U+00A5
+                push_unicode_scalar(mut out, 165u32)
+            } else if b == 126u8 {
+                // ‾ U+203E
+                push_unicode_scalar(mut out, 8254u32)
+            } else if b < 128u8 {
+                out.push_byte(b)
+            } else {
+                push_fffd(mut out)
+            }
+            i += 1u64
+        } else {
+            if b < 128u8 {
+                out.push_byte(b)
+            } else {
+                push_fffd(mut out)
+            }
+            i += 1u64
+        }
+    }
+    finish_utf8(move out)
+}
+
+fn detect_iso2022_jp(data: [u8]) -> bool {
+    let n = data.len()
+    if n < 6u64 {
+        return false
+    }
+    let has_jis = false
+    let has_ascii_return = false
+    let i: u64 = 0u64
+    while i + 2u64 < n {
+        if data[i] == 27u8 {
+            let b1 = data[i + 1u64]
+            let b2 = data[i + 2u64]
+            if b1 == 36u8 && (b2 == 66u8 || b2 == 64u8) {
+                has_jis = true
+                i += 3u64
+                continue
+            }
+            if b1 == 40u8 && (b2 == 66u8 || b2 == 74u8) {
+                has_ascii_return = true
+                if has_jis {
+                    return true
+                }
+                i += 3u64
+                continue
+            }
+            if b1 == 40u8 && b2 == 73u8 {
+                has_jis = true
+                i += 3u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    has_jis && has_ascii_return
+}
+
 fn decode_with_charset(data: [u8], name: str) -> str {
     match name {
         "utf-16le" => decode_utf16_to_utf8(data, true),
         "utf-16be" => decode_utf16_to_utf8(data, false),
         "shift_jis" => decode_shift_jis(data),
         "euc-jp" => decode_euc_jp(data),
+        "iso-2022-jp" => decode_iso2022_jp(data),
         "gbk" => decode_gbk(data),
         "big5" => decode_big5(data),
         "euc-kr" => decode_euc_kr(data),
         "windows-1251" => decode_single_byte(data, WIN1251_HIGH),
         "koi8-r" => decode_single_byte(data, KOI8R_HIGH),
         "windows-1252" => decode_single_byte(data, WIN1252_HIGH),
+        "windows-1253" => decode_single_byte(data, WIN1253_HIGH),
+        "windows-1254" => decode_single_byte(data, WIN1254_HIGH),
+        "windows-1255" => decode_single_byte(data, WIN1255_HIGH),
+        "windows-1256" => decode_single_byte(data, WIN1256_HIGH),
+        "tis-620" => decode_single_byte(data, TIS620_HIGH),
         "iso-8859-1" => latin1_to_utf8(data),
         "iso-8859-2" => decode_single_byte(data, ISO8859_2_HIGH),
         "iso-8859-15" => decode_single_byte(data, ISO8859_15_HIGH),
@@ -745,62 +957,333 @@ fn score_euc_kr(sample: [u8]) -> i64 {
     score - invalid * 12i64 - non_hangul * 3i64
 }
 
+fn has_esc_byte(data: [u8]) -> bool {
+    for b in data {
+        if b == 27u8 {
+            return true
+        }
+    }
+    false
+}
+
+fn win1251_bg(pair: u16) -> i64 {
+    match pair {
+        61938u16 | 60910u16 | 58861u16 | 62190u16 | 60896u16 | 61154u16 | 60904u16 | 61664u16 => 8i64,
+        58094u16 | 60142u16 | 61169u16 | 58350u16 | 61669u16 | 62176u16 | 60392u16 | 58864u16 => 8i64,
+        61168u16 | 61424u16 | 58866u16 | 59634u16 | 61170u16 | 61422u16 | 62181u16 | 61164u16 => 8i64,
+        57579u16 | 60384u16 | 58085u16 | 58865u16 | 59647u16 | 58860u16 | 58859u16 | 61948u16 => 8i64,
+        61678u16 | 58597u16 | 62204u16 | 60128u16 | 58608u16 | 59632u16 | 61672u16 | 60648u16 => 8i64,
+        57586u16 | 60901u16 | 60389u16 | 57581u16 | 61163u16 | 57578u16 | 58858u16 | 59618u16 => 8i64,
+        57376u16 | 60960u16 | 59424u16 | 58656u16 | 8418u16 | 8433u16 | 8429u16 | 8431u16 => 8i64,
+        _ => 0i64,
+    }
+}
+
+fn koi8r_bg(pair: u16) -> i64 {
+    match pair {
+        54228u16 | 52943u16 | 50638u16 | 54479u16 | 52929u16 | 53207u16 | 52937u16 | 53953u16 => 8i64,
+        55247u16 | 52175u16 | 53203u16 | 51151u16 | 53957u16 | 54465u16 | 52425u16 | 50642u16 => 8i64,
+        53202u16 | 53458u16 | 50644u16 | 51668u16 | 53204u16 | 53455u16 | 54469u16 | 53197u16 => 8i64,
+        49612u16 | 52417u16 | 55237u16 | 50643u16 | 51665u16 | 50637u16 | 50636u16 | 54232u16 => 8i64,
+        53967u16 | 50373u16 | 54488u16 | 52161u16 | 50386u16 | 51666u16 | 53961u16 | 52681u16 => 8i64,
+        49620u16 | 52933u16 | 52421u16 | 49614u16 | 53196u16 | 49611u16 | 50635u16 | 51671u16 => 8i64,
+        49440u16 | 53024u16 | 51488u16 | 50464u16 | 8407u16 | 8403u16 | 8398u16 | 8400u16 => 8i64,
+        _ => 0i64,
+    }
+}
+
+fn win1256_bg(pair: u16) -> i64 {
+    match pair {
+        51169u16 | 57799u16 | 58311u16 | 56813u16 | 58340u16 | 56033u16 | 57836u16 | 51172u16 => 9i64,
+        60871u16 | 58823u16 | 59079u16 | 51153u16 | 53703u16 | 53741u16 | 60881u16 | 60900u16 => 9i64,
+        59108u16 | 51146u16 | 51949u16 | 60874u16 | 60873u16 | 58605u16 | 58321u16 | 53709u16 => 9i64,
+        52680u16 | 51399u16 | 57827u16 | 8391u16 | 8422u16 | 8392u16 | 8417u16 | 8413u16 => 9i64,
+        8419u16 | 50976u16 | 51488u16 | 60704u16 | 58400u16 => 9i64,
+        _ => 0i64,
+    }
+}
+
+fn win1255_bg(pair: u16) -> i64 {
+    match pair {
+        63980u16 | 60645u16 | 58861u16 | 60704u16 | 8420u16 | 8417u16 | 8428u16 | 8430u16 => 9i64,
+        8421u16 | 8441u16 | 60640u16 | 62188u16 | 59108u16 | 58400u16 | 59885u16 | 58874u16 => 9i64,
+        59898u16 | 59896u16 | 57592u16 | 63712u16 | 63721u16 | 59876u16 | 61673u16 | 57580u16 => 9i64,
+        58860u16 | 57848u16 | 63480u16 | 58872u16 | 61928u16 | 59639u16 | 64032u16 | 61216u16 => 9i64,
+        _ => 0i64,
+    }
+}
+
+fn win1253_bg(pair: u16) -> i64 {
+    match pair {
+        62703u16 | 61429u16 | 62689u16 | 57833u16 | 58857u16 | 58861u16 | 61421u16 | 57837u16 => 9i64,
+        58865u16 | 62452u16 | 59890u16 | 57842u16 | 58866u16 | 61426u16 | 60645u16 | 60143u16 => 9i64,
+        60897u16 | 59873u16 | 59885u16 | 57845u16 | 58860u16 | 60903u16 | 59882u16 | 57632u16 => 9i64,
+        61216u16 | 60704u16 | 61984u16 | 58656u16 | 8436u16 | 8426u16 | 8432u16 | 8428u16 => 9i64,
+        8435u16 | 57844u16 | 60395u16 | 59373u16 | 58851u16 | 58864u16 | 61679u16 | 61935u16 => 9i64,
+        61420u16 | 59891u16 | 59876u16 | 64544u16 | 57823u16 | 58847u16 | 57834u16 | 60137u16 => 9i64,
+        _ => 0i64,
+    }
+}
+
+fn win1254_bg(pair: u16) -> i64 {
+    match pair {
+        65277u16 | 65125u16 | 27134u16 | 25086u16 | 26110u16 | 64766u16 | 65008u16 | 25072u16 => 10i64,
+        26096u16 | 28656u16 | 30192u16 | 64878u16 | 64882u16 | 64876u16 | 64875u16 | 64800u16 => 10i64,
+        27901u16 | 25853u16 | 29949u16 | 29693u16 | 28413u16 | 29437u16 | 28157u16 | 31228u16 => 10i64,
+        26620u16 | 25852u16 | 29948u16 | 27644u16 | 64544u16 | 64622u16 | 64626u16 | 64634u16 => 8i64,
+        59168u16 | 59233u16 | 59237u16 | 59241u16 | 59247u16 | 59388u16 | 25063u16 | 26087u16 => 8i64,
+        27111u16 | 63008u16 | 26614u16 | 25846u16 | 29686u16 | 31222u16 | 63090u16 | 63086u16 => 8i64,
+        63098u16 | 56691u16 | 56686u16 | 56807u16 | 56933u16 | 56937u16 | 51041u16 => 10i64,
+        _ => 0i64,
+    }
+}
+
+fn tis620_bg(pair: u16) -> i64 {
+    match pair {
+        41426u16 | 53955u16 | 47061u16 | 54760u16 | 57797u16 | 50640u16 | 58561u16 | 49640u16 => 9i64,
+        57531u16 | 59321u16 | 42183u16 | 51154u16 | 53953u16 | 43216u16 | 58548u16 | 46313u16 => 9i64,
+        58297u16 | 41705u16 | 59853u16 | 52665u16 | 49618u16 | 49621u16 | 46293u16 | 51911u16 => 9i64,
+        51153u16 | 53706u16 | 46292u16 | 43730u16 | 53959u16 | 58053u16 | 50593u16 | 47573u16 => 9i64,
+        42199u16 | 55245u16 | 52673u16 | 49362u16 | 53961u16 | 51666u16 | 58551u16 | 47042u16 => 9i64,
+        50128u16 | 53472u16 | 57527u16 | 51232u16 | 41411u16 | 55463u16 | 42976u16 | 47059u16 => 9i64,
+        54243u16 | 52201u16 | 41425u16 | 53690u16 | 42169u16 | 47543u16 => 9i64,
+        _ => 0i64,
+    }
+}
+
+fn iso8859_2_bg(pair: u16) -> i64 {
+    match pair {
+        49139u16 | 62387u16 | 46054u16 | 26602u16 | 60086u16 | 46700u16 | 27825u16 | 31409u16 => 10i64,
+        48369u16 | 25020u16 | 41839u16 | 45945u16 | 45921u16 | 45935u16 | 45856u16 | 27114u16 => 10i64,
+        46624u16 | 46822u16 | 58912u16 | 48928u16 | 48997u16 | 25466u16 | 29562u16 | 29306u16 => 10i64,
+        63725u16 | 60780u16 | 27065u16 | 48748u16 | 27765u16 | 47983u16 | 28533u16 | 30184u16 => 10i64,
+        59499u16 | 27645u16 | 27641u16 | 63986u16 | 64112u16 | 28908u16 | 60524u16 | 59424u16 => 10i64,
+        47392u16 | 48672u16 | 60448u16 | 63520u16 => 10i64,
+        _ => 0i64,
+    }
+}
+
 fn is_win1251_common(b: u8) -> bool {
-    // Russian lowercase: о(EE), е(E5), а(E0), и(E8), н(ED), т(F2), с(F1), р(F0)
     b == 238u8 || b == 229u8 || b == 224u8 || b == 232u8
         || b == 237u8 || b == 242u8 || b == 241u8 || b == 240u8
 }
 
 fn is_koi8r_common(b: u8) -> bool {
-    // Russian lowercase: о(CF), е(C5), а(C1), и(C9), н(CE), т(D4), с(D3), р(D2)
     b == 207u8 || b == 197u8 || b == 193u8 || b == 201u8
         || b == 206u8 || b == 212u8 || b == 211u8 || b == 210u8
 }
 
-fn detect_cyrillic(sample: [u8]) -> Option<str> {
+fn is_win1256_common(b: u8) -> bool {
+    // ا(C7), ل(E1), ه(E5), ي(ED), و(E6), م(E3), ن(E4), ب(C8), ت(CA), ر(D1), د(CF), س(D3), ف(DD), ق(DE)
+    b == 199u8 || b == 225u8 || b == 229u8 || b == 237u8 || b == 230u8 || b == 227u8 || b == 228u8
+        || b == 200u8 || b == 202u8 || b == 209u8 || b == 207u8 || b == 211u8 || b == 221u8 || b == 222u8
+}
+
+fn is_win1255_common(b: u8) -> bool {
+    // י(E9), ו(E5), ה(E4), ל(EC), מ(EE), ר(F8), א(E0), ת(FA), נ(F0), ש(F9), ב(E1), ע(F2), ם(ED)
+    b == 233u8 || b == 229u8 || b == 228u8 || b == 236u8 || b == 238u8 || b == 248u8
+        || b == 224u8 || b == 250u8 || b == 240u8 || b == 249u8 || b == 225u8 || b == 242u8 || b == 237u8
+}
+
+fn is_win1253_accented(b: u8) -> bool {
+    // ά(DC), έ(DD), ή(DE), ί(DF), ό(FC), ύ(FD), ώ(FE), ϊ(FA), ϋ(FB)
+    b == 220u8 || b == 221u8 || b == 222u8 || b == 223u8
+        || b == 252u8 || b == 253u8 || b == 254u8 || b == 250u8 || b == 251u8
+}
+
+fn is_win1254_unique(b: u8) -> bool {
+    // ğ(F0), ı(FD), ş(FE), Ğ(D0), İ(DD), Ş(DE)
+    b == 240u8 || b == 253u8 || b == 254u8 || b == 208u8 || b == 221u8 || b == 222u8
+}
+
+fn is_iso8859_2_unique(b: u8) -> bool {
+    // ą(B1), ł(B3), ś(B6), š(B9), ź(BC), ž(BE), ż(BF), ć(E6), č(E8), ę(EA), ě(EC), ń(F1), ň(F2), ř(F8), ů(F9), ű(FB)
+    b == 177u8 || b == 179u8 || b == 182u8 || b == 185u8 || b == 188u8 || b == 190u8 || b == 191u8
+        || b == 230u8 || b == 232u8 || b == 234u8 || b == 236u8 || b == 241u8 || b == 242u8
+        || b == 248u8 || b == 249u8 || b == 251u8
+}
+
+fn is_win1252_punct(b: u8) -> bool {
+    // €(80), ‘(91), ’(92), “(93), ”(94), •(95), –(96), —(97), …(85)
+    b == 128u8 || b == 133u8 || (b >= 145u8 && b <= 151u8)
+}
+
+/// Single-pass compact bigram + unigram scorer across all 9 legacy single-byte encodings.
+fn detect_single_byte(sample: [u8]) -> (str, i64) {
+    let n = sample.len()
     let high: i64 = 0i64
-    let w1251_lower: i64 = 0i64
-    let w1251_upper: i64 = 0i64
-    let w1251_common: i64 = 0i64
-    let koi_lower: i64 = 0i64
-    let koi_upper: i64 = 0i64
-    let koi_common: i64 = 0i64
+    let ascii_alpha: i64 = 0i64
 
-    for b in sample {
+    let s1251: i64 = 0i64
+    let skoi8: i64 = 0i64
+    let s1256: i64 = 0i64
+    let s1255: i64 = 0i64
+    let s1253: i64 = 0i64
+    let s1254: i64 = 0i64
+    let s874: i64 = 0i64
+    let s8859_2: i64 = 0i64
+    let s1252: i64 = 0i64
+
+    let he_letters: i64 = 0i64
+    let he_c0df: i64 = 0i64
+    let th_valid: i64 = 0i64
+    let th_invalid: i64 = 0i64
+    let tr_uniq: i64 = 0i64
+    let l2_uniq: i64 = 0i64
+    let w52_punct: i64 = 0i64
+
+    let i: u64 = 0u64
+    while i < n {
+        let b = sample[i]
         if b < 128u8 {
-            continue
-        }
-        high += 1i64
-        if b >= 224u8 && b <= 255u8 {
-            w1251_lower += 1i64
-            koi_upper += 1i64
-        } else if b >= 192u8 && b <= 223u8 {
-            w1251_upper += 1i64
-            koi_lower += 1i64
-        }
-        if is_win1251_common(b) {
-            w1251_common += 1i64
-        }
-        if is_koi8r_common(b) {
-            koi_common += 1i64
-        }
-    }
-    if high < 4i64 {
-        return .None
-    }
-    let w_total = w1251_lower + w1251_upper
-    let w_score = w1251_lower * 3i64 + w1251_upper + w1251_common * 4i64
-    let k_score = koi_lower * 3i64 + koi_upper + koi_common * 4i64
+            if is_ascii_alpha(b) {
+                ascii_alpha += 1i64
+            }
+        } else {
+            high += 1i64
 
-    if w_total * 5i64 >= high * 4i64 {
-        if k_score > w_score {
-            return .Some("koi8-r")
+            // Win-1251 / KOI8-R unigrams
+            if b >= 224u8 && b <= 255u8 {
+                s1251 += 3i64
+                skoi8 += 1i64
+            } else if b >= 192u8 && b <= 223u8 {
+                s1251 += 1i64
+                skoi8 += 3i64
+            }
+            if is_win1251_common(b) { s1251 += 4i64 }
+            if is_koi8r_common(b) { skoi8 += 4i64 }
+
+            // Win-1256 (Arabic) unigrams
+            if (b >= 193u8 && b <= 218u8) || (b >= 220u8 && b <= 237u8) {
+                s1256 += 2i64
+                if is_win1256_common(b) { s1256 += 4i64 }
+            } else if b == 161u8 || b == 186u8 || b == 191u8 || (b >= 240u8 && b <= 243u8) {
+                s1256 += 3i64
+            } else if b >= 128u8 && b <= 159u8 {
+                s1256 -= 2i64
+            }
+
+            // Win-1255 (Hebrew) unigrams
+            if b >= 224u8 && b <= 250u8 {
+                he_letters += 1i64
+                s1255 += 3i64
+                if is_win1255_common(b) { s1255 += 4i64 }
+            } else if b >= 192u8 && b <= 223u8 {
+                he_c0df += 1i64
+                s1255 -= 3i64
+            } else if b == 251u8 || b == 252u8 || b == 255u8 {
+                s1255 -= 6i64
+            }
+
+            // Win-1253 (Greek) unigrams
+            if b >= 225u8 && b <= 249u8 {
+                s1253 += 3i64
+            } else if b >= 193u8 && b <= 217u8 {
+                s1253 += 2i64
+            } else if is_win1253_accented(b) {
+                s1253 += 6i64
+            } else if b == 210u8 || b == 255u8 {
+                s1253 -= 6i64
+            }
+
+            // TIS-620 (Thai) unigrams
+            if (b >= 161u8 && b <= 218u8) || (b >= 224u8 && b <= 236u8) {
+                th_valid += 1i64
+                s874 += 4i64
+            } else if (b >= 219u8 && b <= 222u8) || b >= 252u8 || (b >= 129u8 && b <= 132u8) {
+                th_invalid += 1i64
+                s874 -= 8i64
+            }
+
+            // Win-1254 (Turkish) unigrams
+            if is_win1254_unique(b) {
+                tr_uniq += 1i64
+                s1254 += 8i64
+            } else if b == 231u8 || b == 246u8 || b == 252u8 || b == 199u8 || b == 214u8 || b == 220u8 {
+                s1254 += 3i64
+                s1252 += 2i64
+            }
+
+            // ISO-8859-2 (Central EU) unigrams
+            if is_iso8859_2_unique(b) {
+                l2_uniq += 1i64
+                s8859_2 += 6i64
+            } else if b >= 128u8 && b <= 159u8 {
+                s8859_2 -= 6i64
+            }
+
+            // Win-1252 (Western EU) unigrams
+            if is_win1252_punct(b) {
+                w52_punct += 1i64
+                s1252 += 8i64
+            } else if b >= 224u8 && b <= 255u8 {
+                s1252 += 2i64
+            } else if b == 129u8 || b == 141u8 || b == 143u8 || b == 144u8 || b == 157u8 {
+                s1252 -= 4i64
+            }
         }
-        if w_score > k_score {
-            return .Some("windows-1251")
+
+        // Bigram scoring (only when at least one byte is non-ASCII!)
+        if i + 1u64 < n {
+            let b1 = sample[i + 1u64]
+            if b >= 128u8 || b1 >= 128u8 {
+                let pair: u16 = (b.to_u16() << 8u16) | b1.to_u16()
+                s1251 += win1251_bg(pair)
+                skoi8 += koi8r_bg(pair)
+                s1256 += win1256_bg(pair)
+                s1255 += win1255_bg(pair)
+                s1253 += win1253_bg(pair)
+                s1254 += win1254_bg(pair)
+                s874 += tis620_bg(pair)
+                s8859_2 += iso8859_2_bg(pair)
+            }
+        }
+        i += 1u64
+    }
+
+    if high < 2i64 {
+        return ("windows-1252", 0i64)
+    }
+
+    // Mixed Latin/ASCII context strongly favors Latin scripts (Win-1252/1254/ISO-8859-2)
+    // over Cyrillic/Arabic/Hebrew/Greek/Thai
+    if ascii_alpha > high * 2i64 {
+        if tr_uniq > 0i64 && s1254 >= s8859_2 && s1254 >= s1252 {
+            return ("windows-1254", s1254)
+        }
+        if l2_uniq > 0i64 && l2_uniq * 2i64 >= high && s8859_2 > s1252 && s8859_2 > s1254 {
+            return ("iso-8859-2", s8859_2)
+        }
+        if w52_punct > 0i64 || (tr_uniq == 0i64 && l2_uniq == 0i64) {
+            return ("windows-1252", s1252)
         }
     }
-    .None
+
+    // Script consistency bonuses
+    if he_letters >= 4i64 && he_c0df == 0i64 && he_letters * 5i64 >= high * 4i64 {
+        s1255 += 12i64
+    }
+    if th_valid >= 4i64 && th_invalid == 0i64 && th_valid * 5i64 >= high * 4i64 {
+        s874 += 16i64
+    }
+
+    let best_name = "windows-1252"
+    let best_score = s1252
+
+    if s1251 > best_score { best_score = s1251; best_name = "windows-1251" }
+    if skoi8 > best_score { best_score = skoi8; best_name = "koi8-r" }
+    if s1256 > best_score { best_score = s1256; best_name = "windows-1256" }
+    if s1255 > best_score { best_score = s1255; best_name = "windows-1255" }
+    if s1253 > best_score { best_score = s1253; best_name = "windows-1253" }
+    if s1254 > best_score { best_score = s1254; best_name = "windows-1254" }
+    if s874 > best_score { best_score = s874; best_name = "tis-620" }
+    if s8859_2 > best_score { best_score = s8859_2; best_name = "iso-8859-2" }
+
+    // Require strong evidence before departing from Windows-1252 default
+    if high < 4i64 && best_name != "windows-1254" && best_name != "iso-8859-2" {
+        return ("windows-1252", s1252)
+    }
+    (best_name, best_score)
 }
 
 fn detect_charset(data: [u8]) -> str {
@@ -811,50 +1294,37 @@ fn detect_charset(data: [u8]) -> str {
         return u16_name
     }
 
-    // Check high byte count; if very sparse (e.g., 1-2 accented chars in English/European text),
-    // prefer Windows-1252 unless it's a valid CJK pair.
-    let sjis_s = score_shift_jis(sample)
-    let eucjp_s = score_euc_jp(sample)
-    let gbk_s = score_gbk(sample)
-    let big5_s = score_big5(sample)
-    let euckr_s = score_euc_kr(sample)
+    let cjk_len = if sample_len > 4096u64 { 4096u64 } else { sample_len }
+    let cjk_sample = sample[0..cjk_len]
 
-    let best_name = "windows-1252"
-    let best_score: i64 = 0i64
+    let sjis_s = score_shift_jis(cjk_sample)
+    let eucjp_s = score_euc_jp(cjk_sample)
+    let gbk_s = score_gbk(cjk_sample)
+    let big5_s = score_big5(cjk_sample)
+    let euckr_s = score_euc_kr(cjk_sample)
 
-    if sjis_s > best_score {
-        best_score = sjis_s
-        best_name = "shift_jis"
-    }
-    if eucjp_s > best_score {
-        best_score = eucjp_s
-        best_name = "euc-jp"
-    }
-    if gbk_s > best_score {
-        best_score = gbk_s
-        best_name = "gbk"
-    }
-    if big5_s > best_score {
-        best_score = big5_s
-        best_name = "big5"
-    }
-    if euckr_s > best_score {
-        best_score = euckr_s
-        best_name = "euc-kr"
-    }
+    let best_cjk_name = ""
+    let best_cjk_score: i64 = 0i64
 
-    // If Cyrillic signal is strong and no CJK script clearly won, prefer Cyrillic
-    if detect_cyrillic(sample) is .Some(cyr_name) {
-        if best_score < 20i64 {
-            return cyr_name
-        }
-    }
+    if sjis_s > best_cjk_score { best_cjk_score = sjis_s; best_cjk_name = "shift_jis" }
+    if eucjp_s > best_cjk_score { best_cjk_score = eucjp_s; best_cjk_name = "euc-jp" }
+    if gbk_s > best_cjk_score { best_cjk_score = gbk_s; best_cjk_name = "gbk" }
+    if big5_s > best_cjk_score { best_cjk_score = big5_s; best_cjk_name = "big5" }
+    if euckr_s > best_cjk_score { best_cjk_score = euckr_s; best_cjk_name = "euc-kr" }
 
-    if best_score >= 6i64 {
-        best_name
-    } else {
-        "windows-1252"
+    let (sb_name, sb_score) = detect_single_byte(cjk_sample)
+
+    // If a single-byte script has a strong bigram signal and CJK didn't clearly dominate, prefer it
+    if best_cjk_score >= 20i64 && best_cjk_score * 2i64 >= sb_score {
+        return best_cjk_name
     }
+    if sb_score >= 12i64 && sb_name != "windows-1252" {
+        return sb_name
+    }
+    if best_cjk_score >= 6i64 {
+        return best_cjk_name
+    }
+    sb_name
 }
 
 pub fn decode_to_utf8(data: [u8], declared_charset: Option<str>) -> (str, Option<str>) {
@@ -876,13 +1346,13 @@ pub fn decode_to_utf8(data: [u8], declared_charset: Option<str>) -> (str, Option
         return (decode_utf16_to_utf8(data[2..data.len()], false), .Some("utf-16be"))
     }
 
-    // 2. Explicit UTF-16 declaration check
+    // 2. Explicit UTF-16 or ISO-2022-JP declaration check
     let declared_norm: Option<str> = match declared_charset {
         .Some(dc) => normalize_charset_name(dc),
         .None => .None,
     }
     if declared_norm is .Some(dn) {
-        if dn == "utf-16le" || dn == "utf-16be" {
+        if dn == "utf-16le" || dn == "utf-16be" || dn == "iso-2022-jp" {
             let owned = dn.clone()
             return (decode_with_charset(data, owned), .Some(owned))
         }
@@ -894,6 +1364,11 @@ pub fn decode_to_utf8(data: [u8], declared_charset: Option<str>) -> (str, Option
         if detect_utf16_bomless(data[0..sl]) is .Some(u16_name) {
             return (decode_with_charset(data, u16_name), .Some(u16_name))
         }
+    }
+
+    // 2c. ISO-2022-JP check (pure 7-bit ASCII containing 0x1B ESC sequences)
+    if has_esc_byte(data) && detect_iso2022_jp(data) {
+        return (decode_iso2022_jp(data), .Some("iso-2022-jp"))
     }
 
     // 3. Valid UTF-8 / pure ASCII fast path (single pass: validate + copy once)
@@ -917,7 +1392,7 @@ pub fn decode_to_utf8(data: [u8], declared_charset: Option<str>) -> (str, Option
 /// Zero-allocation fast path for byte-oriented parsers (HTML, XML, CSV):
 /// returns `(.None, .None)` when `data` is already valid UTF-8/ASCII (with or without
 /// UTF-8 BOM) so callers can parse `strip_utf8_bom(data)` directly without copying.
-/// Only allocates when transcoding from UTF-16 or a legacy non-UTF-8 charset.
+/// Only allocates when transcoding from UTF-16, ISO-2022-JP, or a legacy non-UTF-8 charset.
 pub fn decode_to_utf8_if_legacy(data: [u8], declared_charset: Option<str>) -> (Option<Vec<u8>>, Option<str>) {
     if data.is_empty() {
         return (.None, .None)
@@ -939,13 +1414,13 @@ pub fn decode_to_utf8_if_legacy(data: [u8], declared_charset: Option<str>) -> (O
         return (.Some(std.bytes.of_str(s)), .Some("utf-16be"))
     }
 
-    // 2. Explicit UTF-16 declaration check
+    // 2. Explicit UTF-16 or ISO-2022-JP declaration check
     let declared_norm: Option<str> = match declared_charset {
         .Some(dc) => normalize_charset_name(dc),
         .None => .None,
     }
     if declared_norm is .Some(dn) {
-        if dn == "utf-16le" || dn == "utf-16be" {
+        if dn == "utf-16le" || dn == "utf-16be" || dn == "iso-2022-jp" {
             let owned = dn.clone()
             let s = decode_with_charset(data, owned)
             return (.Some(std.bytes.of_str(s)), .Some(owned))
@@ -959,6 +1434,12 @@ pub fn decode_to_utf8_if_legacy(data: [u8], declared_charset: Option<str>) -> (O
             let s = decode_with_charset(data, u16_name)
             return (.Some(std.bytes.of_str(s)), .Some(u16_name))
         }
+    }
+
+    // 2c. ISO-2022-JP check (only if 0x1B ESC byte is present)
+    if has_esc_byte(data) && detect_iso2022_jp(data) {
+        let s = decode_iso2022_jp(data)
+        return (.Some(std.bytes.of_str(s)), .Some("iso-2022-jp"))
     }
 
     // 3. Valid UTF-8 / pure ASCII fast path (zero allocations, zero copies!)
@@ -1058,7 +1539,7 @@ pub fn sniff_xml_charset(data: [u8]) -> Option<str> {
 }
 
 pub fn sniff_html_charset(data: [u8]) -> Option<str> {
-    let limit = if data.len() > 2048u64 { 2048u64 } else { data.len() }
+    let limit = if data.len() > 8192u64 { 8192u64 } else { data.len() }
     let head = data[0..limit]
     let pos: u64 = 0u64
     while pos < head.len() {
