@@ -287,6 +287,8 @@ pub fn make_extracted_image(
             image.Format.Bmp => "bmp",
             image.Format.Qoi => "qoi",
             image.Format.Ppm => "ppm",
+            image.Format.Tga => "tga",
+            image.Format.Tiff => "tiff",
         }
         let colors: Option<str> = match hdr.channels {
             1u8 => .Some("gray"),
