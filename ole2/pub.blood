@@ -2,14 +2,14 @@ namespace autopsy.ole2
 
 // Microsoft Publisher (.pub) extractor (CFBF container with Quill/QuillSub/CONTENTS).
 
-pub fn extract_pub(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput {
-    let meta = read_ole_metadata(cfb, opts.limits.max_output_bytes)
+pub fn extract_pub(data: [u8], cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput {
+    let meta = read_ole_metadata(data, cfb, opts.limits.max_output_bytes)
     let warnings: Vec<str> = []
     let text_parts: Vec<str> = []
     let max_bytes = opts.limits.max_output_bytes
 
     // Navigate Quill -> QuillSub -> CONTENTS.
-    if find_quill_contents(cfb, max_bytes) is .Some(qbytes) {
+    if find_quill_contents(data, cfb, max_bytes) is .Some(qbytes) {
         let qtext = extract_quill_text(qbytes.view_of(), max_bytes)
         if !qtext.is_empty() {
             text_parts.push(qtext)
@@ -24,7 +24,7 @@ pub fn extract_pub(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput {
             if images.len() >= opts.limits.max_images {
                 break
             }
-            if cfb_read_root_stream(cfb, stream_name, cap) is .Some(sbytes) {
+            if cfb_read_root_stream(data, cfb, stream_name, cap) is .Some(sbytes) {
                 scan_embedded_images(sbytes.view_of(), opts.limits.max_images, opts.limits.max_image_bytes, mut images)
             }
         }
@@ -51,17 +51,17 @@ pub fn extract_pub(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput {
     }
 }
 
-priv fn find_quill_contents(cfb: Cfb, max_bytes: u64) -> Option<Vec<u8>> {
+priv fn find_quill_contents(data: [u8], cfb: Cfb, max_bytes: u64) -> Option<Vec<u8>> {
     let .Some(quill) = cfb_find_child(cfb, 0i64, "Quill") else {
         return .None
     }
     let .Some(quill_sub) = cfb_find_child(cfb, quill.id.to_i64(), "QuillSub") else {
         return .None
     }
-    if cfb_read_child_stream(cfb, quill_sub.id.to_i64(), "CONTENTS", max_bytes) is .Some(b) {
+    if cfb_read_child_stream(data, cfb, quill_sub.id.to_i64(), "CONTENTS", max_bytes) is .Some(b) {
         return .Some(b)
     }
-    cfb_read_child_stream(cfb, quill_sub.id.to_i64(), "Contents", max_bytes)
+    cfb_read_child_stream(data, cfb, quill_sub.id.to_i64(), "Contents", max_bytes)
 }
 
 priv fn extract_quill_text(data: [u8], max_bytes: u64) -> str {

@@ -3,12 +3,12 @@ namespace autopsy.ole2
 // Legacy Microsoft Visio (.vsd) extractor (CFBF container with VisioDocument stream).
 // Supports v6 (CP1252) and v11+ (UTF-16LE) header/trailer + 4096-byte ring-buffer LZSS decompression.
 
-pub fn extract_vsd(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
-    let meta = read_ole_metadata(cfb, opts.limits.max_output_bytes)
+pub fn extract_vsd(cfb_data: [u8], cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    let meta = read_ole_metadata(cfb_data, cfb, opts.limits.max_output_bytes)
     let warnings: Vec<str> = []
     let max_bytes = opts.limits.max_output_bytes
 
-    let .Some(doc_bytes) = cfb_read_root_stream(cfb, "VisioDocument", opts.limits.max_input_bytes) else {
+    let .Some(doc_bytes) = cfb_read_root_stream(cfb_data, cfb, "VisioDocument", opts.limits.max_input_bytes) else {
         fail autopsy.Error.Malformed
     }
     let data = doc_bytes.view_of()

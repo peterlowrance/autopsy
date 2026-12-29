@@ -29,6 +29,159 @@ pub fn make_zip_opts(opts: autopsy.Options) -> zip.Options {
     }
 }
 
+priv fn zip_u16_le(data: [u8], off: u64) -> Option<u16> {
+    if off + 2u64 > data.len() { return .None }
+    .Some(data[off].to_u16() | (data[off + 1u64].to_u16() << 8u16))
+}
+
+priv fn zip_u32_le(data: [u8], off: u64) -> Option<u32> {
+    if off + 4u64 > data.len() { return .None }
+    let b0 = data[off].to_u32()
+    let b1 = data[off + 1u64].to_u32()
+    let b2 = data[off + 2u64].to_u32()
+    let b3 = data[off + 3u64].to_u32()
+    .Some(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+}
+
+priv fn sanitize_zip_entry_name(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if b == 92u8 {
+            out.push_byte(47u8) // '\\' -> '/'
+        } else if b >= 32u8 && b < 127u8 {
+            out.push_byte(b)
+        } else if b >= 128u8 {
+            // Preserve valid UTF-8 sequences; replace stray legacy bytes with '_'.
+            if (b & 0xE0u8) == 0xC0u8 && i + 1u64 < n && (raw[i + 1u64] & 0xC0u8) == 0x80u8 {
+                out.push_bytes(raw[i..i + 2u64])
+                i += 2u64
+                continue
+            } else if (b & 0xF0u8) == 0xE0u8 && i + 2u64 < n && (raw[i + 1u64] & 0xC0u8) == 0x80u8 && (raw[i + 2u64] & 0xC0u8) == 0x80u8 {
+                out.push_bytes(raw[i..i + 3u64])
+                i += 3u64
+                continue
+            } else if (b & 0xF8u8) == 0xF0u8 && i + 3u64 < n && (raw[i + 1u64] & 0xC0u8) == 0x80u8 && (raw[i + 2u64] & 0xC0u8) == 0x80u8 && (raw[i + 3u64] & 0xC0u8) == 0x80u8 {
+                out.push_bytes(raw[i..i + 4u64])
+                i += 4u64
+                continue
+            } else {
+                out.push_byte(95u8) // '_'
+            }
+        }
+        i += 1u64
+    }
+    let s = (try out.to_str()).unwrap_or("")
+    // Strip leading '/' so zip.Archive.put accepts relative entry names.
+    let start: u64 = 0u64
+    while start < s.len() && s.byte(start) == 47u8 {
+        start += 1u64
+    }
+    if start > 0u64 { s[start..s.len()].clone() } else { s }
+}
+
+/// Lenient Central-Directory ZIP reader used only when strict `zip.Archive.from_bytes_with`
+/// rejects non-UTF-8 filenames or local-vs-central-directory header mismatches.
+/// Honors all entry-count and inflated-byte limits to stay safe against zip bombs.
+pub fn open_zip_lenient(data: [u8], zopts: zip.Options) -> zip.Archive fails { autopsy.Error } {
+    let n = data.len()
+    if n < 22u64 { fail autopsy.Error.Malformed }
+    if n > zopts.max_archive_bytes { fail autopsy.Error.LimitExceeded }
+
+    // Locate End of Central Directory (PK\x05\x06) scanning backwards up to 65557 bytes.
+    let min_off = if n > 65557u64 { n - 65557u64 } else { 0u64 }
+    let eocd_opt: Option<u64> = .None
+    let p = n - 22u64
+    loop {
+        if zip_u32_le(data, p) == .Some(0x06054B50u32) {
+            eocd_opt = .Some(p)
+            break
+        }
+        if p == min_off { break }
+        p -= 1u64
+    }
+    let .Some(eocd) = eocd_opt else { fail autopsy.Error.Malformed }
+    let cd_count = (zip_u16_le(data, eocd + 10u64) ?? fail autopsy.Error.Malformed).to_u64()
+    let cd_size = (zip_u32_le(data, eocd + 12u64) ?? fail autopsy.Error.Malformed).to_u64()
+    let cd_off = (zip_u32_le(data, eocd + 16u64) ?? fail autopsy.Error.Malformed).to_u64()
+    if cd_count > zopts.max_entries { fail autopsy.Error.LimitExceeded }
+    if cd_off > n || cd_size > n - cd_off { fail autopsy.Error.Malformed }
+
+    let arch = zip.Archive.new()
+    let seen: Set<str> = Set.new()
+    let total_inflated: u64 = 0u64
+    let cur = cd_off
+    let cd_end = cd_off + cd_size
+    let parsed: u64 = 0u64
+
+    while parsed < cd_count && cur + 46u64 <= cd_end {
+        if zip_u32_le(data, cur) != .Some(0x02014B50u32) { break }
+        let method = zip_u16_le(data, cur + 10u64) ?? break
+        let comp_sz = (zip_u32_le(data, cur + 20u64) ?? break).to_u64()
+        let uncomp_sz = (zip_u32_le(data, cur + 24u64) ?? break).to_u64()
+        let name_len = (zip_u16_le(data, cur + 28u64) ?? break).to_u64()
+        let extra_len = (zip_u16_le(data, cur + 30u64) ?? break).to_u64()
+        let comment_len = (zip_u16_le(data, cur + 32u64) ?? break).to_u64()
+        let lh_off = (zip_u32_le(data, cur + 42u64) ?? break).to_u64()
+
+        let name_start = cur + 46u64
+        if name_start + name_len > cd_end { break }
+        let next_cur = name_start + name_len + extra_len + comment_len
+        if next_cur > cd_end { break }
+
+        if uncomp_sz > zopts.max_entry_bytes { fail autopsy.Error.LimitExceeded }
+        if total_inflated + uncomp_sz > zopts.max_inflated_bytes { fail autopsy.Error.LimitExceeded }
+
+        let name = sanitize_zip_entry_name(data[name_start..name_start + name_len])
+        cur = next_cur
+        parsed += 1u64
+
+        if name.is_empty() || name.ends_with("/") || name.contains("..") || !seen.insert(name.clone()) {
+            continue
+        }
+        if lh_off + 30u64 > n || zip_u32_le(data, lh_off) != .Some(0x04034B50u32) {
+            continue
+        }
+        let lh_name_len = (zip_u16_le(data, lh_off + 26u64) ?? 0u16).to_u64()
+        let lh_extra_len = (zip_u16_le(data, lh_off + 28u64) ?? 0u16).to_u64()
+        let data_off = lh_off + 30u64 + lh_name_len + lh_extra_len
+        if data_off > n || comp_sz > n - data_off {
+            continue
+        }
+        let payload = data[data_off..data_off + comp_sz]
+
+        if method == 0u16 {
+            if payload.len() > zopts.max_entry_bytes { fail autopsy.Error.LimitExceeded }
+            total_inflated += payload.len()
+            if total_inflated > zopts.max_inflated_bytes { fail autopsy.Error.LimitExceeded }
+            arch.put(name, payload, zip.Method.Stored) catch {
+                zip.Error.TooManyEntries { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.ArchiveTooLarge { .. } | zip.Error.AggregateTooLarge { .. } | zip.Error.InflatedTooLarge { .. } => fail autopsy.Error.LimitExceeded,
+                zip.Error.DuplicateEntry | zip.Error.InvalidName { .. } | zip.Error.Malformed | zip.Error.Truncated | zip.Error.Overlap | zip.Error.Unsupported { .. } | zip.Error.SizeMismatch | zip.Error.CrcMismatch | zip.Error.Missing => continue,
+            }
+        } else if method == 8u16 {
+            let max_out = std.num.min<u64>(zopts.max_entry_bytes, zopts.max_inflated_bytes - total_inflated)
+            match try std.compress.deflate.inflate_raw(payload, max_out) {
+                .Ok(inflated) => {
+                    total_inflated += inflated.len()
+                    arch.put(name, inflated.view_of(), zip.Method.Stored) catch {
+                        zip.Error.TooManyEntries { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.ArchiveTooLarge { .. } | zip.Error.AggregateTooLarge { .. } | zip.Error.InflatedTooLarge { .. } => fail autopsy.Error.LimitExceeded,
+                        zip.Error.DuplicateEntry | zip.Error.InvalidName { .. } | zip.Error.Malformed | zip.Error.Truncated | zip.Error.Overlap | zip.Error.Unsupported { .. } | zip.Error.SizeMismatch | zip.Error.CrcMismatch | zip.Error.Missing => continue,
+                    }
+                },
+                .Err(std.compress.deflate.Error.OutputTooLarge { .. }) => fail autopsy.Error.LimitExceeded,
+                .Err(_) => continue,
+            }
+        }
+    }
+
+    if arch.entries().is_empty() {
+        fail autopsy.Error.Malformed
+    }
+    arch
+}
+
 pub fn open_archive(data: [u8], opts: autopsy.Options) -> (zip.Archive, zip.Options) fails { autopsy.Error } {
     let zopts = make_zip_opts(opts)
     let archive = zip.Archive.from_bytes_with(data, zopts) catch {
@@ -37,7 +190,12 @@ pub fn open_archive(data: [u8], opts: autopsy.Options) -> (zip.Archive, zip.Opti
         | zip.Error.EntryTooLarge { .. }
         | zip.Error.AggregateTooLarge { .. }
         | zip.Error.InflatedTooLarge { .. } => fail autopsy.Error.LimitExceeded,
-        zip.Error.Truncated | zip.Error.Malformed | zip.Error.InvalidName { .. } | zip.Error.DuplicateEntry | zip.Error.Overlap | zip.Error.Unsupported { .. } | zip.Error.SizeMismatch | zip.Error.CrcMismatch | zip.Error.Missing => fail autopsy.Error.Malformed,
+        zip.Error.InvalidName { .. }
+        | zip.Error.Malformed
+        | zip.Error.SizeMismatch
+        | zip.Error.CrcMismatch
+        | zip.Error.DuplicateEntry => open_zip_lenient(data, zopts)?,
+        zip.Error.Truncated | zip.Error.Overlap | zip.Error.Unsupported { .. } | zip.Error.Missing => fail autopsy.Error.Malformed,
     }
     (archive, zopts)
 }
@@ -78,8 +236,30 @@ pub fn tok_local(tok: xml.Token, buf: [u8]) -> str {
     bytes_to_str(tok.local(buf))
 }
 
+pub fn has_amp_bytes(b: [u8]) -> bool {
+    for c in b {
+        if c == 38u8 { return true }
+    }
+    false
+}
+
 pub fn tok_text_decoded(tok: xml.Token, buf: [u8]) -> str {
-    xml.decode(tok.content(buf))
+    let raw = tok.content(buf)
+    if has_amp_bytes(raw) {
+        xml.decode(raw)
+    } else {
+        bytes_to_str(raw)
+    }
+}
+
+pub fn tok_text_into(tok: xml.Token, buf: [u8], mut out: std.bytes.Bytes) {
+    let raw = tok.content(buf)
+    if raw.is_empty() { return }
+    if has_amp_bytes(raw) {
+        xml.decode_into(raw, mut out)
+    } else {
+        out.push_bytes(raw)
+    }
 }
 
 pub fn attr_by_local(tok: xml.Token, buf: [u8], name: str) -> Option<str> {
@@ -88,7 +268,7 @@ pub fn attr_by_local(tok: xml.Token, buf: [u8], name: str) -> Option<str> {
         let .Some(a) = attrs.next(buf) else {
             return .None
         }
-        if bytes_to_str(a.local(buf)) == name {
+        if std.bytes.eq(a.local(buf), name) {
             return .Some(a.value(buf))
         }
     }

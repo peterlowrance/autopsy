@@ -35,7 +35,8 @@ pub struct FontInfo {
     pub is_jis_hv: bool
     pub to_unicode: Option<ToUnicodeMap>
     pub encoding: Option<EncodingTable>
-    pub widths: Map<u32, f64>
+    pub widths_256: [f64; 256]
+    pub has_widths: bool
     pub default_width: f64
     pub missing_unicode_warn: bool
 }
@@ -46,8 +47,9 @@ pub fn FontInfo.fallback() -> FontInfo {
         is_identity: false,
         is_jis_hv: false,
         to_unicode: .None,
-        encoding: .Some(encoding_from_name("WinAnsiEncoding")),
-        widths: Map.new(),
+        encoding: .None,
+        widths_256: [500.0; 256],
+        has_widths: false,
         default_width: 500.0,
         missing_unicode_warn: false,
     }
@@ -314,22 +316,65 @@ pub fn parse_to_unicode(src: [u8]) -> ToUnicodeMap {
     cm
 }
 
-priv fn lookup_cmap(cm: ToUnicodeMap, code: u32, clen: u8) -> Option<str> {
+priv fn lookup_cmap_into(cm: ToUnicodeMap, code: u32, clen: u8, mut out: std.bytes.Bytes) -> bool {
     if clen == 1u8 {
-        if cm.bfchar_1.lookup(code) is .Some(s) { return .Some(s) }
+        if !cm.bfchar_1.is_empty() {
+            if cm.bfchar_1.get_view(code) is .Some(s) {
+                out.push_str(s)
+                return true
+            }
+        }
     } else if clen == 2u8 {
-        if cm.bfchar_2.lookup(code) is .Some(s) { return .Some(s) }
-    } else {
-        if cm.bfchar_other.lookup(code) is .Some(s) { return .Some(s) }
+        if !cm.bfchar_2.is_empty() {
+            if cm.bfchar_2.get_view(code) is .Some(s) {
+                out.push_str(s)
+                return true
+            }
+        }
+    } else if !cm.bfchar_other.is_empty() {
+        if cm.bfchar_other.get_view(code) is .Some(s) {
+            out.push_str(s)
+            return true
+        }
     }
-    // Check ranges (linear scan, typically small).
+    // Check ranges (linear scan, typically small; write UTF-8 directly with zero allocs).
     for r in cm.ranges.view_of() {
         if r.code_len == clen && code >= r.start && code <= r.end {
             let cp = r.dst_start + (code - r.start)
-            return .Some(unicode_to_str(cp))
+            if cp != 0u32 {
+                push_unicode_scalar(mut out, cp)
+            }
+            return true
         }
     }
-    .None
+    false
+}
+
+priv fn push_winansi_bytes_into(raw: [u8], mut out: std.bytes.Bytes) {
+    let n = raw.len()
+    let i: u64 = 0u64
+    let run_start: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if b >= 0x20u8 && b < 0x7Fu8 {
+            i += 1u64
+            continue
+        }
+        if i > run_start {
+            out.push_bytes(raw[run_start..i])
+        }
+        if b >= 0x80u8 {
+            let s = winansi_high_str(b)
+            if !s.is_empty() { out.push_str(s) }
+        } else if b != 0u8 {
+            out.push_byte(b)
+        }
+        i += 1u64
+        run_start = i
+    }
+    if n > run_start {
+        out.push_bytes(raw[run_start..n])
+    }
 }
 
 /// Decode content-stream string bytes using the active `FontInfo`, appending directly into `out`.
@@ -339,29 +384,39 @@ pub fn decode_text_bytes_into(font: FontInfo, raw: [u8], mut out: std.bytes.Byte
     if font.to_unicode is .Some(cm) {
         let i: u64 = 0u64
         let n = raw.len()
+        let prefer_2 = font.is_cid || cm.default_code_len == 2u8
         while i < n {
             let matched = false
-            // Try longest configured code length first (2 bytes then 1 byte, or vice versa).
-            let try_lens: [u8; 2] = if font.is_cid || cm.default_code_len == 2u8 {
-                [2u8, 1u8]
-            } else {
-                [1u8, 2u8]
-            }
-            for k in 0u64..2u64 {
-                let cl = try_lens[k]
-                let clu = cl.to_u64()
-                if i + clu <= n {
-                    let code = bytes_to_u32_be(raw[i..i + clu])
-                    if lookup_cmap(cm, code, cl) is .Some(s) {
-                        out.push_str(s)
-                        i += clu
+            if prefer_2 {
+                if i + 2u64 <= n {
+                    let c2 = (raw[i].to_u32() << 8u32) | raw[i + 1u64].to_u32()
+                    if lookup_cmap_into(cm, c2, 2u8, mut out) {
+                        i += 2u64
                         matched = true
-                        break
+                    }
+                }
+                if !matched {
+                    let c1 = raw[i].to_u32()
+                    if lookup_cmap_into(cm, c1, 1u8, mut out) {
+                        i += 1u64
+                        matched = true
+                    }
+                }
+            } else {
+                let c1 = raw[i].to_u32()
+                if lookup_cmap_into(cm, c1, 1u8, mut out) {
+                    i += 1u64
+                    matched = true
+                } else if i + 2u64 <= n {
+                    let c2 = (raw[i].to_u32() << 8u32) | raw[i + 1u64].to_u32()
+                    if lookup_cmap_into(cm, c2, 2u8, mut out) {
+                        i += 2u64
+                        matched = true
                     }
                 }
             }
             if !matched {
-                if (font.is_cid || cm.default_code_len == 2u8) && i + 2u64 <= n {
+                if prefer_2 && i + 2u64 <= n {
                     let code = (raw[i].to_u32() << 8u32) | raw[i + 1u64].to_u32()
                     if font.is_identity && code >= 0x20u32 && code <= 0xD7FFu32 {
                         push_unicode_scalar(mut out, code)
@@ -377,6 +432,9 @@ pub fn decode_text_bytes_into(font: FontInfo, raw: [u8], mut out: std.bytes.Byte
                         else if b >= 0x20u8 && b < 0x7Fu8 { out.push_byte(b) }
                     } else if b >= 0x20u8 && b < 0x7Fu8 {
                         out.push_byte(b)
+                    } else if b >= 0x80u8 {
+                        let s = winansi_high_str(b)
+                        if !s.is_empty() { out.push_str(s) }
                     }
                     i += 1u64
                 }
@@ -413,7 +471,7 @@ pub fn decode_text_bytes_into(font: FontInfo, raw: [u8], mut out: std.bytes.Byte
         return
     }
 
-    out.push_str(decode_pdf_text_string(raw))
+    push_winansi_bytes_into(raw, mut out)
 }
 
 priv fn decode_jis_hv_into(raw: [u8], mut out: std.bytes.Bytes) {
@@ -498,6 +556,7 @@ pub fn load_font_info(
     }
 
     // Load /Encoding (name or dict with /BaseEncoding + /Differences).
+    // Leave `encoding: .None` for WinAnsiEncoding so we hit the zero-alloc static fast path!
     let encoding: Option<EncodingTable> = .None
     let has_custom_enc = false
     if !is_cid {
@@ -506,41 +565,43 @@ pub fn load_font_info(
             match pdf.arena_get(doc.arena, er) {
                 .Name(sp) => {
                     let ename = pdf.span_to_str_lossy(data, doc.arena.pool(), doc.objstm_pool.view_of(), sp)
-                    encoding = .Some(encoding_from_name(ename))
+                    if ename != "WinAnsiEncoding" {
+                        encoding = .Some(encoding_from_name(ename))
+                    }
                 },
                 .Dict { .. } => {
                     let base_name = match pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), er, "BaseEncoding") {
                         .Some(bid) => obj_name_str(data, doc, (try pdf.resolve_obj(data, mut doc, bid)).ok() ?? bid) ?? "WinAnsiEncoding",
                         .None => "WinAnsiEncoding",
                     }
-                    let tbl = encoding_from_name(base_name)
                     if pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), er, "Differences") is .Some(did) {
+                        let tbl = encoding_from_name(base_name)
                         let dr = (try pdf.resolve_obj(data, mut doc, did)).ok() ?? did
                         apply_differences(data, mut doc, dr, mut tbl)
                         has_custom_enc = true
+                        encoding = .Some(tbl)
+                    } else if base_name != "WinAnsiEncoding" {
+                        encoding = .Some(encoding_from_name(base_name))
                     }
-                    encoding = .Some(tbl)
                 },
                 _ => {},
             }
-        }
-        if encoding is .None {
-            encoding = .Some(encoding_from_name("WinAnsiEncoding"))
         }
     }
 
     let missing_warn = to_unicode is .None && (subtype == "Type3" || (is_cid && !is_identity) || has_custom_enc)
 
-    // Load /Widths (optional, for better TJ space detection)
-    let widths: Map<u32, f64> = Map.new()
+    // Load /Widths into a flat 256-entry array (O(1) array index per glyph, zero hash lookups).
+    let widths_256: [f64; 256] = [-1.0; 256]
+    let has_widths = false
     let default_width: f64 = 500.0
     if !is_cid {
-        let first_char: u32 = match pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), resolved, "FirstChar") {
+        let first_char: u64 = match pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), resolved, "FirstChar") {
             .Some(fcid) => match pdf.arena_get(doc.arena, (try pdf.resolve_obj(data, mut doc, fcid)).ok() ?? fcid) {
-                .Int(v) => if v >= 0i64 && v <= 255i64 { v.to_u32() } else { 0u32 },
-                _ => 0u32,
+                .Int(v) => if v >= 0i64 && v <= 255i64 { v.to_u64() } else { 0u64 },
+                _ => 0u64,
             },
-            .None => 0u32,
+            .None => 0u64,
         }
         if pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), resolved, "Widths") is .Some(wid) {
             if (try pdf.resolve_obj(data, mut doc, wid)) is .Ok(wr) {
@@ -553,9 +614,12 @@ pub fn load_font_info(
                         let sum: f64 = 0.0
                         let cnt: u64 = 0u64
                         for i in 0u64..n {
+                            let idx = first_char + i
+                            if idx >= 256u64 { break }
                             let iw = match try pdf.resolve_obj(data, mut doc, items[i]) { .Ok(v) => v, .Err(_) => continue }
                             if obj_to_f64(data, doc, iw) is .Some(wv) {
-                                widths.insert(first_char + i.to_u32(), wv)
+                                widths_256[idx] = wv
+                                has_widths = true
                                 if wv > 0.0 {
                                     sum += wv
                                     cnt += 1u64
@@ -564,6 +628,11 @@ pub fn load_font_info(
                         }
                         if cnt > 0u64 {
                             default_width = sum / cnt.to_f64()
+                        }
+                        for k in 0u64..256u64 {
+                            if widths_256[k] < 0.0 {
+                                widths_256[k] = default_width
+                            }
                         }
                     }
                 }
@@ -577,7 +646,8 @@ pub fn load_font_info(
         is_jis_hv,
         to_unicode,
         encoding,
-        widths,
+        widths_256,
+        has_widths,
         default_width,
         missing_unicode_warn: missing_warn,
     }

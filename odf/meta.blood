@@ -38,9 +38,12 @@ pub fn zip_options(opts: autopsy.Options) -> zip.Options {
 
 pub fn open_archive(data: [u8], opts: autopsy.Options) -> zip.Archive fails { autopsy.Error } {
     let zopts = zip_options(opts)
-    try {
-        zip.Archive.from_bytes_with(data, zopts)?
-    } catch {
+    zip.Archive.from_bytes_with(data, zopts) catch {
+        zip.Error.InvalidName { .. }
+        | zip.Error.Malformed
+        | zip.Error.SizeMismatch
+        | zip.Error.CrcMismatch
+        | zip.Error.DuplicateEntry => autopsy.ooxml.open_zip_lenient(data, zopts)?,
         e => fail map_zip_err(e),
     }
 }

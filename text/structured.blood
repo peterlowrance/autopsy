@@ -68,6 +68,12 @@ pub fn extract_xml(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
     } else {
         strip_utf8_bom(data)
     }
+    // Detect Word/Office 2006 Flat OPC XML (<pkg:package ...>) and extract cleanly.
+    let head_lim = if clean_slice.len() < 1024u64 { clean_slice.len() } else { 1024u64 }
+    if slice_contains_ci(clean_slice[0..head_lim], "schemas.microsoft.com/office/2006/xmlpackage")
+        || slice_contains_ci(clean_slice[0..head_lim], "<pkg:package") {
+        return extract_flat_opc_xml(clean_slice, opts, move meta, move warnings)
+    }
     let scanner = xml.Scanner.new()
     scanner.push(clean_slice)
     scanner.finish()
@@ -176,6 +182,211 @@ pub fn extract_xml(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
     }
     let final_text = enforce_output_limit(move text, opts.limits.max_output_bytes, mut warnings)
     single_page_output(move meta, move final_text, [], move warnings)
+}
+
+fn flat_opc_attr(token: xml.Token, buf: [u8], local_lower: [u8]) -> Option<str> {
+    let attrs = token.attrs(buf)
+    loop {
+        let .Some(a) = attrs.next(buf) else { return .None }
+        if slice_eq_ci(a.local(buf), local_lower) {
+            return .Some(a.value(buf))
+        }
+    }
+}
+
+fn extract_flat_opc_xml(
+    clean_slice: [u8],
+    opts: autopsy.Options,
+    move meta: autopsy.Metadata,
+    move warnings: Vec<str>,
+) -> autopsy.ParseOutput {
+    let scanner = xml.Scanner.new()
+    scanner.push(clean_slice)
+    scanner.finish()
+
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let images: Vec<autopsy.ExtractedImage> = []
+    let dec_tmp = std.bytes.Bytes.new()
+    let meta_buf = std.bytes.Bytes.new()
+    let bin_buf = std.bytes.Bytes.new()
+
+    // Part mode: 0=other/skip, 1=word text part, 2=core.xml metadata, 3=binaryData
+    let part_mode: u8 = 0u8
+    let part_name = ""
+    let in_t = false
+    let in_p = false
+    let p_has_text = false
+    let in_bin = false
+    let meta_field: u8 = 0u8 // 1=title, 2=creator, 3=subject, 4=created, 5=modified
+
+    loop {
+        let step = scanner.next() catch {
+            xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => break,
+        }
+        match step {
+            .Eof | .NeedMore => break,
+            .Token { token } => {
+                let buf = scanner.buffer()
+                let local = buf[token.local_start..token.name_end]
+                match token.kind {
+                    .StartTag => {
+                        if slice_eq_ci(local, "part") {
+                            part_name = flat_opc_attr(token, buf, "name") ?? ""
+                            let low_name = ascii_lower(part_name)
+                            if low_name.ends_with("/core.xml") || low_name == "docprops/core.xml" {
+                                part_mode = 2u8
+                            } else if low_name.ends_with("/document.xml")
+                                || low_name.contains("/header")
+                                || low_name.contains("/footer")
+                                || low_name.ends_with("/footnotes.xml")
+                                || low_name.ends_with("/endnotes.xml")
+                                || low_name.ends_with("/comments.xml") {
+                                part_mode = 1u8
+                            } else {
+                                part_mode = 0u8
+                            }
+                        } else if slice_eq_ci(local, "binarydata") {
+                            in_bin = true
+                            bin_buf.clear()
+                        } else if part_mode == 1u8 {
+                            if std.bytes.eq(local, "t") || std.bytes.eq(local, "delText") || std.bytes.eq(local, "instrText") {
+                                if std.bytes.eq(local, "t") {
+                                    in_t = true
+                                }
+                            } else if std.bytes.eq(local, "p") {
+                                in_p = true
+                                p_has_text = false
+                            } else if std.bytes.eq(local, "br") || std.bytes.eq(local, "cr") {
+                                if in_p { out.push_byte(10u8) }
+                            } else if std.bytes.eq(local, "tab") {
+                                if in_p { out.push_byte(9u8) }
+                            }
+                        } else if part_mode == 2u8 {
+                            meta_buf.clear()
+                            if slice_eq_ci(local, "title") { meta_field = 1u8 }
+                            else if slice_eq_ci(local, "creator") { meta_field = 2u8 }
+                            else if slice_eq_ci(local, "subject") { meta_field = 3u8 }
+                            else if slice_eq_ci(local, "created") { meta_field = 4u8 }
+                            else if slice_eq_ci(local, "modified") { meta_field = 5u8 }
+                            else { meta_field = 0u8 }
+                        }
+                    },
+                    .EmptyTag => {
+                        if part_mode == 1u8 {
+                            if std.bytes.eq(local, "br") || std.bytes.eq(local, "cr") {
+                                if in_p { out.push_byte(10u8) }
+                            } else if std.bytes.eq(local, "tab") {
+                                if in_p { out.push_byte(9u8) }
+                            }
+                        }
+                    },
+                    .Text | .Cdata => {
+                        let raw = buf[token.body_start..token.body_end]
+                        if in_bin {
+                            if bin_buf.len() < opts.limits.max_input_bytes {
+                                bin_buf.push_bytes(raw)
+                            }
+                        } else if part_mode == 1u8 && in_t {
+                            if !raw.is_empty() {
+                                if has_byte(raw, 38u8) {
+                                    dec_tmp.clear()
+                                    xml.decode_into(raw, mut dec_tmp)
+                                    out.push_bytes(dec_tmp.view_of())
+                                } else {
+                                    out.push_bytes(raw)
+                                }
+                                p_has_text = true
+                            }
+                        } else if part_mode == 2u8 && meta_field != 0u8 {
+                            if has_byte(raw, 38u8) {
+                                xml.decode_into(raw, mut meta_buf)
+                            } else {
+                                meta_buf.push_bytes(raw)
+                            }
+                        }
+                    },
+                    .EndTag => {
+                        if slice_eq_ci(local, "binarydata") && in_bin {
+                            in_bin = false
+                            let decoded = decode_base64_loose(bin_buf.view_of())
+                            bin_buf.clear()
+                            if !decoded.is_empty() {
+                                let pv = decoded.view_of()
+                                if detect_embedded_image_format(pv) is .Some(img_fmt) {
+                                    if opts.extract_images && images.len() < opts.limits.max_images {
+                                        probe_and_push_image(mut images, move decoded, img_fmt, .Some(1u64), opts, mut warnings)
+                                    }
+                                } else if pv.len() >= 5u64 && pv[0] == '%' && pv[1] == 'P' && pv[2] == 'D' && pv[3] == 'F' {
+                                    if (try autopsy.pdf_ext.extract(pv, "application/pdf", opts)) is .Ok(sub) {
+                                        let st = sub.content.trim()
+                                        if !st.is_empty() {
+                                            if !out.is_empty() { out.push_str("\n\n") }
+                                            out.push_str(st)
+                                        }
+                                    }
+                                } else if pv.len() >= 8u64 && pv[0] == 0xD0u8 && pv[1] == 0xCFu8 && pv[2] == 0x11u8 && pv[3] == 0xE0u8 {
+                                    if (try autopsy.ole2.extract(pv, "application/x-ole-storage", opts)) is .Ok(sub) {
+                                        let st = sub.content.trim()
+                                        if !st.is_empty() {
+                                            if !out.is_empty() { out.push_str("\n\n") }
+                                            out.push_str(st)
+                                        }
+                                    }
+                                } else if pv.len() >= 4u64 && pv[0] == 0x50u8 && pv[1] == 0x4Bu8 {
+                                    let det = autopsy.detect(pv, .Some(part_name.clone()))
+                                    if det.mime_type.starts_with("application/vnd.openxmlformats-") {
+                                        if (try autopsy.ooxml.extract(pv, det.mime_type, opts)) is .Ok(sub) {
+                                            let st = sub.content.trim()
+                                            if !st.is_empty() {
+                                                if !out.is_empty() { out.push_str("\n\n") }
+                                                out.push_str(st)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if slice_eq_ci(local, "part") {
+                            part_mode = 0u8
+                            in_t = false
+                            in_p = false
+                            meta_field = 0u8
+                        } else if part_mode == 1u8 {
+                            if std.bytes.eq(local, "t") {
+                                in_t = false
+                            } else if std.bytes.eq(local, "p") {
+                                in_p = false
+                                if p_has_text {
+                                    out.push_byte(10u8)
+                                }
+                                p_has_text = false
+                            } else if std.bytes.eq(local, "tc") {
+                                out.push_byte(9u8)
+                            }
+                        } else if part_mode == 2u8 && meta_field != 0u8 {
+                            let mv = bytes_to_str_lossy(meta_buf.view_of()).trim()
+                            if !mv.is_empty() {
+                                if meta_field == 1u8 && meta.title.is_none() { meta.title = .Some(mv) }
+                                else if meta_field == 2u8 && meta.author.is_none() { meta.author = .Some(mv) }
+                                else if meta_field == 3u8 && meta.subject.is_none() { meta.subject = .Some(mv) }
+                                else if meta_field == 4u8 && meta.created.is_none() { meta.created = .Some(mv) }
+                                else if meta_field == 5u8 && meta.modified.is_none() { meta.modified = .Some(mv) }
+                            }
+                            meta_field = 0u8
+                            meta_buf.clear()
+                        }
+                    },
+                    _ => (),
+                }
+            },
+        }
+        if opts.limits.max_output_bytes > 0u64 && out.len() > opts.limits.max_output_bytes {
+            break
+        }
+    }
+
+    let text = std.bytes.Bytes.into_str_lossy(move out).trim()
+    let final_text = enforce_output_limit(move text, opts.limits.max_output_bytes, mut warnings)
+    single_page_output(move meta, move final_text, move images, move warnings)
 }
 
 pub fn extract_markdown(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {

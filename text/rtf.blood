@@ -220,6 +220,7 @@ fn process_ole_objdata(
     page_num: u64,
     opts: autopsy.Options,
     mut meta: autopsy.Metadata,
+    mut all_out: std.bytes.Bytes,
     mut images: Vec<autopsy.ExtractedImage>,
     mut warnings: Vec<str>,
 ) {
@@ -235,9 +236,10 @@ fn process_ole_objdata(
     if pos + cls_len > raw.len() {
         return
     }
+    let cls_name = ""
     if cls_len > 0u64 {
         let trim_len = if raw[pos + cls_len - 1u64] == 0u8 { cls_len - 1u64 } else { cls_len }
-        let cls_name = bytes_to_str_lossy(raw[pos..pos + trim_len]).trim()
+        cls_name = bytes_to_str_lossy(raw[pos..pos + trim_len]).trim()
         if !cls_name.is_empty() {
             meta.add_extra("ole_object_class", cls_name)
         }
@@ -265,6 +267,50 @@ fn process_ole_objdata(
     if detect_embedded_image_format(payload) is .Some(fmt) {
         let img_vec = slice_to_vec(payload)
         probe_and_push_image(mut images, move img_vec, fmt, .Some(page_num), opts, mut warnings)
+        return
+    }
+    let max_bytes = opts.limits.max_output_bytes
+    if max_bytes > 0u64 && all_out.len() >= max_bytes {
+        return
+    }
+    // Embedded OLE2 CFB container (Word, Excel, PowerPoint, Acrobat CONTENTS, Office 2007+ Package).
+    if payload.len() >= 8u64 && payload[0] == 0xD0u8 && payload[1] == 0xCFu8 && payload[2] == 0x11u8 && payload[3] == 0xE0u8 {
+        if (try autopsy.ole2.extract(payload, "application/x-ole-storage", opts)) is .Ok(out) {
+            let t = out.content.trim()
+            if !t.is_empty() {
+                if !all_out.is_empty() { all_out.push_str("\n\n") }
+                all_out.push_str(t)
+            }
+            for img in move out.images {
+                if images.len() < opts.limits.max_images {
+                    images.push(move img)
+                }
+            }
+        }
+        return
+    }
+    // Embedded OLE1 Package (\x02\x00 + label\0 + org_path\0 + ... + payload).
+    if cls_name == "Package" || (payload.len() >= 8u64 && payload[0] == 0x02u8 && payload[1] == 0x00u8) {
+        let parts: Vec<str> = []
+        autopsy.ole2.extract_ole10_native_text(payload, max_bytes, mut parts)
+        if !parts.is_empty() {
+            let joined = std.text.join(parts, "\n").trim()
+            if !joined.is_empty() {
+                if !all_out.is_empty() { all_out.push_str("\n\n") }
+                all_out.push_str(joined)
+            }
+        }
+        return
+    }
+    // Embedded PDF payload directly inside \objdata.
+    if payload.len() >= 5u64 && payload[0] == '%' && payload[1] == 'P' && payload[2] == 'D' && payload[3] == 'F' {
+        if (try autopsy.pdf_ext.extract(payload, "application/pdf", opts)) is .Ok(out) {
+            let t = out.content.trim()
+            if !t.is_empty() {
+                if !all_out.is_empty() { all_out.push_str("\n\n") }
+                all_out.push_str(t)
+            }
+        }
     }
 }
 
@@ -359,7 +405,7 @@ pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
             }
             if cur.in_objdata && pict_buf.len() > 0u64 {
                 let raw_obj = pict_buf.view_of()
-                process_ole_objdata(raw_obj, page_num, opts, mut meta, mut images, mut warnings)
+                process_ole_objdata(raw_obj, page_num, opts, mut meta, mut all_out, mut images, mut warnings)
                 pict_buf.clear()
                 pict_hi = 255u8
             }

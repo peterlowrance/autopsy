@@ -24,6 +24,14 @@ pub fn extract(data: [u8], mime: str, opts: autopsy.Options) -> autopsy.ParseOut
         "text/vtt" => extract_vtt(data, opts),
         "application/warc" => extract_warc(data, opts),
         "application/wacz" => extract_wacz(data, opts)?,
+        "application/hwp+zip" => extract_hwpx(data, opts)?,
+        "application/x-latex" => extract_latex(data, opts),
+        "application/x-bibtex" => extract_bibtex(data, opts),
+        "text/asciidoc" => extract_asciidoc(data, opts),
+        "text/x-rst" => extract_rst(data, opts),
+        "text/org" => extract_org(data, opts),
+        "application/jats+xml" | "application/docbook+xml" | "text/x-opml" =>
+            extract_jats_docbook_opml(data, mime, opts),
         _ => fail autopsy.Error.UnsupportedFormat,
     }
 }

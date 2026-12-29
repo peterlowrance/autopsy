@@ -18,39 +18,71 @@ pub fn extract(data: [u8], mime: str, opts: autopsy.Options) -> autopsy.ParseOut
 
     let cfb = cfb_open(data, opts.limits.max_input_bytes)?
     let out = match mime {
-        "application/msword" => extract_doc(cfb, opts)?,
-        "application/vnd.ms-excel" => extract_xls(cfb, opts)?,
-        "application/vnd.ms-powerpoint" => extract_ppt(cfb, opts)?,
-        "application/vnd.ms-outlook" => extract_msg(cfb, opts),
-        "application/x-mspublisher" => extract_pub(cfb, opts),
-        "application/vnd.visio" => extract_vsd(cfb, opts)?,
-        "application/x-ole-storage" => extract_generic_ole2(cfb, opts)?,
-        _ => extract_generic_ole2(cfb, opts)?,
+        "application/msword" => extract_doc(data, cfb, opts)?,
+        "application/vnd.ms-excel" => extract_xls(data, cfb, opts)?,
+        "application/vnd.ms-powerpoint" => extract_ppt(data, cfb, opts)?,
+        "application/vnd.ms-outlook" => extract_msg(data, cfb, opts),
+        "application/x-mspublisher" => extract_pub(data, cfb, opts),
+        "application/vnd.visio" => extract_vsd(data, cfb, opts)?,
+        "application/x-ole-storage" => extract_generic_ole2(data, cfb, opts)?,
+        _ => extract_generic_ole2(data, cfb, opts)?,
     }
     out
 }
 
-priv fn extract_generic_ole2(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+priv fn extract_generic_ole2(data: [u8], cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
     if cfb_has_root_stream(cfb, "WordDocument") {
-        return extract_doc(cfb, opts)?
+        return extract_doc(data, cfb, opts)?
     }
     if cfb_has_root_stream(cfb, "Workbook") || cfb_has_root_stream(cfb, "Book") {
-        return extract_xls(cfb, opts)?
+        return extract_xls(data, cfb, opts)?
     }
     if cfb_has_root_stream(cfb, "PowerPoint Document") {
-        return extract_ppt(cfb, opts)?
+        return extract_ppt(data, cfb, opts)?
     }
     if cfb_find_child(cfb, 0i64, "Quill") is .Some(_) {
-        return extract_pub(cfb, opts)
+        return extract_pub(data, cfb, opts)
     }
     if cfb_has_root_stream(cfb, "VisioDocument") {
-        return extract_vsd(cfb, opts)?
+        return extract_vsd(data, cfb, opts)?
     }
     if has_msg_streams(cfb) {
-        return extract_msg(cfb, opts)
+        return extract_msg(data, cfb, opts)
+    }
+    if cfb_read_root_stream(data, cfb, "Package", opts.limits.max_input_bytes) is .Some(pvec) {
+        let pv = pvec.view_of()
+        let det = autopsy.detect(pv, .None)
+        if det.mime_type.starts_with("application/vnd.openxmlformats-") || det.mime_type.starts_with("application/vnd.ms-") {
+            if (try autopsy.ooxml.extract(pv, det.mime_type, opts)) is .Ok(out) {
+                return out
+            }
+        }
+    }
+    if cfb_read_root_stream(data, cfb, "CONTENTS", opts.limits.max_input_bytes) is .Some(cvec) {
+        let cv = cvec.view_of()
+        if cv.len() >= 5u64 && cv[0] == '%' && cv[1] == 'P' && cv[2] == 'D' && cv[3] == 'F' {
+            if (try autopsy.pdf_ext.extract(cv, "application/pdf", opts)) is .Ok(out) {
+                return out
+            }
+        }
+    }
+    if cfb_read_root_stream(data, cfb, "\x01Ole10Native", opts.limits.max_input_bytes) is .Some(nvec) {
+        let parts: Vec<str> = []
+        extract_ole10_native_text(nvec.view_of(), opts.limits.max_output_bytes, mut parts)
+        let body = std.text.join(parts, "\n\n").trim()
+        if !body.is_empty() {
+            let meta = read_ole_metadata(data, cfb, opts.limits.max_output_bytes)
+            return autopsy.ParseOutput {
+                metadata: meta,
+                content: body.clone(),
+                pages: [autopsy.Page { number: 1u64, content: body, needs_ocr: false, width: .None, height: .None }],
+                images: [],
+                warnings: [],
+            }
+        }
     }
 
-    let meta = read_ole_metadata(cfb, opts.limits.max_output_bytes)
+    let meta = read_ole_metadata(data, cfb, opts.limits.max_output_bytes)
     let names: Vec<str> = []
     for entry in cfb.entries.view_of() {
         if entry.obj_type == 2u8 && entry.name.len() > 0u64 {
@@ -167,31 +199,75 @@ pub fn cp1252_scalar(byte: u8) -> u32 {
     }
 }
 
-pub fn decode_cp1252(bytes: [u8]) -> str {
-    let out = std.bytes.Bytes.new()
-    for b in bytes {
+pub fn decode_cp1252_into(bytes: [u8], mut out: std.bytes.Bytes) {
+    let n = bytes.len()
+    let i: u64 = 0u64
+    let run_start: u64 = 0u64
+    while i < n {
+        let b = bytes[i]
+        if b < 0x80u8 {
+            i += 1u64
+            continue
+        }
+        if i > run_start {
+            out.push_bytes(bytes[run_start..i])
+        }
         let _ = out.push_scalar(cp1252_scalar(b))
+        i += 1u64
+        run_start = i
     }
+    if n > run_start {
+        out.push_bytes(bytes[run_start..n])
+    }
+}
+
+pub fn decode_cp1252(bytes: [u8]) -> str {
+    if bytes.is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    decode_cp1252_into(bytes, mut out)
     out.into_str_lossy()
+}
+
+pub fn decode_latin1_into(bytes: [u8], mut out: std.bytes.Bytes) {
+    let n = bytes.len()
+    let i: u64 = 0u64
+    let run_start: u64 = 0u64
+    while i < n {
+        let b = bytes[i]
+        if b < 0x80u8 {
+            i += 1u64
+            continue
+        }
+        if i > run_start {
+            out.push_bytes(bytes[run_start..i])
+        }
+        let _ = out.push_scalar(b.to_u32())
+        i += 1u64
+        run_start = i
+    }
+    if n > run_start {
+        out.push_bytes(bytes[run_start..n])
+    }
 }
 
 pub fn decode_latin1(bytes: [u8]) -> str {
-    let out = std.bytes.Bytes.new()
-    for b in bytes {
-        let _ = out.push_scalar(b.to_u32())
-    }
+    if bytes.is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    decode_latin1_into(bytes, mut out)
     out.into_str_lossy()
 }
 
-pub fn decode_utf16le(bytes: [u8]) -> str {
-    let out = std.bytes.Bytes.new()
+pub fn decode_utf16le_into(bytes: [u8], mut out: std.bytes.Bytes) {
     let n = bytes.len() / 2u64
-    loop (i: u64 = 0u64) {
-        if i >= n {
-            break
-        }
+    let i: u64 = 0u64
+    while i < n {
         let lo = bytes[i * 2u64].to_u32()
         let hi = bytes[i * 2u64 + 1u64].to_u32()
+        if hi == 0u32 && lo < 0x80u32 {
+            out.push_byte(lo.to_u8())
+            i += 1u64
+            continue
+        }
         let unit = lo | (hi << 8u32)
         if unit >= 0xD800u32 && unit <= 0xDBFFu32 && i + 1u64 < n {
             let lo2 = bytes[(i + 1u64) * 2u64].to_u32()
@@ -200,18 +276,27 @@ pub fn decode_utf16le(bytes: [u8]) -> str {
             if unit2 >= 0xDC00u32 && unit2 <= 0xDFFFu32 {
                 let cp = 0x10000u32 + (((unit - 0xD800u32) << 10u32) | (unit2 - 0xDC00u32))
                 let _ = out.push_scalar(cp)
-                continue(i + 2u64)
+                i += 2u64
+                continue
             }
             let _ = out.push_scalar(0xFFFDu32)
-            continue(i + 1u64)
+            i += 1u64
+            continue
         }
         if unit >= 0xDC00u32 && unit <= 0xDFFFu32 {
             let _ = out.push_scalar(0xFFFDu32)
-            continue(i + 1u64)
+            i += 1u64
+            continue
         }
         let _ = out.push_scalar(unit)
-        continue(i + 1u64)
+        i += 1u64
     }
+}
+
+pub fn decode_utf16le(bytes: [u8]) -> str {
+    if bytes.len() < 2u64 { return "" }
+    let out = std.bytes.Bytes.with_capacity(bytes.len() / 2u64)
+    decode_utf16le_into(bytes, mut out)
     out.into_str_lossy()
 }
 

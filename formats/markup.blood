@@ -1,0 +1,941 @@
+namespace autopsy.formats
+
+// Pure-Blood extractors for HWPX, LaTeX, BibTeX, AsciiDoc, reStructuredText,
+// Org-mode, JATS, DocBook, and OPML.
+
+priv fn markup_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn markup_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(markup_ascii_lower_byte(s.byte(i)))
+    }
+    (try out.to_str()).unwrap_or(s.clone())
+}
+
+priv fn markup_slice_eq_ci(a: [u8], pat_lower: [u8]) -> bool {
+    if a.len() != pat_lower.len() { return false }
+    for i in 0..a.len() {
+        if markup_ascii_lower_byte(a[i]) != pat_lower[i] { return false }
+    }
+    true
+}
+
+priv fn markup_attr_ci(tok: xml.Token, buf: [u8], name_lower: [u8]) -> Option<str> {
+    let attrs = tok.attrs(buf)
+    loop {
+        let .Some(a) = attrs.next(buf) else { return .None }
+        if markup_slice_eq_ci(a.local(buf), name_lower) {
+            return .Some(a.value(buf))
+        }
+    }
+}
+
+priv fn markup_decode_utf8(data: [u8], mut meta: autopsy.Metadata) -> str {
+    let (s, cs_opt) = autopsy.text.decode_to_utf8(data, .None)
+    if cs_opt is .Some(cs) {
+        if cs != "utf-8" && cs != "ascii" && !cs.is_empty() {
+            meta.add_extra("charset", cs)
+        }
+    }
+    s
+}
+
+priv fn markup_single_page(
+    move meta: autopsy.Metadata,
+    text: str,
+    move images: Vec<autopsy.ExtractedImage>,
+    move warnings: Vec<str>,
+    max_bytes: u64,
+) -> autopsy.ParseOutput {
+    let final_text = if max_bytes > 0u64 && text.len() > max_bytes {
+        let cut = text.floor_char_boundary(max_bytes)
+        warnings.push("output truncated at max_output_bytes")
+        text[0..cut].clone()
+    } else {
+        text
+    }
+    let pages: Vec<autopsy.Page> = []
+    if !final_text.is_empty() {
+        pages.push(autopsy.Page {
+            number: 1u64,
+            content: final_text.clone(),
+            needs_ocr: false,
+            width: .None,
+            height: .None,
+        })
+    }
+    if meta.page_count is .None && !pages.is_empty() {
+        meta.page_count = .Some(pages.len())
+    }
+    autopsy.ParseOutput {
+        metadata: meta,
+        content: final_text,
+        pages: pages,
+        images: images,
+        warnings: warnings,
+    }
+}
+
+// ---- HWPX (Modern Korean Hancom Office XML-in-ZIP) ----
+
+pub fn extract_hwpx(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    let (archive, zopts) = autopsy.ooxml.open_archive(data, opts)?
+    let meta = autopsy.Metadata.empty()
+    let warnings: Vec<str> = []
+    let images: Vec<autopsy.ExtractedImage> = []
+
+    // Parse metadata from Contents/content.hpf if present.
+    if autopsy.ooxml.read_entry_opt(archive, "Contents/content.hpf", zopts) is .Some(hpf_bytes) {
+        let sc = xml.Scanner.with_options(xml.Options.standard())
+        sc.push(hpf_bytes.view_of())
+        sc.finish()
+        let cur_field: u8 = 0u8 // 1=title, 2=creator, 3=language, 4=subject
+        let val_buf = std.bytes.Bytes.new()
+        loop {
+            let step = sc.next() catch {
+                xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => break,
+            }
+            match step {
+                .Eof | .NeedMore => break,
+                .Token { token } => {
+                    let buf = sc.buffer()
+                    let local = buf[token.local_start..token.name_end]
+                    match token.kind {
+                        .StartTag => {
+                            val_buf.clear()
+                            if markup_slice_eq_ci(local, "title") { cur_field = 1u8 }
+                            else if markup_slice_eq_ci(local, "creator") { cur_field = 2u8 }
+                            else if markup_slice_eq_ci(local, "language") { cur_field = 3u8 }
+                            else if markup_slice_eq_ci(local, "subject") { cur_field = 4u8 }
+                            else { cur_field = 0u8 }
+                        },
+                        .Text | .Cdata => {
+                            if cur_field != 0u8 {
+                                xml.decode_into(buf[token.body_start..token.body_end], mut val_buf)
+                            }
+                        },
+                        .EndTag => {
+                            if cur_field != 0u8 {
+                                let v = (try val_buf.to_str()).unwrap_or("").trim()
+                                if !v.is_empty() {
+                                    if cur_field == 1u8 && meta.title.is_none() { meta.title = .Some(v) }
+                                    else if cur_field == 2u8 && meta.author.is_none() { meta.author = .Some(v) }
+                                    else if cur_field == 3u8 && meta.language.is_none() { meta.language = .Some(v) }
+                                    else if cur_field == 4u8 && meta.subject.is_none() { meta.subject = .Some(v) }
+                                }
+                                cur_field = 0u8
+                                val_buf.clear()
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+            }
+        }
+    }
+
+    // Collect Contents/section*.xml entries in sorted order.
+    let section_paths: Vec<str> = []
+    for entry in archive.entries() {
+        let lp = markup_ascii_lower(entry.path)
+        if lp.starts_with("contents/section") && lp.ends_with(".xml") {
+            section_paths.push(entry.path.clone())
+        }
+    }
+    section_paths.sort()
+
+    let pages: Vec<autopsy.Page> = []
+    let full_parts: Vec<str> = []
+    let page_num: u64 = 1u64
+
+    for spath in section_paths.view_of() {
+        if pages.len() >= opts.limits.max_pages {
+            warnings.push("hwpx: max_pages limit reached")
+            break
+        }
+        let .Some(sbytes) = autopsy.ooxml.read_entry_opt(archive, spath, zopts) else { continue }
+        let sc = xml.Scanner.with_options(xml.Options.standard())
+        sc.push(sbytes.view_of())
+        sc.finish()
+
+        let out = std.bytes.Bytes.with_capacity(sbytes.len() / 2u64 + 64u64)
+        let in_t = false
+        let p_has_text = false
+        let in_tc = false
+        let row_cells: Vec<str> = []
+        let cell_buf = std.bytes.Bytes.new()
+
+        loop {
+            let step = sc.next() catch {
+                xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => break,
+            }
+            match step {
+                .Eof | .NeedMore => break,
+                .Token { token } => {
+                    let buf = sc.buffer()
+                    let local = buf[token.local_start..token.name_end]
+                    match token.kind {
+                        .StartTag => {
+                            if std.bytes.eq(local, "t") { in_t = true }
+                            else if std.bytes.eq(local, "p") { p_has_text = false }
+                            else if std.bytes.eq(local, "tr") { row_cells.clear() }
+                            else if std.bytes.eq(local, "tc") { in_tc = true; cell_buf.clear() }
+                        },
+                        .EmptyTag => {
+                            if std.bytes.eq(local, "tab") {
+                                if in_tc { cell_buf.push_byte(32u8) } else { out.push_byte(9u8) }
+                            } else if std.bytes.eq(local, "lineBreak") {
+                                if in_tc { cell_buf.push_byte(32u8) } else { out.push_byte(10u8) }
+                            }
+                        },
+                        .Text | .Cdata => {
+                            if in_t {
+                                let raw = buf[token.body_start..token.body_end]
+                                if !raw.is_empty() {
+                                    if in_tc {
+                                        xml.decode_into(raw, mut cell_buf)
+                                    } else {
+                                        xml.decode_into(raw, mut out)
+                                    }
+                                    p_has_text = true
+                                }
+                            }
+                        },
+                        .EndTag => {
+                            if std.bytes.eq(local, "t") {
+                                in_t = false
+                            } else if std.bytes.eq(local, "p") {
+                                if p_has_text {
+                                    if in_tc { cell_buf.push_byte(32u8) } else { out.push_byte(10u8) }
+                                }
+                                p_has_text = false
+                            } else if std.bytes.eq(local, "tc") && in_tc {
+                                in_tc = false
+                                row_cells.push((try cell_buf.to_str()).unwrap_or("").trim())
+                                cell_buf.clear()
+                            } else if std.bytes.eq(local, "tr") && !row_cells.is_empty() {
+                                out.push_str("| ")
+                                for ci in 0..row_cells.len() {
+                                    if ci > 0u64 { out.push_str(" | ") }
+                                    out.push_str(row_cells[ci])
+                                }
+                                out.push_str(" |\n")
+                                row_cells.clear()
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+            }
+            if opts.limits.max_output_bytes > 0u64 && out.len() > opts.limits.max_output_bytes {
+                break
+            }
+        }
+        let sec_text = (try out.to_str()).unwrap_or("").trim()
+        if !sec_text.is_empty() {
+            pages.push(autopsy.Page {
+                number: page_num,
+                content: sec_text.clone(),
+                needs_ocr: false,
+                width: .None,
+                height: .None,
+            })
+            full_parts.push(sec_text)
+            page_num += 1u64
+        }
+    }
+
+    // Extract BinData/* embedded images.
+    if opts.extract_images && opts.limits.max_images > 0u64 {
+        let seen_media: Set<str> = Set.new()
+        autopsy.ooxml.extract_remaining_media(archive, "BinData/", zopts, opts, mut images, mut warnings, mut seen_media)
+    }
+
+    if meta.page_count is .None && !pages.is_empty() {
+        meta.page_count = .Some(pages.len())
+    }
+    let joined = std.text.join(full_parts, "\n\n")
+    let final_text = if opts.limits.max_output_bytes > 0u64 && joined.len() > opts.limits.max_output_bytes {
+        let cut = joined.floor_char_boundary(opts.limits.max_output_bytes)
+        warnings.push("output truncated at max_output_bytes")
+        joined[0..cut].clone()
+    } else {
+        joined
+    }
+    autopsy.ParseOutput {
+        metadata: meta,
+        content: final_text,
+        pages: pages,
+        images: images,
+        warnings: warnings,
+    }
+}
+
+// ---- LaTeX (.tex, .ltx) ----
+
+priv fn latex_read_braced(src: [u8], start: u64) -> Option<(str, u64)> {
+    let n = src.len()
+    let i = start
+    while i < n && (src[i] == ' ' || src[i] == '\t' || src[i] == '\r' || src[i] == '\n') {
+        i += 1u64
+    }
+    if i >= n || src[i] != '{' { return .None }
+    i += 1u64
+    let body_start = i
+    let depth: u64 = 1u64
+    while i < n && depth > 0u64 {
+        if src[i] == '\\' && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if src[i] == '{' { depth += 1u64 }
+        else if src[i] == '}' { depth -= 1u64; if depth == 0u64 { break } }
+        i += 1u64
+    }
+    let s = (try std.text.from_utf8_slice(src[body_start..i])).unwrap_or("")
+    let next = if i < n && src[i] == '}' { i + 1u64 } else { i }
+    .Some((s, next))
+}
+
+priv fn latex_skip_opt_bracket(src: [u8], start: u64) -> u64 {
+    let n = src.len()
+    let i = start
+    while i < n && (src[i] == ' ' || src[i] == '\t') { i += 1u64 }
+    if i < n && src[i] == '[' {
+        i += 1u64
+        let depth: u64 = 1u64
+        while i < n && depth > 0u64 {
+            if src[i] == '[' { depth += 1u64 }
+            else if src[i] == ']' { depth -= 1u64 }
+            i += 1u64
+        }
+        return i
+    }
+    start
+}
+
+priv fn latex_find_sub(src: [u8], pat: [u8], start: u64) -> Option<u64> {
+    let n = src.len()
+    let m = pat.len()
+    if m == 0u64 || start + m > n { return .None }
+    let i = start
+    while i + m <= n {
+        if src[i] == pat[0] && std.bytes.eq(src[i..i + m], pat) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn extract_latex(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
+    let meta = autopsy.Metadata.empty()
+    let warnings: Vec<str> = []
+    let raw = markup_decode_utf8(data, mut meta)
+    let src: [u8] = raw
+    let n = src.len()
+
+    // Extract \title{...}, \author{...}, \date{...} from full document (including preamble).
+    if latex_find_sub(src, "\\title", 0u64) is .Some(tp) {
+        let after = latex_skip_opt_bracket(src, tp + 6u64)
+        if latex_read_braced(src, after) is .Some((t, _)) {
+            let ct = t.trim()
+            if !ct.is_empty() { meta.title = .Some(ct) }
+        }
+    }
+    if latex_find_sub(src, "\\author", 0u64) is .Some(ap) {
+        let after = latex_skip_opt_bracket(src, ap + 7u64)
+        if latex_read_braced(src, after) is .Some((a, _)) {
+            let ca = a.replace("\\and", ", ").trim()
+            if !ca.is_empty() { meta.author = .Some(ca) }
+        }
+    }
+    if latex_find_sub(src, "\\date", 0u64) is .Some(dp) {
+        if latex_read_braced(src, dp + 5u64) is .Some((d, _)) {
+            let cd = d.trim()
+            if !cd.is_empty() && cd != "\\today" { meta.created = .Some(cd) }
+        }
+    }
+
+    // Start after \begin{document} if present, stop at \end{document}.
+    let body_start: u64 = if latex_find_sub(src, "\\begin{document}", 0u64) is .Some(bp) {
+        bp + 16u64
+    } else {
+        0u64
+    }
+    let body_end: u64 = if latex_find_sub(src, "\\end{document}", body_start) is .Some(ep) {
+        ep
+    } else {
+        n
+    }
+
+    let out = std.bytes.Bytes.with_capacity(body_end - body_start + 64u64)
+    if meta.title is .Some(t) {
+        out.push_str("# $t\n\n")
+    }
+    let i = body_start
+    while i < body_end {
+        let b = src[i]
+        if b == '%' {
+            // Line comment
+            while i < body_end && src[i] != '\n' { i += 1u64 }
+            continue
+        }
+        if b == '\\' {
+            i += 1u64
+            if i >= body_end { break }
+            let nxt = src[i]
+            if nxt == '\\' {
+                out.push_byte('\n')
+                i += 1u64
+                continue
+            }
+            if nxt == '%' || nxt == '$' || nxt == '&' || nxt == '#' || nxt == '_' || nxt == '{' || nxt == '}' {
+                out.push_byte(nxt)
+                i += 1u64
+                continue
+            }
+            if nxt == ' ' || nxt == ',' || nxt == ';' || nxt == ':' {
+                out.push_byte(' ')
+                i += 1u64
+                continue
+            }
+            let cs_start = i
+            while i < body_end && ((src[i] >= 'a' && src[i] <= 'z') || (src[i] >= 'A' && src[i] <= 'Z')) {
+                i += 1u64
+            }
+            if i < body_end && src[i] == '*' { i += 1u64 }
+            let cmd = src[cs_start..i]
+            if std.bytes.eq(cmd, "section") || std.bytes.eq(cmd, "section*") || std.bytes.eq(cmd, "chapter") || std.bytes.eq(cmd, "chapter*") {
+                let after = latex_skip_opt_bracket(src, i)
+                if latex_read_braced(src, after) is .Some((h, next_i)) {
+                    out.push_str("\n\n## ${h.trim()}\n\n")
+                    i = next_i
+                }
+            } else if std.bytes.eq(cmd, "subsection") || std.bytes.eq(cmd, "subsection*") {
+                let after = latex_skip_opt_bracket(src, i)
+                if latex_read_braced(src, after) is .Some((h, next_i)) {
+                    out.push_str("\n\n### ${h.trim()}\n\n")
+                    i = next_i
+                }
+            } else if std.bytes.eq(cmd, "subsubsection") || std.bytes.eq(cmd, "subsubsection*") || std.bytes.eq(cmd, "paragraph") {
+                let after = latex_skip_opt_bracket(src, i)
+                if latex_read_braced(src, after) is .Some((h, next_i)) {
+                    out.push_str("\n\n#### ${h.trim()}\n\n")
+                    i = next_i
+                }
+            } else if std.bytes.eq(cmd, "item") {
+                i = latex_skip_opt_bracket(src, i)
+                out.push_str("\n- ")
+            } else if std.bytes.eq(cmd, "par") || std.bytes.eq(cmd, "newline") {
+                out.push_str("\n\n")
+            } else if std.bytes.eq(cmd, "begin") || std.bytes.eq(cmd, "end") {
+                if latex_read_braced(src, i) is .Some((env, next_i)) {
+                    i = next_i
+                    if env == "abstract" || env == "itemize" || env == "enumerate" || env == "quote" || env == "verbatim" {
+                        out.push_str("\n\n")
+                    }
+                }
+            } else if std.bytes.eq(cmd, "usepackage") || std.bytes.eq(cmd, "documentclass")
+                || std.bytes.eq(cmd, "label") || std.bytes.eq(cmd, "bibliographystyle")
+                || std.bytes.eq(cmd, "bibliography") || std.bytes.eq(cmd, "vspace")
+                || std.bytes.eq(cmd, "hspace") || std.bytes.eq(cmd, "includegraphics") {
+                let after = latex_skip_opt_bracket(src, i)
+                if latex_read_braced(src, after) is .Some((_, next_i)) {
+                    i = next_i
+                }
+            } else if std.bytes.eq(cmd, "title") || std.bytes.eq(cmd, "author") || std.bytes.eq(cmd, "date") {
+                let after = latex_skip_opt_bracket(src, i)
+                if latex_read_braced(src, after) is .Some((_, next_i)) {
+                    i = next_i
+                }
+            } else if std.bytes.eq(cmd, "href") {
+                if latex_read_braced(src, i) is .Some((url, p1)) {
+                    if latex_read_braced(src, p1) is .Some((lbl, p2)) {
+                        out.push_str("[${lbl.trim()}](${url.trim()})")
+                        i = p2
+                    } else {
+                        i = p1
+                    }
+                }
+            } else if std.bytes.eq(cmd, "cite") || std.bytes.eq(cmd, "citep") || std.bytes.eq(cmd, "citet") || std.bytes.eq(cmd, "ref") {
+                let after = latex_skip_opt_bracket(src, i)
+                if latex_read_braced(src, after) is .Some((key, next_i)) {
+                    out.push_str("[${key.trim()}]")
+                    i = next_i
+                }
+            } else if std.bytes.eq(cmd, "textbf") || std.bytes.eq(cmd, "emph") || std.bytes.eq(cmd, "textit")
+                || std.bytes.eq(cmd, "texttt") || std.bytes.eq(cmd, "underline") || std.bytes.eq(cmd, "caption")
+                || std.bytes.eq(cmd, "text") || std.bytes.eq(cmd, "textrm") || std.bytes.eq(cmd, "url") {
+                // Keep inner text by leaving braces to be unwrapped below.
+            } else {
+                // Skip trailing whitespace after standalone control word.
+                if i < body_end && src[i] == ' ' { i += 1u64 }
+            }
+            continue
+        }
+        if b == '{' || b == '}' {
+            i += 1u64
+            continue
+        }
+        if b == '~' {
+            out.push_byte(' ')
+            i += 1u64
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    let text = (try out.to_str()).unwrap_or("").trim()
+    markup_single_page(move meta, text, [], move warnings, opts.limits.max_output_bytes)
+}
+
+// ---- BibTeX (.bib) ----
+
+pub fn extract_bibtex(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
+    let meta = autopsy.Metadata.empty()
+    let warnings: Vec<str> = []
+    let raw = markup_decode_utf8(data, mut meta)
+    let src: [u8] = raw
+    let n = src.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let entry_count: u64 = 0u64
+
+    while i < n {
+        if src[i] == '%' {
+            while i < n && src[i] != '\n' { i += 1u64 }
+            continue
+        }
+        if src[i] != '@' {
+            i += 1u64
+            continue
+        }
+        i += 1u64
+        let t0 = i
+        while i < n && ((src[i] >= 'a' && src[i] <= 'z') || (src[i] >= 'A' && src[i] <= 'Z')) {
+            i += 1u64
+        }
+        let etype = markup_ascii_lower((try std.text.from_utf8_slice(src[t0..i])).unwrap_or(""))
+        while i < n && (src[i] == ' ' || src[i] == '\t' || src[i] == '\r' || src[i] == '\n') { i += 1u64 }
+        if i >= n || (src[i] != '{' && src[i] != '(') { continue }
+        let open_ch = src[i]
+        let close_ch: u8 = if open_ch == '{' { '}' } else { ')' }
+        i += 1u64
+        // Skip @comment / @preamble / @string
+        if etype == "comment" || etype == "preamble" || etype == "string" {
+            let depth: u64 = 1u64
+            while i < n && depth > 0u64 {
+                if src[i] == open_ch { depth += 1u64 }
+                else if src[i] == close_ch { depth -= 1u64 }
+                i += 1u64
+            }
+            continue
+        }
+        // Citation key
+        let k0 = i
+        while i < n && src[i] != ',' && src[i] != close_ch { i += 1u64 }
+        let cite_key = (try std.text.from_utf8_slice(src[k0..i])).unwrap_or("").trim()
+        if i < n && src[i] == ',' { i += 1u64 }
+
+        let fields: Vec<(str, str)> = []
+        let e_title = ""
+        let e_author = ""
+        while i < n && src[i] != close_ch {
+            while i < n && (src[i] == ' ' || src[i] == '\t' || src[i] == '\r' || src[i] == '\n' || src[i] == ',') { i += 1u64 }
+            if i >= n || src[i] == close_ch { break }
+            let f0 = i
+            while i < n && src[i] != '=' && src[i] != close_ch && src[i] != '\n' { i += 1u64 }
+            let fname = markup_ascii_lower((try std.text.from_utf8_slice(src[f0..i])).unwrap_or("").trim())
+            if i >= n || src[i] != '=' { break }
+            i += 1u64
+            while i < n && (src[i] == ' ' || src[i] == '\t' || src[i] == '\r' || src[i] == '\n') { i += 1u64 }
+            if i >= n { break }
+            let fval = ""
+            if src[i] == '{' {
+                if latex_read_braced(src, i) is .Some((v, next_i)) {
+                    fval = v.replace("{", "").replace("}", "").trim()
+                    i = next_i
+                } else {
+                    i += 1u64
+                }
+            } else if src[i] == '"' {
+                i += 1u64
+                let v0 = i
+                while i < n && src[i] != '"' {
+                    if src[i] == '\\' && i + 1u64 < n { i += 2u64 } else { i += 1u64 }
+                }
+                fval = (try std.text.from_utf8_slice(src[v0..i])).unwrap_or("").replace("{", "").replace("}", "").trim()
+                if i < n && src[i] == '"' { i += 1u64 }
+            } else {
+                let v0 = i
+                while i < n && src[i] != ',' && src[i] != close_ch && src[i] != '\n' { i += 1u64 }
+                fval = (try std.text.from_utf8_slice(src[v0..i])).unwrap_or("").trim()
+            }
+            if !fname.is_empty() && !fval.is_empty() {
+                if fname == "title" { e_title = fval.clone() }
+                else if fname == "author" { e_author = fval.clone() }
+                fields.push((fname, fval))
+            }
+        }
+        if i < n && src[i] == close_ch { i += 1u64 }
+        entry_count += 1u64
+        if entry_count == 1u64 {
+            if meta.title.is_none() && !e_title.is_empty() { meta.title = .Some(e_title.clone()) }
+            if meta.author.is_none() && !e_author.is_empty() { meta.author = .Some(e_author.clone()) }
+        }
+        if !out.is_empty() { out.push_str("\n\n") }
+        let heading = if !e_title.is_empty() { e_title } else { cite_key.clone() }
+        out.push_str("## $heading ($etype: $cite_key)\n")
+        for (fk, fv) in fields.view_of() {
+            if fk != "title" {
+                out.push_str("- $fk: $fv\n")
+            }
+        }
+    }
+    if entry_count > 0u64 {
+        meta.add_extra("entries", std.text.show(entry_count))
+    }
+    let text = (try out.to_str()).unwrap_or("").trim()
+    markup_single_page(move meta, text, [], move warnings, opts.limits.max_output_bytes)
+}
+
+// ---- AsciiDoc (.adoc, .asciidoc) ----
+
+pub fn extract_asciidoc(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
+    let meta = autopsy.Metadata.empty()
+    let warnings: Vec<str> = []
+    let raw = markup_decode_utf8(data, mut meta)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let in_block_comment = false
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim()
+        if line == "////" {
+            in_block_comment = !in_block_comment
+            continue
+        }
+        if in_block_comment || line.starts_with("//") {
+            continue
+        }
+        if line.starts_with(":") && line.len() > 2u64 {
+            if (try line.find_from(":", 1u64)) is .Ok(c2) {
+                let key = markup_ascii_lower(line[1..c2].trim())
+                let val = line[c2 + 1u64..line.len()].trim()
+                if !val.is_empty() {
+                    if key == "author" && meta.author.is_none() { meta.author = .Some(val) }
+                    else if (key == "revdate" || key == "date") && meta.created.is_none() { meta.created = .Some(val) }
+                    else if key == "lang" && meta.language.is_none() { meta.language = .Some(val) }
+                    else if key == "description" && meta.subject.is_none() { meta.subject = .Some(val) }
+                }
+                continue
+            }
+        }
+        if line.starts_with("= ") {
+            let t = line[2..line.len()].trim()
+            if meta.title.is_none() && !t.is_empty() { meta.title = .Some(t.clone()) }
+            out.push_str("# $t\n")
+        } else if line.starts_with("== ") {
+            out.push_str("## ${line[3..line.len()].trim()}\n")
+        } else if line.starts_with("=== ") {
+            out.push_str("### ${line[4..line.len()].trim()}\n")
+        } else if line.starts_with("==== ") {
+            out.push_str("#### ${line[5..line.len()].trim()}\n")
+        } else if line.starts_with("===== ") {
+            out.push_str("##### ${line[6..line.len()].trim()}\n")
+        } else {
+            out.push_str(raw_line)
+            out.push_byte('\n')
+        }
+    }
+    let text = (try out.to_str()).unwrap_or("").trim()
+    markup_single_page(move meta, text, [], move warnings, opts.limits.max_output_bytes)
+}
+
+// ---- reStructuredText (.rst) ----
+
+pub fn extract_rst(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
+    let meta = autopsy.Metadata.empty()
+    let warnings: Vec<str> = []
+    let raw = markup_decode_utf8(data, mut meta)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let lines = raw.lines()
+    let li: u64 = 0u64
+
+    while li < lines.len() {
+        let line = lines[li]
+        let tr = line.trim()
+        // Field list metadata (:Author: ..., :Date: ..., :Title: ...)
+        if tr.starts_with(":") && tr.len() > 2u64 {
+            if (try tr.find_from(":", 1u64)) is .Ok(c2) {
+                let key = markup_ascii_lower(tr[1..c2].trim())
+                let val = tr[c2 + 1u64..tr.len()].trim()
+                if !val.is_empty() {
+                    if key == "title" && meta.title.is_none() { meta.title = .Some(val.clone()) }
+                    else if key == "author" && meta.author.is_none() { meta.author = .Some(val.clone()) }
+                    else if key == "date" && meta.created.is_none() { meta.created = .Some(val.clone()) }
+                }
+            }
+        }
+        // Detect underlined title (next line is >=3 repeated =, -, ~, ^, #)
+        if !tr.is_empty() && li + 1u64 < lines.len() {
+            let nxt = lines[li + 1u64].trim()
+            if nxt.len() >= 3u64 {
+                let u0 = nxt.byte(0u64)
+                if u0 == '=' || u0 == '-' || u0 == '~' || u0 == '^' || u0 == '#' {
+                    let all_same = for k in 0..nxt.len() {
+                        if nxt.byte(k) != u0 { break false }
+                    } else { true }
+                    if all_same {
+                        if u0 == '=' {
+                            if meta.title.is_none() { meta.title = .Some(tr.clone()) }
+                            out.push_str("# $tr\n")
+                        } else if u0 == '-' {
+                            out.push_str("## $tr\n")
+                        } else {
+                            out.push_str("### $tr\n")
+                        }
+                        li += 2u64
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_str(line)
+        out.push_byte('\n')
+        li += 1u64
+    }
+    let text = (try out.to_str()).unwrap_or("").trim()
+    markup_single_page(move meta, text, [], move warnings, opts.limits.max_output_bytes)
+}
+
+// ---- Org-mode (.org) ----
+
+pub fn extract_org(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
+    let meta = autopsy.Metadata.empty()
+    let warnings: Vec<str> = []
+    let raw = markup_decode_utf8(data, mut meta)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+
+    for raw_line in raw.lines() {
+        let tr = raw_line.trim()
+        let low = markup_ascii_lower(tr)
+        if low.starts_with("#+title:") {
+            let v = tr[8..tr.len()].trim()
+            if !v.is_empty() {
+                if meta.title.is_none() { meta.title = .Some(v.clone()) }
+                out.push_str("# $v\n\n")
+            }
+            continue
+        }
+        if low.starts_with("#+author:") {
+            let v = tr[9..tr.len()].trim()
+            if !v.is_empty() && meta.author.is_none() { meta.author = .Some(v) }
+            continue
+        }
+        if low.starts_with("#+date:") {
+            let v = tr[7..tr.len()].trim()
+            if !v.is_empty() && meta.created.is_none() { meta.created = .Some(v) }
+            continue
+        }
+        if low.starts_with("#+language:") {
+            let v = tr[11..tr.len()].trim()
+            if !v.is_empty() && meta.language.is_none() { meta.language = .Some(v) }
+            continue
+        }
+        if low.starts_with("#+begin_src") {
+            let lang = if tr.len() > 11u64 { tr[11..tr.len()].trim() } else { "" }
+            out.push_str("```$lang\n")
+            continue
+        }
+        if low.starts_with("#+end_src") {
+            out.push_str("```\n")
+            continue
+        }
+        if tr.starts_with("#+") {
+            continue
+        }
+        // Convert Org `*+ ` headings to Markdown `#+ ` headings.
+        if raw_line.starts_with("*") {
+            let stars: u64 = 0u64
+            while stars < raw_line.len() && raw_line.byte(stars) == '*' {
+                stars += 1u64
+            }
+            if stars > 0u64 && stars <= 6u64 && stars < raw_line.len() && raw_line.byte(stars) == ' ' {
+                for _ in 0..stars { out.push_byte('#') }
+                out.push_str(raw_line[stars..raw_line.len()])
+                out.push_byte('\n')
+                continue
+            }
+        }
+        out.push_str(raw_line)
+        out.push_byte('\n')
+    }
+    let text = (try out.to_str()).unwrap_or("").trim()
+    markup_single_page(move meta, text, [], move warnings, opts.limits.max_output_bytes)
+}
+
+// ---- JATS, DocBook, and OPML XML ----
+
+pub fn extract_jats_docbook_opml(data: [u8], mime: str, opts: autopsy.Options) -> autopsy.ParseOutput {
+    let meta = autopsy.Metadata.empty()
+    let warnings: Vec<str> = []
+    let sc = xml.Scanner.with_options(xml.Options.standard())
+    sc.push(data)
+    sc.finish()
+
+    let out = std.bytes.Bytes.with_capacity(data.len() / 2u64 + 64u64)
+    let tmp = std.bytes.Bytes.new()
+
+    if mime == "text/x-opml" {
+        let depth: u64 = 0u64
+        let in_head_title = false
+        let in_owner = false
+        loop {
+            let step = sc.next() catch {
+                xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => break,
+            }
+            match step {
+                .Eof | .NeedMore => break,
+                .Token { token } => {
+                    let buf = sc.buffer()
+                    let local = buf[token.local_start..token.name_end]
+                    match token.kind {
+                        .StartTag | .EmptyTag => {
+                            if markup_slice_eq_ci(local, "outline") {
+                                let txt = markup_attr_ci(token, buf, "text") ?? (markup_attr_ci(token, buf, "title") ?? "")
+                                let url = markup_attr_ci(token, buf, "xmlurl") ?? (markup_attr_ci(token, buf, "htmlurl") ?? "")
+                                if !txt.is_empty() {
+                                    for _ in 0..depth { out.push_str("  ") }
+                                    if !url.is_empty() {
+                                        out.push_str("- [$txt]($url)\n")
+                                    } else {
+                                        out.push_str("- $txt\n")
+                                    }
+                                }
+                                if token.kind is .StartTag { depth += 1u64 }
+                            } else if token.kind is .StartTag {
+                                if markup_slice_eq_ci(local, "title") { in_head_title = true; tmp.clear() }
+                                else if markup_slice_eq_ci(local, "ownername") { in_owner = true; tmp.clear() }
+                            }
+                        },
+                        .Text | .Cdata => {
+                            if in_head_title || in_owner {
+                                xml.decode_into(buf[token.body_start..token.body_end], mut tmp)
+                            }
+                        },
+                        .EndTag => {
+                            if markup_slice_eq_ci(local, "outline") && depth > 0u64 {
+                                depth -= 1u64
+                            } else if markup_slice_eq_ci(local, "title") && in_head_title {
+                                in_head_title = false
+                                let t = (try tmp.to_str()).unwrap_or("").trim()
+                                if !t.is_empty() && meta.title.is_none() { meta.title = .Some(t) }
+                                tmp.clear()
+                            } else if markup_slice_eq_ci(local, "ownername") && in_owner {
+                                in_owner = false
+                                let o = (try tmp.to_str()).unwrap_or("").trim()
+                                if !o.is_empty() && meta.author.is_none() { meta.author = .Some(o) }
+                                tmp.clear()
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+            }
+        }
+        let text = (try out.to_str()).unwrap_or("").trim()
+        return markup_single_page(move meta, text, [], move warnings, opts.limits.max_output_bytes)
+    }
+
+    // JATS & DocBook XML
+    let in_title = false
+    let in_author = false
+    let in_block = false
+    let block_buf = std.bytes.Bytes.new()
+    let author_buf = std.bytes.Bytes.new()
+    let authors: Vec<str> = []
+
+    loop {
+        let step = sc.next() catch {
+            xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => break,
+        }
+        match step {
+            .Eof | .NeedMore => break,
+            .Token { token } => {
+                let buf = sc.buffer()
+                let local = buf[token.local_start..token.name_end]
+                match token.kind {
+                    .StartTag => {
+                        if markup_slice_eq_ci(local, "article-title") || markup_slice_eq_ci(local, "title") {
+                            in_title = true
+                            tmp.clear()
+                        } else if markup_slice_eq_ci(local, "contrib") || markup_slice_eq_ci(local, "author") {
+                            in_author = true
+                            author_buf.clear()
+                        } else if markup_slice_eq_ci(local, "p") || markup_slice_eq_ci(local, "para")
+                            || markup_slice_eq_ci(local, "simpara") || markup_slice_eq_ci(local, "term") {
+                            in_block = true
+                            block_buf.clear()
+                        }
+                    },
+                    .Text | .Cdata => {
+                        let raw = buf[token.body_start..token.body_end]
+                        if in_title {
+                            xml.decode_into(raw, mut tmp)
+                        } else if in_author {
+                            let s = (try std.text.from_utf8_slice(raw)).unwrap_or("").trim()
+                            if !s.is_empty() {
+                                if !author_buf.is_empty() { author_buf.push_byte(' ') }
+                                xml.decode_into(raw, mut author_buf)
+                            }
+                        } else if in_block {
+                            xml.decode_into(raw, mut block_buf)
+                        }
+                    },
+                    .EndTag => {
+                        if (markup_slice_eq_ci(local, "article-title") || markup_slice_eq_ci(local, "title")) && in_title {
+                            in_title = false
+                            let t = (try tmp.to_str()).unwrap_or("").trim()
+                            if !t.is_empty() {
+                                if meta.title.is_none() {
+                                    meta.title = .Some(t.clone())
+                                    out.push_str("# $t\n\n")
+                                } else {
+                                    out.push_str("## $t\n\n")
+                                }
+                            }
+                            tmp.clear()
+                        } else if (markup_slice_eq_ci(local, "contrib") || markup_slice_eq_ci(local, "author")) && in_author {
+                            in_author = false
+                            let a = (try author_buf.to_str()).unwrap_or("").trim()
+                            if !a.is_empty() { authors.push(a) }
+                            author_buf.clear()
+                        } else if (markup_slice_eq_ci(local, "p") || markup_slice_eq_ci(local, "para")
+                            || markup_slice_eq_ci(local, "simpara") || markup_slice_eq_ci(local, "term")) && in_block {
+                            in_block = false
+                            let p = (try block_buf.to_str()).unwrap_or("").trim()
+                            if !p.is_empty() {
+                                out.push_str(p)
+                                out.push_str("\n\n")
+                            }
+                            block_buf.clear()
+                        }
+                    },
+                    _ => {},
+                }
+            },
+        }
+        if opts.limits.max_output_bytes > 0u64 && out.len() > opts.limits.max_output_bytes {
+            break
+        }
+    }
+    if !authors.is_empty() && meta.author.is_none() {
+        meta.author = .Some(std.text.join(authors, ", "))
+    }
+    let text = (try out.to_str()).unwrap_or("").trim()
+    markup_single_page(move meta, text, [], move warnings, opts.limits.max_output_bytes)
+}

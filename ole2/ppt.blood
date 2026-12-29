@@ -2,7 +2,9 @@ namespace autopsy.ole2
 
 priv const RT_SLIDE: u16 = 0x03EEu16
 priv const RT_NOTES: u16 = 0x03F0u16
+priv const RT_SLIDE_PERSIST_ATOM: u16 = 0x03F3u16
 priv const RT_MAIN_MASTER: u16 = 0x03F8u16
+priv const RT_SLIDE_LIST_WITH_TEXT: u16 = 0x0FF0u16
 priv const RT_TEXT_CHARS_ATOM: u16 = 0x0FA0u16
 priv const RT_TEXT_BYTES_ATOM: u16 = 0x0FA8u16
 priv const RT_CSTRING: u16 = 0x0FBAu16
@@ -10,14 +12,14 @@ priv const RT_EX_OLE_OBJ_STG: u16 = 0x1011u16
 priv const PPT_MAX_DEPTH: u64 = 64u64
 priv const OLE_MAX_EMBED_DEPTH: u64 = 2u64
 
-pub fn extract_ppt(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
-    extract_ppt_depth(cfb, opts, 0u64)?
+pub fn extract_ppt(cfb_data: [u8], cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    extract_ppt_depth(cfb_data, cfb, opts, 0u64)?
 }
 
-pub fn extract_ppt_depth(cfb: Cfb, opts: autopsy.Options, embed_depth: u64) -> autopsy.ParseOutput fails { autopsy.Error } {
-    let meta = read_ole_metadata(cfb, opts.limits.max_output_bytes)
+pub fn extract_ppt_depth(cfb_data: [u8], cfb: Cfb, opts: autopsy.Options, embed_depth: u64) -> autopsy.ParseOutput fails { autopsy.Error } {
+    let meta = read_ole_metadata(cfb_data, cfb, opts.limits.max_output_bytes)
     let warnings: Vec<str> = []
-    let doc_opt = cfb_read_root_stream(cfb, "PowerPoint Document", opts.limits.max_input_bytes)
+    let doc_opt = cfb_read_root_stream(cfb_data, cfb, "PowerPoint Document", opts.limits.max_input_bytes)
     let .Some(doc_vec) = doc_opt else {
         fail autopsy.Error.Malformed
     }
@@ -93,7 +95,7 @@ pub fn extract_ppt_depth(cfb: Cfb, opts: autopsy.Options, embed_depth: u64) -> a
 
     let images: Vec<autopsy.ExtractedImage> = []
     if opts.extract_images && opts.limits.max_images > 0u64 {
-        if cfb_read_root_stream(cfb, "Pictures", opts.limits.max_input_bytes) is .Some(pic_vec) {
+        if cfb_read_root_stream(cfb_data, cfb, "Pictures", opts.limits.max_input_bytes) is .Some(pic_vec) {
             extract_blip_images(pic_vec.view_of(), opts, mut images, .None)
         }
     }
@@ -134,7 +136,7 @@ priv fn extract_ppt_embedded_stg(
         }
     } else {
         let v: Vec<u8> = Vec.with_capacity(stg_data.len())
-        for b in stg_data { v.push(b) }
+        v.push_bytes(stg_data)
         .Some(v)
     }
     let .Some(raw) = raw_opt else { return }
@@ -144,28 +146,44 @@ priv fn extract_ppt_embedded_stg(
     // Embedded CFB container (Word/Excel/PPT/OLE10Native Package)
     if (try cfb_open(raw_view, opts.limits.max_input_bytes)) is .Ok(sub_cfb) {
         if cfb_has_root_stream(sub_cfb, "WordDocument") {
-            if (try extract_doc_depth(sub_cfb, opts, embed_depth + 1u64)) is .Ok(out) {
+            if (try extract_doc_depth(raw_view, sub_cfb, opts, embed_depth + 1u64)) is .Ok(out) {
                 let t = out.content.trim()
                 if !t.is_empty() { embed_texts.push(t) }
             }
             return
         }
         if cfb_has_root_stream(sub_cfb, "Workbook") || cfb_has_root_stream(sub_cfb, "Book") {
-            if (try extract_xls(sub_cfb, opts)) is .Ok(out) {
+            if (try extract_xls(raw_view, sub_cfb, opts)) is .Ok(out) {
                 let t = out.content.trim()
                 if !t.is_empty() { embed_texts.push(t) }
             }
             return
         }
         if cfb_has_root_stream(sub_cfb, "PowerPoint Document") {
-            if (try extract_ppt_depth(sub_cfb, opts, embed_depth + 1u64)) is .Ok(out) {
+            if (try extract_ppt_depth(raw_view, sub_cfb, opts, embed_depth + 1u64)) is .Ok(out) {
                 let t = out.content.trim()
                 if !t.is_empty() { embed_texts.push(t) }
             }
             return
         }
+        // Embedded OOXML container stored in OLE2 "Package" stream (Office 2007+ / WPS).
+        if cfb_read_root_stream(raw_view, sub_cfb, "Package", opts.limits.max_input_bytes) is .Some(pvec) {
+            extract_embedded_zip_ooxml(pvec.view_of(), opts, mut embed_texts)
+            return
+        }
+        // Embedded PDF stored in OLE2 "CONTENTS" stream (AcroExch.Document).
+        if cfb_read_root_stream(raw_view, sub_cfb, "CONTENTS", opts.limits.max_input_bytes) is .Some(cvec) {
+            let cv = cvec.view_of()
+            if cv.len() >= 5u64 && cv[0] == '%' && cv[1] == 'P' && cv[2] == 'D' && cv[3] == 'F' {
+                if (try autopsy.pdf_ext.extract(cv, "application/pdf", opts)) is .Ok(out) {
+                    let t = out.content.trim()
+                    if !t.is_empty() { embed_texts.push(t) }
+                }
+            }
+            return
+        }
         // Check \x01Ole10Native stream inside embedded CFB (used by WPS/Office attachments).
-        if cfb_read_root_stream(sub_cfb, "\x01Ole10Native", opts.limits.max_input_bytes) is .Some(nvec) {
+        if cfb_read_root_stream(raw_view, sub_cfb, "\x01Ole10Native", opts.limits.max_input_bytes) is .Some(nvec) {
             extract_ole10_native_text(nvec.view_of(), max_out, mut embed_texts)
         }
         return
@@ -194,16 +212,24 @@ priv fn extract_embedded_zip_ooxml(data: [u8], opts: autopsy.Options, mut out_pa
     }
 }
 
-priv fn extract_ole10_native_text(data: [u8], max_out: u64, mut out_parts: Vec<str>) {
+pub fn extract_ole10_native_text(data: [u8], max_out: u64, mut out_parts: Vec<str>) {
     if data.len() < 8u64 { return }
-    let pos: u64 = 6u64 // u32 total_size + u16 flags1
+    // Ole10Native stream has u32 total_size followed by u16 flags1 (0x0002);
+    // raw OLE1 Package payload starts directly with u16 flags1 (0x0002).
+    let pos: u64 = if read_u16_le(data, 0u64) == .Some(0x0002u16) && data[2u64] != 0u8 {
+        2u64
+    } else {
+        6u64
+    }
     // Skip null-terminated label string.
     let label_start = pos
     while pos < data.len() && data[pos] != 0u8 { pos += 1u64 }
-    if pos > label_start {
-        let lbl = decode_cp1252(data[label_start..pos]).trim()
-        if !lbl.is_empty() { out_parts.push(lbl) }
+    let label_str = if pos > label_start {
+        decode_cp1252(data[label_start..pos]).trim()
+    } else {
+        ""
     }
+    if !label_str.is_empty() { out_parts.push(label_str.clone()) }
     if pos >= data.len() { return }
     pos += 1u64 // NUL
     // Skip null-terminated org_path.
@@ -221,36 +247,67 @@ priv fn extract_ole10_native_text(data: [u8], max_out: u64, mut out_parts: Vec<s
     pos += 4u64
     if payload_len == 0u64 || payload_len > data.len() - pos { return }
     let payload = data[pos..pos + payload_len]
-    // Extract readable UTF-8/ASCII payload text for plain text / xml / etc.
+    // Embedded PDF payload
+    if payload.len() >= 5u64 && payload[0] == '%' && payload[1] == 'P' && payload[2] == 'D' && payload[3] == 'F' {
+        if (try autopsy.pdf_ext.extract(payload, "application/pdf", autopsy.Options.default())) is .Ok(out) {
+            let t = out.content.trim()
+            if !t.is_empty() { out_parts.push(t) }
+        }
+        return
+    }
+    // Embedded ZIP/OOXML payload
     if payload.len() >= 4u64 && payload[0] == 0x50u8 && payload[1] == 0x4Bu8 {
         extract_embedded_zip_ooxml(payload, autopsy.Options.default(), mut out_parts)
         return
     }
+    // Embedded CFB payload (Word/Excel/PPT/MSG/Package/CONTENTS)
     if payload.len() >= 8u64 && payload[0] == 0xD0u8 && payload[1] == 0xCFu8 {
         if (try cfb_open(payload, max_out)) is .Ok(sub_cfb) {
             if cfb_has_root_stream(sub_cfb, "WordDocument") {
-                if (try extract_doc_depth(sub_cfb, autopsy.Options.default(), 2u64)) is .Ok(out) {
+                if (try extract_doc_depth(payload, sub_cfb, autopsy.Options.default(), 2u64)) is .Ok(out) {
                     let t = out.content.trim()
                     if !t.is_empty() { out_parts.push(t) }
                 }
             } else if cfb_has_root_stream(sub_cfb, "Workbook") || cfb_has_root_stream(sub_cfb, "Book") {
-                if (try extract_xls(sub_cfb, autopsy.Options.default())) is .Ok(out) {
+                if (try extract_xls(payload, sub_cfb, autopsy.Options.default())) is .Ok(out) {
                     let t = out.content.trim()
                     if !t.is_empty() { out_parts.push(t) }
                 }
             } else if cfb_has_root_stream(sub_cfb, "PowerPoint Document") {
-                if (try extract_ppt_depth(sub_cfb, autopsy.Options.default(), 2u64)) is .Ok(out) {
+                if (try extract_ppt_depth(payload, sub_cfb, autopsy.Options.default(), 2u64)) is .Ok(out) {
                     let t = out.content.trim()
                     if !t.is_empty() { out_parts.push(t) }
+                }
+            } else if has_msg_streams(sub_cfb) {
+                let out = extract_msg(payload, sub_cfb, autopsy.Options.default())
+                let t = out.content.trim()
+                if !t.is_empty() { out_parts.push(t) }
+            } else if cfb_read_root_stream(payload, sub_cfb, "Package", max_out) is .Some(pvec) {
+                extract_embedded_zip_ooxml(pvec.view_of(), autopsy.Options.default(), mut out_parts)
+            } else if cfb_read_root_stream(payload, sub_cfb, "CONTENTS", max_out) is .Some(cvec) {
+                let cv = cvec.view_of()
+                if cv.len() >= 5u64 && cv[0] == '%' && cv[1] == 'P' && cv[2] == 'D' && cv[3] == 'F' {
+                    if (try autopsy.pdf_ext.extract(cv, "application/pdf", autopsy.Options.default())) is .Ok(out) {
+                        let t = out.content.trim()
+                        if !t.is_empty() { out_parts.push(t) }
+                    }
                 }
             }
         }
         return
     }
-    // Plain text / XML fallback if mostly printable UTF-8/ASCII
+    // HTML / XML / plain text fallback
+    let low_lbl = std.text.lower(label_str)
+    if low_lbl.ends_with(".html") || low_lbl.ends_with(".htm") {
+        if (try autopsy.text.extract(payload, "text/html", autopsy.Options.default())) is .Ok(out) {
+            let t = out.content.trim()
+            if !t.is_empty() { out_parts.push(t) }
+        }
+        return
+    }
     if (try std.text.from_utf8_slice(payload)) is .Ok(s) {
         let tr = s.trim()
-        if !tr.is_empty() && tr.len() <= max_out && !tr.starts_with("%PDF") {
+        if !tr.is_empty() && tr.len() <= max_out {
             out_parts.push(tr)
         }
     }
@@ -284,7 +341,7 @@ priv fn walk_ppt_records(
         let body_end = body_start + rec_len
         let is_container = (ver_inst & 0x000Fu16) == 0x000Fu16
 
-        if rec_type == RT_SLIDE || rec_type == RT_NOTES || rec_type == RT_MAIN_MASTER {
+        if rec_type == RT_SLIDE || rec_type == RT_NOTES || rec_type == RT_MAIN_MASTER || rec_type == RT_SLIDE_LIST_WITH_TEXT {
             if !cur_texts.is_empty() {
                 let joined = std.text.join(cur_texts, "\n").trim()
                 if !joined.is_empty() {
@@ -305,6 +362,14 @@ priv fn walk_ppt_records(
                 cur_texts.clear()
             }
             in_slide = prev
+        } else if rec_type == RT_SLIDE_PERSIST_ATOM {
+            if in_slide && !cur_texts.is_empty() {
+                let joined = std.text.join(cur_texts, "\n").trim()
+                if !joined.is_empty() {
+                    slide_texts.push(joined)
+                }
+                cur_texts.clear()
+            }
         } else if rec_type == RT_EX_OLE_OBJ_STG {
             let is_comp = (ver_inst >> 4u16) == 1u16
             extract_ppt_embedded_stg(data[body_start..body_end], is_comp, opts, embed_depth, mut embed_texts)

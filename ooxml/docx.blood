@@ -33,18 +33,18 @@ fn extract_plain_w_text(xml_bytes: [u8]) -> str {
         match step {
             .Token { token } => {
                 let buf = sc.buffer()
-                let tag = tok_local(token, buf)
+                let tag = token.local(buf)
                 match token.kind {
                     .StartTag => {
-                        if tag == "t" { in_t = true }
+                        if std.bytes.eq(tag, "t") { in_t = true }
                     }
                     .EndTag => {
-                        if tag == "t" { in_t = false }
-                        else if tag == "p" { out.push("\n") }
+                        if std.bytes.eq(tag, "t") { in_t = false }
+                        else if std.bytes.eq(tag, "p") { out.push("\n") }
                     }
                     .EmptyTag => {
-                        if tag == "tab" { out.push("\t") }
-                        else if tag == "br" || tag == "cr" { out.push("\n") }
+                        if std.bytes.eq(tag, "tab") { out.push("\t") }
+                        else if std.bytes.eq(tag, "br") || std.bytes.eq(tag, "cr") { out.push("\n") }
                     }
                     .Text | .Cdata => {
                         if in_t {
@@ -122,29 +122,31 @@ pub fn extract_docx(
         match step {
             .Token { token } => {
                 let buf = sc.buffer()
-                let tag = tok_local(token, buf)
+                let tag = token.local(buf)
                 match token.kind {
                     .StartTag => {
-                        if tag == "tbl" {
-                            in_tbl = true
-                            tbl_rows = []
-                        } else if tag == "tr" && in_tbl {
-                            cur_row = []
-                        } else if tag == "tc" && in_tbl {
-                            in_tc = true
-                            cur_cell = ""
-                        } else if tag == "p" {
+                        if std.bytes.eq(tag, "t") {
+                            in_t = true
+                        } else if std.bytes.eq(tag, "p") {
                             in_p = true
                             p_heading = 0u64
                             p_is_list = false
                             p_text = ""
-                        } else if tag == "pStyle" && in_p {
+                        } else if std.bytes.eq(tag, "tbl") {
+                            in_tbl = true
+                            tbl_rows = []
+                        } else if std.bytes.eq(tag, "tr") && in_tbl {
+                            cur_row = []
+                        } else if std.bytes.eq(tag, "tc") && in_tbl {
+                            in_tc = true
+                            cur_cell = ""
+                        } else if std.bytes.eq(tag, "pStyle") && in_p {
                             if attr_by_local(token, buf, "val")  is .Some(v) {
                                 p_heading = heading_level(v)
                             }
-                        } else if tag == "numPr" && in_p {
+                        } else if std.bytes.eq(tag, "numPr") && in_p {
                             p_is_list = true
-                        } else if tag == "hyperlink" {
+                        } else if std.bytes.eq(tag, "hyperlink") {
                             in_hyperlink = true
                             hlink_text = ""
                             hlink_target = ""
@@ -153,9 +155,7 @@ pub fn extract_docx(
                                     hlink_target = rel.target.clone()
                                 }
                             }
-                        } else if tag == "t" {
-                            in_t = true
-                        } else if tag == "blip" {
+                        } else if std.bytes.eq(tag, "blip") {
                             if attr_by_local(token, buf, "embed")  is .Some(rid) {
                                 if rels.lookup(rid)  is .Some(rel) {
                                     let mpath = resolve_opc_path("word", rel.target)
@@ -165,17 +165,17 @@ pub fn extract_docx(
                         }
                     }
                     .EmptyTag => {
-                        if tag == "pStyle" && in_p {
+                        if std.bytes.eq(tag, "pStyle") && in_p {
                             if attr_by_local(token, buf, "val")  is .Some(v) {
                                 p_heading = heading_level(v)
                             }
-                        } else if tag == "numPr" && in_p {
+                        } else if std.bytes.eq(tag, "numPr") && in_p {
                             p_is_list = true
-                        } else if tag == "tab" {
+                        } else if std.bytes.eq(tag, "tab") {
                             if in_hyperlink { hlink_text.push("\t") }
                             else if in_tc { cur_cell.push(" ") }
                             else if in_p { p_text.push("\t") }
-                        } else if tag == "br" || tag == "cr" {
+                        } else if std.bytes.eq(tag, "br") || std.bytes.eq(tag, "cr") {
                             let is_page_br = if attr_by_local(token, buf, "type")  is .Some(bt) {
                                 bt == "page"
                             } else {
@@ -209,7 +209,7 @@ pub fn extract_docx(
                                 else if in_tc { cur_cell.push(" ") }
                                 else if in_p { p_text.push("\n") }
                             }
-                        } else if tag == "lastRenderedPageBreak" && !in_tbl {
+                        } else if std.bytes.eq(tag, "lastRenderedPageBreak") && !in_tbl {
                             if !cur_page_buf.trim().is_empty() && pages.len() < opts.limits.max_pages {
                                 pages.push(autopsy.Page {
                                     number: page_num,
@@ -221,7 +221,7 @@ pub fn extract_docx(
                                 page_num += 1u64
                                 cur_page_buf = ""
                             }
-                        } else if tag == "blip" {
+                        } else if std.bytes.eq(tag, "blip") {
                             if attr_by_local(token, buf, "embed")  is .Some(rid) {
                                 if rels.lookup(rid)  is .Some(rel) {
                                     let mpath = resolve_opc_path("word", rel.target)
@@ -239,21 +239,9 @@ pub fn extract_docx(
                         }
                     }
                     .EndTag => {
-                        if tag == "t" {
+                        if std.bytes.eq(tag, "t") {
                             in_t = false
-                        } else if tag == "hyperlink" && in_hyperlink {
-                            in_hyperlink = false
-                            let label = hlink_text.trim()
-                            let formatted = if !hlink_target.is_empty() && !label.is_empty() {
-                                "[$label]($hlink_target)"
-                            } else {
-                                label
-                            }
-                            if in_tc { cur_cell.push(formatted) }
-                            else if in_p { p_text.push(formatted) }
-                            hlink_text = ""
-                            hlink_target = ""
-                        } else if tag == "p" {
+                        } else if std.bytes.eq(tag, "p") {
                             in_p = false
                             if in_tc {
                                 if !cur_cell.is_empty() && !cur_cell.ends_with(" ") {
@@ -274,14 +262,26 @@ pub fn extract_docx(
                             p_text = ""
                             p_heading = 0u64
                             p_is_list = false
-                        } else if tag == "tc" && in_tbl {
+                        } else if std.bytes.eq(tag, "hyperlink") && in_hyperlink {
+                            in_hyperlink = false
+                            let label = hlink_text.trim()
+                            let formatted = if !hlink_target.is_empty() && !label.is_empty() {
+                                "[$label]($hlink_target)"
+                            } else {
+                                label
+                            }
+                            if in_tc { cur_cell.push(formatted) }
+                            else if in_p { p_text.push(formatted) }
+                            hlink_text = ""
+                            hlink_target = ""
+                        } else if std.bytes.eq(tag, "tc") && in_tbl {
                             in_tc = false
                             cur_row.push(cur_cell.trim())
                             cur_cell = ""
-                        } else if tag == "tr" && in_tbl {
+                        } else if std.bytes.eq(tag, "tr") && in_tbl {
                             tbl_rows.push(cur_row)
                             cur_row = []
-                        } else if tag == "tbl" && in_tbl {
+                        } else if std.bytes.eq(tag, "tbl") && in_tbl {
                             in_tbl = false
                             let md = render_md_table(tbl_rows)
                             if !md.is_empty() {

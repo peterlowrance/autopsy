@@ -307,6 +307,7 @@ fn sniff_zip_fast_cd(data: [u8], filename_hint: Option<str>) -> Option<(str, f64
     let has_iwork_zip = false
     let has_iwork_build = false
     let has_content_types = false
+    let has_hwpx = false
 
     let p = cd_off
     let cd_end = cd_off + cd_size
@@ -346,14 +347,22 @@ fn sniff_zip_fast_cd(data: [u8], filename_hint: Option<str>) -> Option<(str, f64
                 if bytes_eq(mt, "application/vnd.oasis.opendocument.presentation") {
                     return .Some(("application/vnd.oasis.opendocument.presentation", 0.99, .Some("odp")))
                 }
+                if bytes_eq(mt, "application/vnd.oasis.opendocument.graphics") {
+                    return .Some(("application/vnd.oasis.opendocument.graphics", 0.99, .Some("odg")))
+                }
                 if bytes_eq(mt, "application/epub+zip") {
                     return .Some(("application/epub+zip", 0.99, .Some("epub")))
+                }
+                if bytes_eq(mt, "application/hwp+zip") {
+                    return .Some(("application/hwp+zip", 0.99, .Some("hwpx")))
                 }
             }
             continue
         }
         if bytes_eq(name, "META-INF/container.xml") {
             has_epub_container = true
+        } else if bytes_eq_slash(name, "Contents/section0.xml") || bytes_eq_slash(name, "Contents/header.xml") {
+            has_hwpx = true
         } else if bytes_eq_slash(name, "word/document.xml") {
             has_word = true
         } else if bytes_eq_slash(name, "xl/workbook.xml") {
@@ -389,6 +398,9 @@ fn sniff_zip_fast_cd(data: [u8], filename_hint: Option<str>) -> Option<(str, f64
         }
     }
 
+    if has_hwpx {
+        return .Some(("application/hwp+zip", 0.98, .Some("hwpx")))
+    }
     if has_epub_container {
         return .Some(("application/epub+zip", 0.97, .Some("epub")))
     }
@@ -452,6 +464,8 @@ fn sniff_zip_fast_cd(data: [u8], filename_hint: Option<str>) -> Option<(str, f64
         if ext == "odt" { return .Some(("application/vnd.oasis.opendocument.text", 0.90, .Some("odt"))) }
         if ext == "ods" { return .Some(("application/vnd.oasis.opendocument.spreadsheet", 0.90, .Some("ods"))) }
         if ext == "odp" { return .Some(("application/vnd.oasis.opendocument.presentation", 0.90, .Some("odp"))) }
+        if ext == "odg" { return .Some(("application/vnd.oasis.opendocument.graphics", 0.90, .Some("odg"))) }
+        if ext == "hwpx" { return .Some(("application/hwp+zip", 0.90, .Some("hwpx"))) }
         if ext == "epub" { return .Some(("application/epub+zip", 0.90, .Some("epub"))) }
     }
     .Some(("application/zip", 0.95, .Some("zip")))
@@ -1181,6 +1195,18 @@ pub fn detect_format(data: [u8], filename_hint: Option<str>) -> (str, f64, Optio
                 return ("application/vnd.oasis.opendocument.presentation-flat-xml", 0.97, .Some("fodp"))
             }
         }
+        if contains_ascii_ci(data, start, start + 2048u64, "<opml") {
+            return ("text/x-opml", 0.95, .Some("opml"))
+        }
+        if contains_ascii_ci(data, start, start + 2048u64, "<article-meta")
+            || contains_ascii_ci(data, start, start + 2048u64, "jats") {
+            return ("application/jats+xml", 0.95, .Some("jats"))
+        }
+        if contains_ascii_ci(data, start, start + 2048u64, "docbook.org")
+            || contains_ascii_ci(data, start, start + 2048u64, "<book ")
+            || contains_ascii_ci(data, start, start + 2048u64, "<book>") {
+            return ("application/docbook+xml", 0.94, .Some("dbk"))
+        }
         if contains_ascii_ci(data, start, start + 1024u64, "<html") {
             if ext_opt is .Some(ext) {
                 if ext == "xhtml" {
@@ -1205,11 +1231,35 @@ pub fn detect_format(data: [u8], filename_hint: Option<str>) -> (str, f64, Optio
             if ext == "atom" {
                 return ("application/atom+xml", 0.90, .Some("atom"))
             }
+            if ext == "opml" {
+                return ("text/x-opml", 0.92, .Some("opml"))
+            }
+            if ext == "jats" || ext == "nxml" {
+                return ("application/jats+xml", 0.92, .Some("jats"))
+            }
+            if ext == "dbk" || ext == "docbook" {
+                return ("application/docbook+xml", 0.92, .Some("dbk"))
+            }
         }
         return ("application/xml", 0.85, .Some("xml"))
     }
+    if starts_with_ascii_ci(data, start, "<opml") {
+        return ("text/x-opml", 0.95, .Some("opml"))
+    }
+    if starts_with_ascii_ci(data, start, "\\documentclass") || starts_with_ascii_ci(data, start, "\\begin{document}") {
+        return ("application/x-latex", 0.94, .Some("tex"))
+    }
 
     if looks_like_rfc822(data, start) {
+        if contains_ascii_ci(data, start, limit, "Snapshot-Content-Location:")
+            || (contains_ascii_ci(data, start, limit, "multipart/related") && ext_opt is .Some(e) && (e == "mht" || e == "mhtml")) {
+            return ("application/x-mimearchive", 0.92, .Some("mhtml"))
+        }
+        if ext_opt is .Some(ext) {
+            if ext == "mht" || ext == "mhtml" {
+                return ("application/x-mimearchive", 0.90, .Some("mhtml"))
+            }
+        }
         return ("message/rfc822", 0.82, .Some("eml"))
     }
 
@@ -1231,6 +1281,33 @@ pub fn detect_format(data: [u8], filename_hint: Option<str>) -> (str, f64, Optio
     if ext_opt is .Some(ext) {
         if ext == "md" || ext == "markdown" {
             return ("text/markdown", 0.80, .Some("md"))
+        }
+        if ext == "tex" || ext == "ltx" {
+            return ("application/x-latex", 0.85, .Some("tex"))
+        }
+        if ext == "bib" || ext == "bibtex" {
+            return ("application/x-bibtex", 0.85, .Some("bib"))
+        }
+        if ext == "adoc" || ext == "asciidoc" {
+            return ("text/asciidoc", 0.85, .Some("adoc"))
+        }
+        if ext == "rst" {
+            return ("text/x-rst", 0.85, .Some("rst"))
+        }
+        if ext == "org" {
+            return ("text/org", 0.85, .Some("org"))
+        }
+        if ext == "mht" || ext == "mhtml" {
+            return ("application/x-mimearchive", 0.85, .Some("mhtml"))
+        }
+        if ext == "opml" {
+            return ("text/x-opml", 0.85, .Some("opml"))
+        }
+        if ext == "jats" || ext == "nxml" {
+            return ("application/jats+xml", 0.85, .Some("jats"))
+        }
+        if ext == "dbk" || ext == "docbook" {
+            return ("application/docbook+xml", 0.85, .Some("dbk"))
         }
         if ext == "csv" {
             return ("text/csv", 0.80, .Some("csv"))

@@ -126,7 +126,8 @@ endcmap
         is_jis_hv: false,
         to_unicode: .Some(cm),
         encoding: .None,
-        widths: Map.new(),
+        widths_256: [500.0; 256],
+        has_widths: false,
         default_width: 500.0,
         missing_unicode_warn: false,
     }
@@ -299,16 +300,32 @@ test "cmap beginbfrange overflow guard" {
 test "assemble_reading_order handles NaN and overlapping y" {
     let nan = 0.0 / 0.0
     let inf = 1.0 / 0.0
+    let pool = std.bytes.of_str("badbac")
     let frags: Vec<TextFragment> = [
-        TextFragment { text: "bad", x: nan, end_x: nan, y: inf, font_size: nan },
-        TextFragment { text: "b", x: 20.0, end_x: 28.0, y: 100.0, font_size: 12.0 },
-        TextFragment { text: "a", x: 10.0, end_x: 18.0, y: 101.0, font_size: 12.0 },
-        TextFragment { text: "c", x: 30.0, end_x: 38.0, y: 99.0, font_size: 12.0 },
+        TextFragment { text_start: 0u64, text_end: 3u64, x: nan, end_x: nan, y: inf, font_size: nan },
+        TextFragment { text_start: 3u64, text_end: 4u64, x: 20.0, end_x: 28.0, y: 100.0, font_size: 12.0 },
+        TextFragment { text_start: 4u64, text_end: 5u64, x: 10.0, end_x: 18.0, y: 101.0, font_size: 12.0 },
+        TextFragment { text_start: 5u64, text_end: 6u64, x: 30.0, end_x: 38.0, y: 99.0, font_size: 12.0 },
     ]
-    let out = assemble_reading_order(mut frags, 4096u64)
+    let out = assemble_reading_order(mut frags, pool.view_of(), 4096u64)
     assert out.contains("a")
     assert out.contains("b")
     assert out.contains("c")
+}
+
+test "pdf_ext marked content ActualText overrides glyph text" {
+    let pb = PdfBuilder.new()
+    let catalog = pb.add_obj("<< /Type /Catalog /Pages 2 0 R >>")
+    let _pages = pb.add_obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    let _page = pb.add_obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>")
+    let stream = "BT /F1 12 Tf 72 720 Td /Span << /ActualText (ReplacementWord) >> BDC (garbled) Tj EMC ( Trailing) Tj ET"
+    let _cs = pb.add_stream_obj("", std.bytes.of_str(stream).view_of())
+    let pdf_bytes = pb.finish(catalog, .None)
+
+    let out = extract(pdf_bytes.view_of(), "application/pdf", autopsy.Options.default())?
+    assert out.content.contains("ReplacementWord")
+    assert out.content.contains("Trailing")
+    assert !out.content.contains("garbled")
 }
 
 test "image_bbox_from_ctm sanitizes non-finite coords" {

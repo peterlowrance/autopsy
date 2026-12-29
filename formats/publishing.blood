@@ -660,7 +660,7 @@ pub fn extract_hwp(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
 
     let cfb = autopsy.ole2.cfb_open(data, opts.limits.max_input_bytes)?
     let compressed = false
-    if (autopsy.ole2.cfb_read_root_stream(cfb, "FileHeader", 4096u64)) is .Some(fh) {
+    if (autopsy.ole2.cfb_read_root_stream(data, cfb, "FileHeader", 4096u64)) is .Some(fh) {
         if fh.len() >= 40u64 {
             let flags = read_u32_le(fh.view_of(), 36u64) ?? 0u32
             if (flags & 2u32) != 0u32 {
@@ -680,7 +680,7 @@ pub fn extract_hwp(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
             if ch.obj_type != 2u8 {
                 continue
             }
-            let raw = autopsy.ole2.cfb_read_entry(cfb, ch, max_out)
+            let raw = autopsy.ole2.cfb_read_entry(data, cfb, ch, max_out)
             if raw.is_empty() {
                 continue
             }
@@ -701,7 +701,7 @@ pub fn extract_hwp(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
 
     // Fallback to PrvText preview stream if BodyText yielded nothing
     if out.is_empty() {
-        if (autopsy.ole2.cfb_read_root_stream(cfb, "PrvText", max_out)) is .Some(prv) {
+        if (autopsy.ole2.cfb_read_root_stream(data, cfb, "PrvText", max_out)) is .Some(prv) {
             let ptxt = utf16le_to_utf8(prv.view_of())
             let _ = push_line_bounded(mut out, ptxt, max_out)
         }
@@ -718,7 +718,7 @@ pub fn extract_hwp(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
                 if ch.obj_type != 2u8 {
                     continue
                 }
-                let raw = autopsy.ole2.cfb_read_entry(cfb, ch, opts.limits.max_image_bytes)
+                let raw = autopsy.ole2.cfb_read_entry(data, cfb, ch, opts.limits.max_image_bytes)
                 if raw.is_empty() {
                     continue
                 }

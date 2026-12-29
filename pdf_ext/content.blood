@@ -21,34 +21,37 @@ pub fn TextState.default() -> TextState {
     }
 }
 
+@derive(Eq, Show)
 pub struct GraphicsState {
     pub ctm: Matrix
     pub text: TextState
-    pub font_name: str
+    pub font_idx: u64
 }
 
 pub fn GraphicsState.default() -> GraphicsState {
     GraphicsState {
         ctm: Matrix.identity(),
         text: TextState.default(),
-        font_name: "",
+        font_idx: 0u64,
     }
 }
 
-pub fn GraphicsState.clone_gs(g: GraphicsState) -> GraphicsState {
+pub fn GraphicsState.copy_gs(g: GraphicsState) -> GraphicsState {
     GraphicsState {
         ctm: g.ctm,
         text: g.text,
-        font_name: g.font_name.clone(),
+        font_idx: g.font_idx,
     }
 }
 
+@derive(Copy, Eq, Show)
 pub struct TextFragment {
     pub x: f64
     pub y: f64
     pub end_x: f64
     pub font_size: f64
-    pub text: str
+    pub text_start: u64
+    pub text_end: u64
 }
 
 @derive(Copy, Eq, Show)
@@ -58,6 +61,7 @@ priv enum Tok {
     Str(u64, u64)
     Arr(u64, u64)
     Op(u64, u64)
+    ActualText(u64, u64)
     Skip
     Eof
 }
@@ -241,6 +245,47 @@ priv fn skip_dict(src: [u8], mut pos: u64) {
     }
 }
 
+/// Skip a `<< ... >>` dict in a content stream while extracting `/ActualText`
+/// if present at depth 1 (ISO 32000-1 §14.9.4).
+priv fn scan_dict_for_actual_text(src: [u8], mut pos: u64, mut pool: std.bytes.Bytes) -> Option<(u64, u64)> {
+    let n = src.len()
+    let depth: u64 = 1u64
+    let found: Option<(u64, u64)> = .None
+    while pos < n && depth > 0u64 {
+        let b = src[pos]
+        if b == '<' && pos + 1u64 < n && src[pos + 1u64] == '<' {
+            depth += 1u64
+            pos += 2u64
+        } else if b == '>' && pos + 1u64 < n && src[pos + 1u64] == '>' {
+            depth -= 1u64
+            pos += 2u64
+        } else if b == '(' {
+            pos += 1u64
+            skip_literal_string(src, mut pos)
+        } else if b == '%' {
+            while pos < n && src[pos] != '\n' && src[pos] != '\r' { pos += 1u64 }
+        } else if depth == 1u64 && found.is_none() && b == '/' && pos + 11u64 <= n && op_eq(src, pos, pos + 11u64, "/ActualText") {
+            let after_key = pos + 11u64
+            if after_key < n && (cs_is_ws(src[after_key]) || src[after_key] == '(' || src[after_key] == '<') {
+                pos = after_key
+                while pos < n && cs_is_ws(src[pos]) { pos += 1u64 }
+                if pos < n && src[pos] == '(' {
+                    pos += 1u64
+                    found = .Some(parse_literal_string_into(src, mut pos, mut pool))
+                } else if pos + 1u64 < n && src[pos] == '<' && src[pos + 1u64] != '<' {
+                    pos += 1u64
+                    found = .Some(parse_hex_string_into(src, mut pos, mut pool))
+                }
+            } else {
+                pos += 1u64
+            }
+        } else {
+            pos += 1u64
+        }
+    }
+    found
+}
+
 /// Safely advance past inline image data after `BI ... ID`.
 priv fn skip_inline_image(src: [u8], mut pos: u64) {
     let n = src.len()
@@ -320,7 +365,13 @@ priv fn next_tok(
         if b == '<' {
             if pos + 1u64 < n && src[pos + 1u64] == '<' {
                 pos += 2u64
-                skip_dict(src, mut pos)
+                if arr_depth == 0u64 {
+                    if scan_dict_for_actual_text(src, mut pos, mut str_pool) is .Some((s, e)) {
+                        return .ActualText(s, e)
+                    }
+                } else {
+                    skip_dict(src, mut pos)
+                }
                 return .Skip
             }
             pos += 1u64
@@ -390,28 +441,85 @@ priv fn next_tok(
         }
         let c0 = src[start]
         if (c0 >= '0' && c0 <= '9') || c0 == '+' || c0 == '-' || c0 == '.' {
-            if (try std.text.from_utf8_slice(src[start..pos])) is .Ok(word) {
-                if (try std.num.parse_f64(word)) is .Ok(v) {
-                    return .Num(v)
-                }
+            if parse_pdf_f64(src, start, pos) is .Some(v) {
+                return .Num(v)
             }
         }
         return .Op(start, pos)
     }
 }
 
+priv fn parse_pdf_f64(src: [u8], start: u64, end: u64) -> Option<f64> {
+    if start >= end { return .None }
+    let i = start
+    let neg = false
+    if src[i] == '-' {
+        neg = true
+        i += 1u64
+    } else if src[i] == '+' {
+        i += 1u64
+    }
+    if i >= end { return .None }
+    let int_part: u64 = 0u64
+    let digits: u64 = 0u64
+    while i < end && src[i] >= '0' && src[i] <= '9' {
+        if int_part < 1_000_000_000_000_000_000u64 {
+            int_part = int_part * 10u64 + (src[i] - '0').to_u64()
+        } else {
+            if (try std.text.from_utf8_slice(src[start..end])) is .Ok(w) {
+                return (try std.num.parse_f64(w)).ok()
+            }
+            return .None
+        }
+        digits += 1u64
+        i += 1u64
+    }
+    let val = int_part.to_f64()
+    if i < end && src[i] == '.' {
+        i += 1u64
+        let frac: u64 = 0u64
+        let scale: f64 = 1.0
+        while i < end && src[i] >= '0' && src[i] <= '9' {
+            if frac < 1_000_000_000_000_000_000u64 {
+                frac = frac * 10u64 + (src[i] - '0').to_u64()
+                scale *= 10.0
+            }
+            digits += 1u64
+            i += 1u64
+        }
+        val += frac.to_f64() / scale
+    }
+    if digits == 0u64 { return .None }
+    if i < end {
+        if src[i] == 'e' || src[i] == 'E' {
+            if (try std.text.from_utf8_slice(src[start..end])) is .Ok(w) {
+                return (try std.num.parse_f64(w)).ok()
+            }
+        }
+        return .None
+    }
+    .Some(if neg { -val } else { val })
+}
+
 priv fn estimate_advance(font: FontInfo, raw: [u8], ts: TextState) -> f64 {
     let w_sum: f64 = 0.0
+    let n = raw.len()
     if font.is_cid {
-        let count = (raw.len() / 2u64).to_f64()
-        w_sum = count * font.default_width
+        w_sum = (n / 2u64).to_f64() * font.default_width
+    } else if !font.has_widths && ts.char_space == 0.0 && ts.word_space == 0.0 {
+        w_sum = n.to_f64() * font.default_width
     } else {
-        for i in 0u64..raw.len() {
-            let b = raw[i].to_u32()
-            let w = font.widths.lookup(b) ?? font.default_width
-            w_sum += w + ts.char_space * (if ts.font_size != 0.0 { 1000.0 / ts.font_size } else { 0.0 })
-            if raw[i] == ' ' {
-                w_sum += ts.word_space * (if ts.font_size != 0.0 { 1000.0 / ts.font_size } else { 0.0 })
+        let inv_fs = if ts.font_size != 0.0 { 1000.0 / ts.font_size } else { 0.0 }
+        let cs_scaled = ts.char_space * inv_fs
+        let ws_scaled = ts.word_space * inv_fs
+        let use_w = font.has_widths
+        let def_w = font.default_width
+        for i in 0u64..n {
+            let b = raw[i]
+            let w = if use_w { font.widths_256[b.to_u64()] } else { def_w }
+            w_sum += w + cs_scaled
+            if b == ' ' {
+                w_sum += ws_scaled
             }
         }
     }
@@ -434,34 +542,66 @@ priv fn lookup_resource_dict(data: [u8], mut doc: pdf.Doc, res_opt: Option<pdf.O
 priv fn get_or_load_font_idx(
     data: [u8],
     mut doc: pdf.Doc,
-    res_opt: Option<pdf.ObjId>,
-    font_name: str,
-    mut fonts: Vec<FontInfo>,
-    mut font_indices: Map<str, u64>,
+    fonts_dict_opt: Option<pdf.ObjId>,
+    font_name_bytes: [u8],
+    mut local_font_names: std.bytes.Bytes,
+    mut local_font_spans: Vec<(u64, u64, u64)>,
+    mut doc_fonts: Vec<FontInfo>,
+    mut doc_font_by_obj: Map<u32, u64>,
     stream_limit: u64,
-    mut warned_fonts: Set<str>,
+    mut warned_font_objs: Set<u32>,
     mut warnings: Vec<str>,
     page_num: u64,
 ) -> u64 {
-    if font_name.is_empty() { return 0u64 }
-    if font_indices.lookup(font_name) is .Some(idx) {
-        return idx
+    if font_name_bytes.is_empty() { return 0u64 }
+    let names_view = local_font_names.view_of()
+    for (ls, le, fidx) in local_font_spans.view_of() {
+        if std.bytes.eq(names_view[ls..le], font_name_bytes) {
+            return fidx
+        }
     }
 
-    let .Some(fonts_dict) = lookup_resource_dict(data, mut doc, res_opt, "Font") else {
+    let ns = local_font_names.len()
+    local_font_names.push_bytes(font_name_bytes)
+    let ne = local_font_names.len()
+
+    let .Some(fonts_dict) = fonts_dict_opt else {
+        local_font_spans.push((ns, ne, 0u64))
         return 0u64
     }
-    let .Some(fref) = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), fonts_dict, font_name) else {
+    let .Some(fref) = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), fonts_dict, font_name_bytes) else {
+        local_font_spans.push((ns, ne, 0u64))
         return 0u64
     }
+
+    let obj_num_opt: Option<u32> = match pdf.arena_get(doc.arena, fref) {
+        .Ref { num, .. } => .Some(num),
+        _ => .None,
+    }
+    if obj_num_opt is .Some(onum) {
+        if doc_font_by_obj.lookup(onum) is .Some(cached_idx) {
+            local_font_spans.push((ns, ne, cached_idx))
+            return cached_idx
+        }
+    }
+
     let fi = load_font_info(data, mut doc, fref, stream_limit)
-    if fi.missing_unicode_warn && !warned_fonts.contains(font_name) {
-        warned_fonts.insert(font_name.clone())
-        warnings.push("page $page_num: font /$font_name lacks /ToUnicode; best-effort decoding used")
+    if fi.missing_unicode_warn {
+        let should_warn = match obj_num_opt {
+            .Some(onum) => if warned_font_objs.contains(onum) { false } else { warned_font_objs.insert(onum); true },
+            .None => true,
+        }
+        if should_warn {
+            let fname = (try std.text.from_utf8_slice(font_name_bytes)).ok() ?? "?"
+            warnings.push("page $page_num: font /$fname lacks /ToUnicode; best-effort decoding used")
+        }
     }
-    let new_idx = fonts.len()
-    fonts.push(move fi)
-    font_indices.insert(font_name.clone(), new_idx)
+    let new_idx = doc_fonts.len()
+    doc_fonts.push(move fi)
+    if obj_num_opt is .Some(onum) {
+        doc_font_by_obj.insert(onum, new_idx)
+    }
+    local_font_spans.push((ns, ne, new_idx))
     new_idx
 }
 
@@ -635,14 +775,12 @@ pub fn collect_page_contents(
             fail map_pdf_err(e)
         },
     }
-    let out = std.bytes.Bytes.new()
-
     match pdf.arena_get(doc.arena, cid) {
         .Stream { dict, data_src, data_start, data_len } => {
-            let dec = decode_stream_with_fallback(data, doc, dict, data_src, data_start, data_len, limit)?
-            out.push_bytes(dec.view_of())
+            return decode_stream_with_fallback(data, doc, dict, data_src, data_start, data_len, limit)?
         },
         .Array { start, len } => {
+            let out = std.bytes.Bytes.with_capacity(4096u64)
             let s = start.to_u64()
             let n = len.to_u64()
             let raw_items = doc.arena.items()
@@ -675,10 +813,11 @@ pub fn collect_page_contents(
                     out.push_byte('\n')
                 }
             }
+            return out.into_vec()
         },
         _ => {},
     }
-    out.into_vec()
+    []
 }
 
 /// Interpret a PDF content stream (recursing into Form XObjects up to depth 16).
@@ -690,30 +829,34 @@ pub fn interpret_content_stream(
     init_gs: GraphicsState,
     page_num: u64,
     opts: autopsy.Options,
+    mut doc_fonts: Vec<FontInfo>,
+    mut doc_font_by_obj: Map<u32, u64>,
+    mut warned_font_objs: Set<u32>,
     mut frags: Vec<TextFragment>,
+    mut frag_pool: std.bytes.Bytes,
     mut images: Vec<autopsy.ExtractedImage>,
     mut warnings: Vec<str>,
     mut img_stats: PageImageStats,
     mut form_visited: Set<u32>,
     form_depth: u64,
 ) {
-    let gs = init_gs.clone_gs()
-    let stack: Vec<GraphicsState> = []
+    let gs = init_gs.copy_gs()
+    let stack: Vec<GraphicsState> = Vec.with_capacity(16u64)
     let tm = Matrix.identity()
     let tlm = Matrix.identity()
-    let fonts: Vec<FontInfo> = Vec.with_capacity(8u64)
-    fonts.push(FontInfo.fallback())
-    let font_indices: Map<str, u64> = Map.new()
-    let warned_fonts: Set<str> = Set.new()
-    let active_font_idx: u64 = 0u64
+    let fonts_dict_opt = lookup_resource_dict(data, mut doc, res_opt, "Font")
+    let local_font_names = std.bytes.Bytes.with_capacity(64u64)
+    let local_font_spans: Vec<(u64, u64, u64)> = Vec.with_capacity(8u64)
 
     let operands: Vec<Tok> = Vec.with_capacity(16u64)
     let str_pool = std.bytes.Bytes.with_capacity(1024u64)
     let arr_pool: Vec<Tok> = Vec.with_capacity(64u64)
-    let tj_out = std.bytes.Bytes.with_capacity(256u64)
     let pos: u64 = 0u64
     let ops_count: u64 = 0u64
     let max_ops: u64 = 500_000u64
+    let mc_depth: u64 = 0u64
+    let actual_text_depth: u64 = 0u64
+    let pending_actual_text: str = ""
 
     loop {
         if ops_count >= max_ops {
@@ -724,7 +867,7 @@ pub fn interpret_content_stream(
         match tok {
             .Eof => break,
             .Skip => {},
-            .Num(_) | .Name(_, _) | .Str(_, _) | .Arr(_, _) => {
+            .Num(_) | .Name(_, _) | .Str(_, _) | .Arr(_, _) | .ActualText(_, _) => {
                 if operands.len() < 64u64 {
                     operands.push(tok)
                 }
@@ -739,29 +882,66 @@ pub fn interpret_content_stream(
                     arr_pool.clear()
                     continue
                 }
-                if olen == 1u64 {
+                if olen == 3u64 {
+                    let c0 = stream_bytes[os]
+                    let c1 = stream_bytes[os + 1u64]
+                    let c2 = stream_bytes[os + 2u64]
+                    if c0 == 'B' && c1 == 'D' && c2 == 'C' {
+                        mc_depth += 1u64
+                        if actual_text_depth == 0u64 {
+                            for op in operands.view_of() {
+                                if op is .ActualText(as_s, as_e) {
+                                    let decoded = decode_pdf_text_string(str_pool.view_of()[as_s..as_e])
+                                    if !decoded.is_empty() {
+                                        actual_text_depth = mc_depth
+                                        pending_actual_text = decoded
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                    } else if c0 == 'B' && c1 == 'M' && c2 == 'C' {
+                        mc_depth += 1u64
+                    } else if c0 == 'E' && c1 == 'M' && c2 == 'C' {
+                        if actual_text_depth > 0u64 && mc_depth == actual_text_depth {
+                            if !pending_actual_text.is_empty() {
+                                let eff = Matrix.mul(tm, gs.ctm)
+                                let (ax, ay) = Matrix.apply(eff, 0.0, gs.text.rise)
+                                let scale_y = abs_f64(eff.d)
+                                let eff_fs = if scale_y > 0.0 { abs_f64(gs.text.font_size) * scale_y } else { abs_f64(gs.text.font_size) }
+                                let fs = if eff_fs > 1.0 { eff_fs } else { 12.0 }
+                                let ts = frag_pool.len()
+                                frag_pool.push_str(pending_actual_text)
+                                let te = frag_pool.len()
+                                frags.push(TextFragment { x: ax, y: ay, end_x: ax + fs * 0.5, font_size: fs, text_start: ts, text_end: te })
+                                pending_actual_text = ""
+                            }
+                            actual_text_depth = 0u64
+                        }
+                        if mc_depth > 0u64 {
+                            mc_depth -= 1u64
+                        }
+                    }
+                } else if olen == 1u64 {
                     let c0 = stream_bytes[os]
                     if c0 == 'q' {
                         if stack.len() < 64u64 {
-                            stack.push(gs.clone_gs())
+                            stack.push(gs.copy_gs())
                         }
                     } else if c0 == 'Q' {
                         if (try stack.pop()) is .Ok(prev) {
-                            let same_font = prev.font_name == gs.font_name
                             gs = move prev
-                            if !same_font {
-                                active_font_idx = get_or_load_font_idx(
-                                    data, mut doc, res_opt, gs.font_name, mut fonts, mut font_indices,
-                                    opts.limits.max_output_bytes, mut warned_fonts, mut warnings, page_num,
-                                )
-                            }
                         }
                     } else if c0 == '\'' {
                         let m = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: -gs.text.leading }
                         tlm = Matrix.mul(m, tlm)
                         tm = tlm
                         if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Str(ss, se) {
-                            emit_text_frag(fonts[active_font_idx], str_pool.view_of()[ss..se], gs, mut tm, mut frags)
+                            if actual_text_depth > 0u64 {
+                                emit_actual_text_or_advance(doc_fonts[gs.font_idx], str_pool.view_of()[ss..se], gs, mut tm, mut pending_actual_text, mut frags, mut frag_pool)
+                            } else {
+                                emit_text_frag(doc_fonts[gs.font_idx], str_pool.view_of()[ss..se], gs, mut tm, mut frags, mut frag_pool)
+                            }
                         }
                     } else if c0 == '"' {
                         if operands.len() >= 3u64 {
@@ -772,7 +952,11 @@ pub fn interpret_content_stream(
                             tlm = Matrix.mul(m, tlm)
                             tm = tlm
                             if operands[n - 1u64] is .Str(ss, se) {
-                                emit_text_frag(fonts[active_font_idx], str_pool.view_of()[ss..se], gs, mut tm, mut frags)
+                                if actual_text_depth > 0u64 {
+                                    emit_actual_text_or_advance(doc_fonts[gs.font_idx], str_pool.view_of()[ss..se], gs, mut tm, mut pending_actual_text, mut frags, mut frag_pool)
+                                } else {
+                                    emit_text_frag(doc_fonts[gs.font_idx], str_pool.view_of()[ss..se], gs, mut tm, mut frags, mut frag_pool)
+                                }
                             }
                         }
                     }
@@ -781,29 +965,33 @@ pub fn interpret_content_stream(
                     let c1 = stream_bytes[os + 1u64]
                     if c0 == 'T' && c1 == 'J' {
                         if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Arr(ab, ae) {
-                            emit_tj_array(
-                                fonts[active_font_idx], arr_pool.view_of()[ab..ae], str_pool.view_of(),
-                                gs, mut tm, mut frags, mut tj_out,
-                            )
+                            if actual_text_depth > 0u64 {
+                                emit_actual_text_for_tj(doc_fonts[gs.font_idx], arr_pool.view_of()[ab..ae], str_pool.view_of(), gs, mut tm, mut pending_actual_text, mut frags, mut frag_pool)
+                            } else {
+                                emit_tj_array(
+                                    doc_fonts[gs.font_idx], arr_pool.view_of()[ab..ae], str_pool.view_of(),
+                                    gs, mut tm, mut frags, mut frag_pool,
+                                )
+                            }
                         }
                     } else if c0 == 'T' && c1 == 'j' {
                         if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Str(ss, se) {
-                            emit_text_frag(fonts[active_font_idx], str_pool.view_of()[ss..se], gs, mut tm, mut frags)
+                            if actual_text_depth > 0u64 {
+                                emit_actual_text_or_advance(doc_fonts[gs.font_idx], str_pool.view_of()[ss..se], gs, mut tm, mut pending_actual_text, mut frags, mut frag_pool)
+                            } else {
+                                emit_text_frag(doc_fonts[gs.font_idx], str_pool.view_of()[ss..se], gs, mut tm, mut frags, mut frag_pool)
+                            }
                         }
                     } else if c0 == 'T' && c1 == 'f' {
                         if operands.len() >= 2u64 {
                             let n = operands.len()
                             if operands[n - 2u64] is .Name(ns, ne) && operands[n - 1u64] is .Num(fsize) {
-                                let fn_bytes = str_pool.view_of()[ns..ne]
-                                let cur_bytes: [u8] = gs.font_name
-                                let same_font = fn_bytes.len() == cur_bytes.len() && op_eq(fn_bytes, 0u64, fn_bytes.len(), cur_bytes)
-                                if !same_font {
-                                    gs.font_name = (try std.text.from_utf8_slice(fn_bytes)).ok() ?? ""
-                                    active_font_idx = get_or_load_font_idx(
-                                        data, mut doc, res_opt, gs.font_name, mut fonts, mut font_indices,
-                                        opts.limits.max_output_bytes, mut warned_fonts, mut warnings, page_num,
-                                    )
-                                }
+                                gs.font_idx = get_or_load_font_idx(
+                                    data, mut doc, fonts_dict_opt, str_pool.view_of()[ns..ne],
+                                    mut local_font_names, mut local_font_spans,
+                                    mut doc_fonts, mut doc_font_by_obj,
+                                    opts.limits.max_output_bytes, mut warned_font_objs, mut warnings, page_num,
+                                )
                                 gs.text.font_size = if fsize != 0.0 { fsize } else { 12.0 }
                             }
                         }
@@ -884,10 +1072,10 @@ pub fn interpret_content_stream(
                         }
                     } else if c0 == 'D' && c1 == 'o' {
                         if operands.len() >= 1u64 && operands[operands.len() - 1u64] is .Name(ns, ne) {
-                            let xname = (try std.text.from_utf8_slice(str_pool.view_of()[ns..ne])).ok() ?? ""
                             handle_do_xobject(
-                                data, mut doc, res_opt, xname, gs, page_num, opts,
-                                mut frags, mut images, mut warnings, mut img_stats,
+                                data, mut doc, res_opt, str_pool.view_of()[ns..ne], gs, page_num, opts,
+                                mut doc_fonts, mut doc_font_by_obj, mut warned_font_objs,
+                                mut frags, mut frag_pool, mut images, mut warnings, mut img_stats,
                                 mut form_visited, form_depth,
                             )
                         }
@@ -901,14 +1089,85 @@ pub fn interpret_content_stream(
     }
 }
 
+priv fn emit_actual_text_or_advance(
+    font: FontInfo,
+    raw: [u8],
+    gs: GraphicsState,
+    mut tm: Matrix,
+    mut pending: str,
+    mut frags: Vec<TextFragment>,
+    mut frag_pool: std.bytes.Bytes,
+) {
+    let eff = Matrix.mul(tm, gs.ctm)
+    let (x, y) = Matrix.apply(eff, 0.0, gs.text.rise)
+    let adv = estimate_advance(font, raw, gs.text)
+    let (ex, _) = Matrix.apply(eff, adv, gs.text.rise)
+    if !pending.is_empty() {
+        let scale_y = abs_f64(eff.d)
+        let eff_fs = if scale_y > 0.0 { abs_f64(gs.text.font_size) * scale_y } else { abs_f64(gs.text.font_size) }
+        let fs = if eff_fs > 1.0 { eff_fs } else { 12.0 }
+        let ts = frag_pool.len()
+        frag_pool.push_str(pending)
+        let te = frag_pool.len()
+        frags.push(TextFragment { x, y, end_x: ex, font_size: fs, text_start: ts, text_end: te })
+        pending = ""
+    }
+    let shift = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: adv, f: 0.0 }
+    tm = Matrix.mul(shift, tm)
+}
+
+priv fn emit_actual_text_for_tj(
+    font: FontInfo,
+    elems: [Tok],
+    str_pool: [u8],
+    gs: GraphicsState,
+    mut tm: Matrix,
+    mut pending: str,
+    mut frags: Vec<TextFragment>,
+    mut frag_pool: std.bytes.Bytes,
+) {
+    let eff_start = Matrix.mul(tm, gs.ctm)
+    let (start_x, start_y) = Matrix.apply(eff_start, 0.0, gs.text.rise)
+    let scale_y = abs_f64(eff_start.d)
+    let eff_fs = if scale_y > 0.0 { abs_f64(gs.text.font_size) * scale_y } else { abs_f64(gs.text.font_size) }
+    let fs = if eff_fs > 1.0 { eff_fs } else { 12.0 }
+    for el in elems {
+        match el {
+            .Str(ss, se) => {
+                let adv = estimate_advance(font, str_pool[ss..se], gs.text)
+                let shift = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: adv, f: 0.0 }
+                tm = Matrix.mul(shift, tm)
+            },
+            .Num(adj) => {
+                let tx = -(adj / 1000.0) * gs.text.font_size * (gs.text.h_scale / 100.0)
+                let shift = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: tx, f: 0.0 }
+                tm = Matrix.mul(shift, tm)
+            },
+            _ => {},
+        }
+    }
+    if !pending.is_empty() {
+        let eff_end = Matrix.mul(tm, gs.ctm)
+        let (end_x, _) = Matrix.apply(eff_end, 0.0, gs.text.rise)
+        let ts = frag_pool.len()
+        frag_pool.push_str(pending)
+        let te = frag_pool.len()
+        frags.push(TextFragment { x: start_x, y: start_y, end_x, font_size: fs, text_start: ts, text_end: te })
+        pending = ""
+    }
+}
+
 priv fn emit_text_frag(
     font: FontInfo,
     raw: [u8],
     gs: GraphicsState,
     mut tm: Matrix,
     mut frags: Vec<TextFragment>,
+    mut frag_pool: std.bytes.Bytes,
 ) {
-    let text = decode_text_bytes(font, raw)
+    let ts = frag_pool.len()
+    decode_text_bytes_into(font, raw, mut frag_pool)
+    let te = frag_pool.len()
     let eff = Matrix.mul(tm, gs.ctm)
     let (x, y) = Matrix.apply(eff, 0.0, gs.text.rise)
     let adv = estimate_advance(font, raw, gs.text)
@@ -917,8 +1176,8 @@ priv fn emit_text_frag(
     let eff_fs = if scale_y > 0.0 { abs_f64(gs.text.font_size) * scale_y } else { abs_f64(gs.text.font_size) }
     let fs = if eff_fs > 1.0 { eff_fs } else { 12.0 }
 
-    if !text.is_empty() {
-        frags.push(TextFragment { x, y, end_x: ex, font_size: fs, text })
+    if te > ts {
+        frags.push(TextFragment { x, y, end_x: ex, font_size: fs, text_start: ts, text_end: te })
     }
     let shift = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: adv, f: 0.0 }
     tm = Matrix.mul(shift, tm)
@@ -931,9 +1190,9 @@ priv fn emit_tj_array(
     gs: GraphicsState,
     mut tm: Matrix,
     mut frags: Vec<TextFragment>,
-    mut out: std.bytes.Bytes,
+    mut frag_pool: std.bytes.Bytes,
 ) {
-    out.clear()
+    let ts = frag_pool.len()
     let eff_start = Matrix.mul(tm, gs.ctm)
     let (start_x, start_y) = Matrix.apply(eff_start, 0.0, gs.text.rise)
     let scale_y = abs_f64(eff_start.d)
@@ -944,7 +1203,7 @@ priv fn emit_tj_array(
         match el {
             .Str(ss, se) => {
                 let raw = str_pool[ss..se]
-                decode_text_bytes_into(font, raw, mut out)
+                decode_text_bytes_into(font, raw, mut frag_pool)
                 let adv = estimate_advance(font, raw, gs.text)
                 let shift = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: adv, f: 0.0 }
                 tm = Matrix.mul(shift, tm)
@@ -952,10 +1211,10 @@ priv fn emit_tj_array(
             .Num(adj) => {
                 // Negative adjustment shifts right; large negative values represent word spaces.
                 let tx = -(adj / 1000.0) * gs.text.font_size * (gs.text.h_scale / 100.0)
-                if adj < -180.0 && out.len() > 0u64 {
-                    let last = out.view_of()[out.len() - 1u64]
+                if adj < -180.0 && frag_pool.len() > ts {
+                    let last = frag_pool.view_of()[frag_pool.len() - 1u64]
                     if last != ' ' && last != '\t' && last != '\n' {
-                        out.push_byte(' ')
+                        frag_pool.push_byte(' ')
                     }
                 }
                 let shift = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: tx, f: 0.0 }
@@ -964,13 +1223,11 @@ priv fn emit_tj_array(
             _ => {},
         }
     }
-    if out.len() > 0u64 {
-        let text = (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
-        if !text.is_empty() {
-            let eff_end = Matrix.mul(tm, gs.ctm)
-            let (end_x, _) = Matrix.apply(eff_end, 0.0, gs.text.rise)
-            frags.push(TextFragment { x: start_x, y: start_y, end_x, font_size: fs, text })
-        }
+    let te = frag_pool.len()
+    if te > ts {
+        let eff_end = Matrix.mul(tm, gs.ctm)
+        let (end_x, _) = Matrix.apply(eff_end, 0.0, gs.text.rise)
+        frags.push(TextFragment { x: start_x, y: start_y, end_x, font_size: fs, text_start: ts, text_end: te })
     }
 }
 
@@ -978,11 +1235,15 @@ priv fn handle_do_xobject(
     data: [u8],
     mut doc: pdf.Doc,
     res_opt: Option<pdf.ObjId>,
-    xname: str,
+    xname_bytes: [u8],
     gs: GraphicsState,
     page_num: u64,
     opts: autopsy.Options,
+    mut doc_fonts: Vec<FontInfo>,
+    mut doc_font_by_obj: Map<u32, u64>,
+    mut warned_font_objs: Set<u32>,
     mut frags: Vec<TextFragment>,
+    mut frag_pool: std.bytes.Bytes,
     mut images: Vec<autopsy.ExtractedImage>,
     mut warnings: Vec<str>,
     mut img_stats: PageImageStats,
@@ -990,7 +1251,7 @@ priv fn handle_do_xobject(
     form_depth: u64,
 ) {
     let .Some(xobj_dict) = lookup_resource_dict(data, mut doc, res_opt, "XObject") else { return }
-    let .Some(xref_id) = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), xobj_dict, xname) else { return }
+    let .Some(xref_id) = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), xobj_dict, xname_bytes) else { return }
 
     // Track object number for Form recursion cycle guard.
     let obj_num_opt: Option<u32> = match pdf.arena_get(doc.arena, xref_id) {
@@ -1020,12 +1281,13 @@ priv fn handle_do_xobject(
         }
         if obj_num_opt is .Some(onum) {
             if form_visited.contains(onum) {
+                let xname = (try std.text.from_utf8_slice(xname_bytes)).ok() ?? "?"
                 warnings.push("page $page_num: skipped cyclic Form XObject /$xname")
                 return
             }
             form_visited.insert(onum)
         }
-        let form_gs = gs.clone_gs()
+        let form_gs = gs.copy_gs()
         if pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict, "Matrix") is .Some(mid) {
             if parse_matrix_array(data, mut doc, mid) is .Some(fm) {
                 form_gs.ctm = Matrix.mul(fm, form_gs.ctm)
@@ -1040,7 +1302,8 @@ priv fn handle_do_xobject(
         if (try decode_stream(data, doc, dict, raw, form_cap)) is .Ok(dec) {
             interpret_content_stream(
                 data, mut doc, dec.view_of(), form_res, form_gs,
-                page_num, opts, mut frags, mut images, mut warnings, mut img_stats,
+                page_num, opts, mut doc_fonts, mut doc_font_by_obj, mut warned_font_objs,
+                mut frags, mut frag_pool, mut images, mut warnings, mut img_stats,
                 mut form_visited, form_depth + 1u64,
             )
         }
@@ -1052,7 +1315,7 @@ priv fn handle_do_xobject(
 
 /// Group text fragments into lines by baseline `y`, sort top-to-bottom and
 /// left-to-right, and assemble clean text with spaces and paragraph breaks.
-pub fn assemble_reading_order(mut frags: Vec<TextFragment>, max_bytes: u64) -> str {
+pub fn assemble_reading_order(mut frags: Vec<TextFragment>, frag_pool: [u8], max_bytes: u64) -> str {
     if frags.is_empty() { return "" }
 
     // Sanitize any NaN / non-finite coordinates before sorting so comparators
@@ -1078,52 +1341,52 @@ pub fn assemble_reading_order(mut frags: Vec<TextFragment>, max_bytes: u64) -> s
     let line_buf: Vec<TextFragment> = Vec.with_capacity(16u64)
     let line_anchor_y: f64 = frags[0u64].y
     let line_anchor_fs: f64 = frags[0u64].font_size
-    let owned_frags = std.mem.take(mut frags)
-    for f in move owned_frags {
+    for f in frags.view_of() {
         if line_buf.is_empty() {
             line_anchor_y = f.y
             line_anchor_fs = f.font_size
-            line_buf.push(move f)
+            line_buf.push(f)
         } else {
             let tol = std.num.min<f64>(line_anchor_fs, f.font_size) * 0.35
             let tol_clamped = if tol > 2.0 { tol } else { 2.0 }
             if abs_f64(line_anchor_y - f.y) <= tol_clamped {
-                line_buf.push(move f)
+                line_buf.push(f)
             } else {
                 line_buf.sort_by { a, b =>
-                    if a.x > b.x { .Less }
-                    else if a.x < b.x { .Greater }
+                    if a.x < b.x { .Less }
+                    else if a.x > b.x { .Greater }
                     else { .Equal }
                 }
-                while (try line_buf.pop()) is .Ok(lf) {
-                    ordered.push(move lf)
+                for lf in line_buf.view_of() {
+                    ordered.push(lf)
                 }
+                line_buf.clear()
                 line_anchor_y = f.y
                 line_anchor_fs = f.font_size
-                line_buf.push(move f)
+                line_buf.push(f)
             }
         }
     }
     if !line_buf.is_empty() {
         line_buf.sort_by { a, b =>
-            if a.x > b.x { .Less }
-            else if a.x < b.x { .Greater }
+            if a.x < b.x { .Less }
+            else if a.x > b.x { .Greater }
             else { .Equal }
         }
-        while (try line_buf.pop()) is .Ok(lf) {
-            ordered.push(move lf)
+        for lf in line_buf.view_of() {
+            ordered.push(lf)
         }
     }
-    frags = ordered
 
-    let out = std.bytes.Bytes.with_capacity(frags.len() * 16u64)
-    let prev_y = frags[0u64].y
-    let prev_end_x = frags[0u64].x
-    let prev_fs = frags[0u64].font_size
+    let out = std.bytes.Bytes.with_capacity(frag_pool.len() + ordered.len() * 2u64)
+    let prev_y = ordered[0u64].y
+    let prev_end_x = ordered[0u64].x
+    let prev_fs = ordered[0u64].font_size
     let first = true
 
-    for f in frags.view_of() {
+    for f in ordered.view_of() {
         if out.len() >= max_bytes { break }
+        if f.text_end <= f.text_start || f.text_end > frag_pool.len() { continue }
         if !first {
             let tol = std.num.min<f64>(prev_fs, f.font_size) * 0.4
             let tol_clamped = if tol > 2.5 { tol } else { 2.5 }
@@ -1142,7 +1405,7 @@ pub fn assemble_reading_order(mut frags: Vec<TextFragment>, max_bytes: u64) -> s
                     let prev_len = out.len()
                     if prev_len > 0u64 {
                         let last = out.view_of()[prev_len - 1u64]
-                        let first_ch = f.text.byte(0u64)
+                        let first_ch = frag_pool[f.text_start]
                         if last != ' ' && last != '\n' && first_ch != ' ' {
                             out.push_byte(' ')
                         }
@@ -1150,7 +1413,7 @@ pub fn assemble_reading_order(mut frags: Vec<TextFragment>, max_bytes: u64) -> s
                 }
             }
         }
-        out.push_str(f.text)
+        out.push_bytes(frag_pool[f.text_start..f.text_end])
         prev_y = f.y
         prev_end_x = f.end_x
         prev_fs = f.font_size

@@ -6,13 +6,13 @@ priv const VT_LPSTR: u16 = 0x001Eu16
 priv const VT_LPWSTR: u16 = 0x001Fu16
 priv const VT_FILETIME: u16 = 0x0040u16
 
-pub fn read_ole_metadata(cfb: Cfb, max_bytes: u64) -> autopsy.Metadata {
+pub fn read_ole_metadata(data: [u8], cfb: Cfb, max_bytes: u64) -> autopsy.Metadata {
     let meta = autopsy.Metadata.empty()
     let cap = if max_bytes < 1048576u64 { max_bytes } else { 1048576u64 }
-    if cfb_read_root_stream(cfb, "\x05SummaryInformation", cap) is .Some(stream) {
+    if cfb_read_root_stream(data, cfb, "\x05SummaryInformation", cap) is .Some(stream) {
         apply_summary_info(stream.view_of(), mut meta)
     }
-    if cfb_read_root_stream(cfb, "\x05DocumentSummaryInformation", cap) is .Some(stream) {
+    if cfb_read_root_stream(data, cfb, "\x05DocumentSummaryInformation", cap) is .Some(stream) {
         apply_doc_summary_info(stream.view_of(), mut meta)
     }
     meta

@@ -6,7 +6,7 @@ pub fn extract(data: [u8], mime: str, opts: autopsy.Options) -> autopsy.ParseOut
     }
     match mime {
         "text/html" | "application/xhtml+xml" => extract_html(data, opts),
-        "message/rfc822" => extract_eml(data, opts),
+        "message/rfc822" | "application/x-mimearchive" => extract_eml(data, opts),
         "application/rtf" | "text/rtf" => extract_rtf(data, opts),
         "application/xml" | "text/xml" => extract_xml(data, opts),
         "text/markdown" => extract_markdown(data, opts),

@@ -517,6 +517,32 @@ fn flush_table_row(mut out: std.bytes.Bytes, mut row: Vec<str>, is_header: bool)
 pub fn extract_html(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
     let warnings: Vec<str> = []
     let meta = autopsy.Metadata.empty()
+    let final_text = extract_html_core(data, opts, mut meta, mut warnings)
+    single_page_output(move meta, move final_text, [], move warnings)
+}
+
+pub fn extract_html_text(data: [u8], opts: autopsy.Options) -> str {
+    let warnings: Vec<str> = []
+    let meta = autopsy.Metadata.empty()
+    extract_html_core(data, opts, mut meta, mut warnings)
+}
+
+fn trim_bytes_into_str(move b: std.bytes.Bytes) -> str {
+    let v = b.view_of()
+    let n = v.len()
+    if n == 0u64 { return "" }
+    let lo: u64 = 0u64
+    while lo < n && is_space_byte(v[lo]) { lo += 1u64 }
+    let hi = n
+    while hi > lo && is_space_byte(v[hi - 1u64]) { hi -= 1u64 }
+    if lo == 0u64 && hi == n {
+        return std.bytes.Bytes.into_str_lossy(move b)
+    }
+    if lo >= hi { return "" }
+    bytes_to_str_lossy(v[lo..hi])
+}
+
+fn extract_html_core(data: [u8], opts: autopsy.Options, mut meta: autopsy.Metadata, mut warnings: Vec<str>) -> str {
     let (legacy_opt, detected_cs): (Option<Vec<u8>>, Option<str>) = if data.len() >= 4u64 && (data[0] == 0u8 || data[1] == 0u8 || data[2] == 0u8 || data[3] == 0u8) {
         decode_to_utf8_if_legacy(data, sniff_html_charset(data))
     } else if !has_byte(data, 27u8) && (try std.bytes.validate_utf8(data)).is_ok() {
@@ -644,10 +670,8 @@ pub fn extract_html(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
                 continue
             }
 
-            // Inside <script>, <style>, <noscript>, <template>
+            // Inside <script>, <style>, <noscript>, <template> (fallback if ever reached)
             if skip_tag_len > 0u64 {
-                let (_, next_i) = skip_html_tag_rest(src, attr_start)
-                i = next_i
                 if is_end && tag_len == skip_tag_len {
                     let eq = for k in 0..tag_len {
                         if tag_buf[k] != skip_tag_buf[k] {
@@ -657,9 +681,13 @@ pub fn extract_html(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
                         true
                     }
                     if eq {
+                        let (_, next_i) = skip_html_tag_rest(src, attr_start)
+                        i = next_i
                         skip_tag_len = 0u64
+                        continue
                     }
                 }
+                i += 1u64
                 continue
             }
 
@@ -667,10 +695,36 @@ pub fn extract_html(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
                 let (is_self_close, next_i) = skip_html_tag_rest(src, attr_start)
                 i = next_i
                 if !is_self_close {
-                    for k in 0..tag_len {
-                        skip_tag_buf[k] = tag_buf[k]
+                    // HTML5 raw-text scan: jump directly to matching </tagname...>.
+                    let si = i
+                    let found_close = false
+                    while si + 2u64 + tag_len <= n {
+                        if src[si] == 60u8 && src[si + 1u64] == 47u8 {
+                            let match_ok = for k in 0..tag_len {
+                                if ascii_lower_byte(src[si + 2u64 + k]) != tag_buf[k] {
+                                    break false
+                                }
+                            } else {
+                                true
+                            }
+                            if match_ok {
+                                let after = si + 2u64 + tag_len
+                                if after >= n || src[after] == 62u8 || is_space_byte(src[after]) || src[after] == 47u8 {
+                                    let gt = after
+                                    while gt < n && src[gt] != 62u8 {
+                                        gt += 1u64
+                                    }
+                                    i = if gt < n { gt + 1u64 } else { n }
+                                    found_close = true
+                                    break
+                                }
+                            }
+                        }
+                        si += 1u64
                     }
-                    skip_tag_len = tag_len
+                    if !found_close {
+                        i = n
+                    }
                 }
                 continue
             }
@@ -1027,15 +1081,14 @@ pub fn extract_html(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
 
     let _ = in_blockquote
     let chosen = if readability && main_buf.len() >= 80u64 {
-        let mt = std.bytes.Bytes.into_str_lossy(move main_buf).trim()
+        let mt = trim_bytes_into_str(move main_buf)
         if mt.len() >= 80u64 {
             mt
         } else {
-            std.bytes.Bytes.into_str_lossy(move out).trim()
+            trim_bytes_into_str(move out)
         }
     } else {
-        std.bytes.Bytes.into_str_lossy(move out).trim()
+        trim_bytes_into_str(move out)
     }
-    let final_text = enforce_output_limit(move chosen, max_bytes, mut warnings)
-    single_page_output(move meta, move final_text, [], move warnings)
+    enforce_output_limit(move chosen, max_bytes, mut warnings)
 }

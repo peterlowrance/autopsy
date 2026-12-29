@@ -1,0 +1,223 @@
+namespace autopsy
+
+/// Options controlling structural document chunking for search and RAG pipelines.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ChunkOptions {
+    pub max_chars: u64
+    pub overlap_chars: u64
+}
+
+pub fn ChunkOptions.default() -> ChunkOptions {
+    ChunkOptions {
+        max_chars: 1500u64,
+        overlap_chars: 200u64,
+    }
+}
+
+/// A structural text chunk produced by `autopsy.chunk`.
+@derive(Eq, Show, std.Json)
+pub struct Chunk {
+    pub index: u64
+    pub page: Option<u64>
+    pub heading: Option<str>
+    pub char_offset: u64
+    pub text: str
+}
+
+priv fn detect_md_heading(line: str) -> Option<str> {
+    let tr = line.trim()
+    if !tr.starts_with("#") { return .None }
+    let hashes: u64 = 0u64
+    while hashes < tr.len() && tr.byte(hashes) == '#' {
+        hashes += 1u64
+    }
+    if hashes >= 1u64 && hashes <= 6u64 && hashes < tr.len() && tr.byte(hashes) == ' ' {
+        let title = tr[hashes + 1u64..tr.len()].trim()
+        if !title.is_empty() {
+            return .Some(title)
+        }
+    }
+    .None
+}
+
+priv fn find_split_point(s: str, max_bytes: u64) -> u64 {
+    if s.len() <= max_bytes { return s.len() }
+    let cap = s.floor_char_boundary(max_bytes)
+    if cap == 0u64 { return s.len() }
+    let half = cap / 2u64
+
+    // 1. Prefer paragraph break (`\n\n`) in second half.
+    let i = cap
+    while i > half + 1u64 {
+        i -= 1u64
+        if s.byte(i) == '\n' && s.byte(i - 1u64) == '\n' {
+            return i
+        }
+    }
+    // 2. Prefer newline (`\n`) in second half.
+    i = cap
+    while i > half {
+        i -= 1u64
+        if s.byte(i) == '\n' {
+            return i
+        }
+    }
+    // 3. Prefer sentence boundary (`. `, `! `, `? `) in second half.
+    i = cap
+    while i > half + 1u64 {
+        i -= 1u64
+        if s.byte(i) == ' ' {
+            let prev = s.byte(i - 1u64)
+            if prev == '.' || prev == '!' || prev == '?' {
+                return i
+            }
+        }
+    }
+    // 4. Prefer word boundary (` ` or `\t`) in second half.
+    i = cap
+    while i > half {
+        i -= 1u64
+        if s.byte(i) == ' ' || s.byte(i) == '\t' {
+            return i
+        }
+    }
+    cap
+}
+
+priv fn chunk_text_segment(
+    text: str,
+    page_opt: Option<u64>,
+    base_offset: u64,
+    max_bytes: u64,
+    overlap_bytes: u64,
+    mut cur_heading: Option<str>,
+    mut out: Vec<Chunk>,
+) {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return }
+
+    // Split along Markdown heading boundaries first so headings never get stranded.
+    let sections: Vec<(Option<str>, u64, str)> = []
+    let cur_buf = std.bytes.Bytes.new()
+    let cur_sec_heading = cur_heading.clone()
+    let sec_offset = base_offset
+    let running_off = base_offset
+
+    for line in trimmed.lines() {
+        if detect_md_heading(line) is .Some(h) {
+            let body = (try cur_buf.to_str()).unwrap_or("").trim()
+            if !body.is_empty() {
+                sections.push((cur_sec_heading.clone(), sec_offset, body))
+            }
+            cur_buf.clear()
+            cur_heading = .Some(h.clone())
+            cur_sec_heading = .Some(h)
+            sec_offset = running_off
+        }
+        if !cur_buf.is_empty() { cur_buf.push_byte('\n') }
+        cur_buf.push_str(line)
+        running_off += line.len() + 1u64
+    }
+    let last_body = (try cur_buf.to_str()).unwrap_or("").trim()
+    if !last_body.is_empty() {
+        sections.push((cur_sec_heading, sec_offset, last_body))
+    }
+
+    for (sec_h, soff, sec_text) in sections.view_of() {
+        let pos: u64 = 0u64
+        let slen = sec_text.len()
+        while pos < slen {
+            let rem = sec_text[pos..slen]
+            if rem.len() <= max_bytes {
+                let piece = rem.trim()
+                if !piece.is_empty() {
+                    out.push(Chunk {
+                        index: out.len(),
+                        page: page_opt,
+                        heading: sec_h.clone(),
+                        char_offset: soff + pos,
+                        text: piece,
+                    })
+                }
+                break
+            }
+            let cut = find_split_point(rem, max_bytes)
+            if cut == 0u64 { break }
+            let piece = rem[0..cut].trim()
+            if !piece.is_empty() {
+                out.push(Chunk {
+                    index: out.len(),
+                    page: page_opt,
+                    heading: sec_h.clone(),
+                    char_offset: soff + pos,
+                    text: piece,
+                })
+            }
+            let step = if overlap_bytes > 0u64 && overlap_bytes < cut {
+                let back = cut - overlap_bytes
+                // Align next start on a UTF-8 char boundary and skip partial leading word.
+                let aligned = rem.floor_char_boundary(back)
+                let p = aligned
+                while p < cut && rem.byte(p) != ' ' && rem.byte(p) != '\n' {
+                    p += 1u64
+                }
+                if p < cut { p + 1u64 } else { cut }
+            } else {
+                cut
+            }
+            let advance = if step == 0u64 { cut } else { step }
+            pos += advance
+            while pos < slen && (sec_text.byte(pos) == ' ' || sec_text.byte(pos) == '\n' || sec_text.byte(pos) == '\r') {
+                pos += 1u64
+            }
+        }
+    }
+}
+
+/// Split an extracted `Document` into overlapping structural chunks respecting
+/// page boundaries, Markdown headings, paragraphs, sentences, and UTF-8 boundaries.
+pub fn chunk(doc: Document, opts: ChunkOptions) -> Vec<Chunk> {
+    let max_b = if opts.max_chars == 0u64 { 1500u64 } else { opts.max_chars }
+    let ov_b = if opts.overlap_chars >= max_b { max_b / 4u64 } else { opts.overlap_chars }
+    let out: Vec<Chunk> = []
+    let cur_heading: Option<str> = doc.metadata.title.clone()
+
+    if !doc.pages.is_empty() {
+        let off: u64 = 0u64
+        for p in doc.pages.view_of() {
+            chunk_text_segment(p.content, .Some(p.number), off, max_b, ov_b, mut cur_heading, mut out)
+            off += p.content.len() + 2u64
+        }
+    } else if !doc.content.is_empty() {
+        chunk_text_segment(doc.content, .None, 0u64, max_b, ov_b, mut cur_heading, mut out)
+    }
+    out
+}
+
+test "structural chunking preserves headings pages and overlap" {
+    let meta = Metadata.empty()
+    let p1 = Page {
+        number: 1u64,
+        content: "# Intro\n\nFirst paragraph with some text. Second sentence here.\n\n## Details\n\nMore details about the architecture and performance numbers.",
+        needs_ocr: false,
+        width: .None,
+        height: .None,
+    }
+    let doc = Document {
+        mime_type: "text/markdown",
+        detection_confidence: 0.9,
+        metadata: meta,
+        content: p1.content.clone(),
+        pages: [p1],
+        images: [],
+        warnings: [],
+    }
+    let chunks = chunk(doc, ChunkOptions { max_chars: 70u64, overlap_chars: 15u64 })
+    assert chunks.len() >= 2u64
+    assert chunks[0].heading == .Some("Intro")
+    assert chunks[0].page == .Some(1u64)
+    let saw_details = for c in chunks.view_of() {
+        if c.heading == .Some("Details") { break true }
+    } else { false }
+    assert saw_details
+}

@@ -475,6 +475,7 @@ pub fn extract_eml(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
     let mid_opt: Option<str> = .None
     let ct_opt: Option<str> = .None
     let cte_opt: Option<str> = .None
+    let snap_opt: Option<str> = .None
 
     for h in headers.view_of() {
         match h.name {
@@ -486,7 +487,13 @@ pub fn extract_eml(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
             "message-id" => { if mid_opt.is_none() { mid_opt = .Some(h.value.clone()) } },
             "content-type" => { if ct_opt.is_none() { ct_opt = .Some(h.value.clone()) } },
             "content-transfer-encoding" => { if cte_opt.is_none() { cte_opt = .Some(h.value.clone()) } },
+            "snapshot-content-location" => { if snap_opt.is_none() { snap_opt = .Some(h.value.clone()) } },
             _ => {},
+        }
+    }
+    if snap_opt is .Some(snap) {
+        if !snap.is_empty() {
+            meta.add_extra("source_url", snap)
         }
     }
 

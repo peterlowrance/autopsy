@@ -208,40 +208,64 @@ priv fn rebuild_missing_xref(data: [u8]) -> Option<Vec<u8>> {
     if pdf_find_bytes_from(data, "/Encrypt", 0u64) is .Some(_) { return .None }
     if pdf_find_bytes_from(data, "/XRef", 0u64) is .Some(_) { return .None }
 
-    let tr_pos = pdf_find_bytes_rev(data, "trailer")?
-    let dict_start = pdf_find_bytes_from(data, "<<", tr_pos)?
-    let depth: i64 = 0i64
-    let dict_end: Option<u64> = .None
-    let p = dict_start
-    while p + 1u64 < n {
-        if data[p] == '<' && data[p + 1u64] == '<' {
-            depth += 1i64
-            p += 2u64
-            continue
-        }
-        if data[p] == '>' && data[p + 1u64] == '>' {
-            depth -= 1i64
-            p += 2u64
-            if depth == 0i64 {
-                dict_end = .Some(p)
-                break
+    // Search trailer dicts (from end backwards) for one containing `/Root`, handling
+    // linearized PDFs whose trailing trailer omits `/Root` in favor of the first xref's trailer.
+    let trailer_dict: [u8] = data[0u64..0u64]
+    let root_num: u64 = 0u64
+    let root_gen: u64 = 0u64
+    let search_end = n
+    let found_trailer = false
+    let tr_attempts: u64 = 0u64
+    while search_end >= 7u64 && tr_attempts < 16u64 {
+        let .Some(tp) = pdf_find_bytes_rev(data[0u64..search_end], "trailer") else { break }
+        tr_attempts += 1u64
+        if pdf_find_bytes_from(data, "<<", tp) is .Some(dict_start) && dict_start < tp + 64u64 {
+            let depth: i64 = 0i64
+            let dict_end: Option<u64> = .None
+            let p = dict_start
+            while p + 1u64 < n {
+                if data[p] == '<' && data[p + 1u64] == '<' {
+                    depth += 1i64
+                    p += 2u64
+                    continue
+                }
+                if data[p] == '>' && data[p + 1u64] == '>' {
+                    depth -= 1i64
+                    p += 2u64
+                    if depth == 0i64 {
+                        dict_end = .Some(p)
+                        break
+                    }
+                    continue
+                }
+                p += 1u64
             }
-            continue
+            if dict_end is .Some(dend) {
+                let cand = data[dict_start..dend]
+                if pdf_find_bytes_from(cand, "/Root", 0u64) is .Some(root_rel) {
+                    if pdf_parse_u64_at(cand, root_rel + 5u64) is .Some((rn, rp1)) {
+                        if pdf_parse_u64_at(cand, rp1) is .Some((rg, _)) && rn > 0u64 {
+                            trailer_dict = cand
+                            root_num = rn
+                            root_gen = rg
+                            found_trailer = true
+                            break
+                        }
+                    }
+                }
+            }
         }
-        p += 1u64
+        if tp == 0u64 { break }
+        search_end = tp
     }
-    let .Some(dend) = dict_end else { return .None }
-    let trailer_dict = data[dict_start..dend]
-    let root_rel = pdf_find_bytes_from(trailer_dict, "/Root", 0u64)?
-    let (root_num, rp1) = pdf_parse_u64_at(trailer_dict, root_rel + 5u64)?
-    let (root_gen, _) = pdf_parse_u64_at(trailer_dict, rp1)?
-    if root_num == 0u64 { return .None }
+    if !found_trailer || root_num == 0u64 { return .None }
 
-    // Scan `N G obj` definitions at line starts, skipping stream payloads.
+    // Scan `N G obj` definitions across the full file, skipping stream payloads.
     let offsets: Map<u32, u64> = Map.new()
     let gens: Map<u32, u16> = Map.new()
     let max_obj: u32 = 0u32
-    let scan_end = if tr_pos < n { tr_pos } else { n }
+    let scan_end = n
+    let last_tr_pos = pdf_find_bytes_rev(data, "trailer") ?? n
     let pos: u64 = 0u64
     while pos < scan_end {
         let ls = pos
@@ -287,12 +311,12 @@ priv fn rebuild_missing_xref(data: [u8]) -> Option<Vec<u8>> {
     if offsets.len() == 0u64 || max_obj == 0u32 || max_obj > 50_000u32 { return .None }
     if offsets.lookup(root_num.to_u32()) is .None { return .None }
 
-    // Truncate at original `xref` (if present) or `trailer` and append clean xref + trailer + startxref.
-    let base_end = match pdf_find_bytes_rev(data[0u64..tr_pos], "\nxref") {
+    // Truncate at final `xref` (if present) or `last_tr_pos` and append clean xref + trailer + startxref.
+    let base_end = match pdf_find_bytes_rev(data[0u64..last_tr_pos], "\nxref") {
         .Some(xi) => xi + 1u64,
-        .None => match pdf_find_bytes_rev(data[0u64..tr_pos], "\rxref") {
+        .None => match pdf_find_bytes_rev(data[0u64..last_tr_pos], "\rxref") {
             .Some(xi) => xi + 1u64,
-            .None => tr_pos,
+            .None => last_tr_pos,
         },
     }
     let out = std.bytes.Bytes.with_capacity(base_end + (max_obj.to_u64() + 2u64) * 20u64 + 128u64)
@@ -381,6 +405,13 @@ priv fn extract_core(data: [u8], mut doc: pdf.Doc, opts: autopsy.Options) -> aut
         page_limit = opts.limits.max_pages
     }
 
+    let doc_fonts: Vec<FontInfo> = Vec.with_capacity(16u64)
+    doc_fonts.push(FontInfo.fallback())
+    let doc_font_by_obj: Map<u32, u64> = Map.new()
+    let warned_font_objs: Set<u32> = Set.new()
+    let frags: Vec<TextFragment> = Vec.with_capacity(128u64)
+    let frag_pool = std.bytes.Bytes.with_capacity(4096u64)
+
     for i in 0u64..page_limit {
         let pinfo = pages_info[i]
         let page_num = i + 1u64
@@ -425,7 +456,8 @@ priv fn extract_core(data: [u8], mut doc: pdf.Doc, opts: autopsy.Options) -> aut
             },
         }
 
-        let frags: Vec<TextFragment> = []
+        frags.clear()
+        frag_pool.clear()
         let img_stats = PageImageStats.new()
         let form_visited: Set<u32> = Set.new()
 
@@ -438,7 +470,11 @@ priv fn extract_core(data: [u8], mut doc: pdf.Doc, opts: autopsy.Options) -> aut
                 GraphicsState.default(),
                 page_num,
                 opts,
+                mut doc_fonts,
+                mut doc_font_by_obj,
+                mut warned_font_objs,
                 mut frags,
+                mut frag_pool,
                 mut images,
                 mut warnings,
                 mut img_stats,
@@ -448,7 +484,7 @@ priv fn extract_core(data: [u8], mut doc: pdf.Doc, opts: autopsy.Options) -> aut
         }
 
         let page_text = if rem_bytes > 0u64 {
-            assemble_reading_order(mut frags, rem_bytes)
+            assemble_reading_order(mut frags, frag_pool.view_of(), rem_bytes)
         } else {
             ""
         }

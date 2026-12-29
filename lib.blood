@@ -251,6 +251,7 @@ pub fn extract_with(data: [u8], opts: Options) -> Document fails { Error } {
         "application/vnd.oasis.opendocument.text"
         | "application/vnd.oasis.opendocument.spreadsheet"
         | "application/vnd.oasis.opendocument.presentation"
+        | "application/vnd.oasis.opendocument.graphics"
         | "application/epub+zip" =>
             autopsy.odf.extract(data, mime, opts)?,
         "application/msword"
@@ -287,6 +288,7 @@ pub fn extract_with(data: [u8], opts: Options) -> Document fails { Error } {
         | "text/vcard"
         | "application/vnd.wordperfect"
         | "application/x-hwp"
+        | "application/hwp+zip"
         | "application/vnd.ms-htmlhelp"
         | "application/x-mobipocket-ebook"
         | "application/x-fictionbook+xml"
@@ -298,7 +300,15 @@ pub fn extract_with(data: [u8], opts: Options) -> Document fails { Error } {
         | "application/x-subrip"
         | "text/vtt"
         | "application/warc"
-        | "application/wacz" =>
+        | "application/wacz"
+        | "application/x-latex"
+        | "application/x-bibtex"
+        | "text/asciidoc"
+        | "text/x-rst"
+        | "text/org"
+        | "application/jats+xml"
+        | "application/docbook+xml"
+        | "text/x-opml" =>
             autopsy.formats.extract(data, mime, opts)?,
         "application/vnd.apache.parquet"
         | "application/vnd.apache.arrow.file"
@@ -319,6 +329,7 @@ pub fn extract_with(data: [u8], opts: Options) -> Document fails { Error } {
         "text/html"
         | "application/xhtml+xml"
         | "message/rfc822"
+        | "application/x-mimearchive"
         | "application/rtf"
         | "text/rtf"
         | "application/xml"

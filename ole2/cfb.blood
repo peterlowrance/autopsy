@@ -19,7 +19,6 @@ pub struct CfbEntry {
 }
 
 pub struct Cfb {
-    pub raw: Vec<u8>
     pub major_version: u16
     pub sector_size: u64
     pub mini_sector_size: u64
@@ -78,10 +77,6 @@ pub fn cfb_open(data: [u8], max_bytes: u64) -> Cfb fails { autopsy.Error } {
     let num_minifat_sectors = read_u32_le(data, 64u64) ?? 0u32
     let first_difat_sector = read_u32_le(data, 68u64) ?? ENDOFCHAIN
     let num_difat_sectors = read_u32_le(data, 72u64) ?? 0u32
-
-    let raw_b = std.bytes.Bytes.with_capacity(data.len())
-    raw_b.push_bytes(data)
-    let raw_copy = raw_b.into_vec()
 
     // 1. Collect FAT sector IDs from DIFAT (109 header slots + chained DIFAT sectors).
     let fat_sector_ids: Vec<u32> = Vec.with_capacity(109u64)
@@ -262,7 +257,6 @@ pub fn cfb_open(data: [u8], max_bytes: u64) -> Cfb fails { autopsy.Error } {
     }
 
     Cfb {
-        raw: raw_copy,
         major_version: major_version,
         sector_size: sector_size,
         mini_sector_size: mini_sector_size,
@@ -274,6 +268,15 @@ pub fn cfb_open(data: [u8], max_bytes: u64) -> Cfb fails { autopsy.Error } {
     }
 }
 
+priv fn runs_contains(runs: [(u32, u32)], sec: u32) -> bool {
+    for (rs, re) in runs {
+        if sec >= rs && sec <= re {
+            return true
+        }
+    }
+    false
+}
+
 priv fn read_fat_chain(
     data: [u8],
     fat: [u32],
@@ -281,34 +284,84 @@ priv fn read_fat_chain(
     sector_size: u64,
     max_bytes: u64,
 ) -> Vec<u8> {
-    let out = std.bytes.Bytes.new()
     if start_sector == ENDOFCHAIN || start_sector == FREESECT || max_bytes == 0u64 {
-        return out.into_vec()
+        return []
     }
+    let cap = if max_bytes < data.len() { max_bytes } else { data.len() }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let runs: Vec<(u32, u32)> = []
     let visited: Set<u32> = Set.new()
+    let use_set = false
+    let max_seen: u32 = 0u32
+    let has_seen = false
     let cur = start_sector
-    while cur != ENDOFCHAIN && cur != FREESECT {
-        if out.len() >= max_bytes {
-            break
-        }
-        if !visited.insert(cur) {
-            break
-        }
-        let off = sector_offset(cur, sector_size)
-        if off >= data.len() {
-            break
-        }
-        let avail = data.len() - off
-        let copy_len = if avail < sector_size { avail } else { sector_size }
-        let rem = max_bytes - out.len()
-        let take = if copy_len < rem { copy_len } else { rem }
-        out.push_bytes(data[off..off + take])
+    let max_steps = fat.len() + 1u64
+    let steps: u64 = 0u64
 
-        let idx = cur.to_u64()
-        if idx >= fat.len() {
+    while cur != ENDOFCHAIN && cur != FREESECT && out.len() < max_bytes && steps < max_steps {
+        if use_set {
+            if !visited.insert(cur) { break }
+        } else if has_seen && cur <= max_seen {
+            if runs_contains(runs.view_of(), cur) { break }
+            if runs.len() >= 64u64 {
+                use_set = true
+                for (rs, re) in runs.view_of() {
+                    let s = rs
+                    while s <= re {
+                        let _ = visited.insert(s)
+                        if s == 0xFFFFFFFFu32 { break }
+                        s += 1u32
+                    }
+                }
+                if !visited.insert(cur) { break }
+            }
+        }
+
+        let off = sector_offset(cur, sector_size)
+        if off >= data.len() { break }
+
+        let run_start = cur
+        let run_end = cur
+        let rem_bytes = max_bytes - out.len()
+        let avail_bytes = data.len() - off
+        let run_cap = if rem_bytes < avail_bytes { rem_bytes } else { avail_bytes }
+        let run_bytes = if sector_size < run_cap { sector_size } else { run_cap }
+        steps += 1u64
+
+        let idx = run_end.to_u64()
+        let next_sec = if idx < fat.len() { fat[idx] } else { ENDOFCHAIN }
+        while !use_set
+            && run_bytes < run_cap
+            && steps < max_steps
+            && next_sec != ENDOFCHAIN
+            && next_sec != FREESECT
+            && run_end < 0xFFFFFFFBu32
+            && next_sec == run_end + 1u32
+        {
+            if has_seen && next_sec <= max_seen && runs_contains(runs.view_of(), next_sec) {
+                next_sec = ENDOFCHAIN
+                break
+            }
+            run_end = next_sec
+            let step_avail = run_cap - run_bytes
+            run_bytes += if sector_size < step_avail { sector_size } else { step_avail }
+            steps += 1u64
+            let nidx = run_end.to_u64()
+            next_sec = if nidx < fat.len() { fat[nidx] } else { ENDOFCHAIN }
+        }
+
+        out.push_bytes(data[off..off + run_bytes])
+        if next_sec == ENDOFCHAIN || next_sec == FREESECT || out.len() >= max_bytes {
             break
         }
-        cur = fat[idx]
+        if !use_set {
+            runs.push((run_start, run_end))
+            if !has_seen || run_end > max_seen {
+                max_seen = run_end
+                has_seen = true
+            }
+        }
+        cur = next_sec
     }
     out.into_vec()
 }
@@ -320,39 +373,89 @@ priv fn read_minifat_chain(
     mini_sector_size: u64,
     max_bytes: u64,
 ) -> Vec<u8> {
-    let out = std.bytes.Bytes.new()
     if start_sector == ENDOFCHAIN || start_sector == FREESECT || max_bytes == 0u64 {
-        return out.into_vec()
+        return []
     }
+    let cap = if max_bytes < ministream.len() { max_bytes } else { ministream.len() }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let runs: Vec<(u32, u32)> = []
     let visited: Set<u32> = Set.new()
+    let use_set = false
+    let max_seen: u32 = 0u32
+    let has_seen = false
     let cur = start_sector
-    while cur != ENDOFCHAIN && cur != FREESECT {
-        if out.len() >= max_bytes {
-            break
-        }
-        if !visited.insert(cur) {
-            break
-        }
-        let off = cur.to_u64() * mini_sector_size
-        if off >= ministream.len() {
-            break
-        }
-        let avail = ministream.len() - off
-        let copy_len = if avail < mini_sector_size { avail } else { mini_sector_size }
-        let rem = max_bytes - out.len()
-        let take = if copy_len < rem { copy_len } else { rem }
-        out.push_bytes(ministream[off..off + take])
+    let max_steps = minifat.len() + 1u64
+    let steps: u64 = 0u64
 
-        let idx = cur.to_u64()
-        if idx >= minifat.len() {
+    while cur != ENDOFCHAIN && cur != FREESECT && out.len() < max_bytes && steps < max_steps {
+        if use_set {
+            if !visited.insert(cur) { break }
+        } else if has_seen && cur <= max_seen {
+            if runs_contains(runs.view_of(), cur) { break }
+            if runs.len() >= 64u64 {
+                use_set = true
+                for (rs, re) in runs.view_of() {
+                    let s = rs
+                    while s <= re {
+                        let _ = visited.insert(s)
+                        if s == 0xFFFFFFFFu32 { break }
+                        s += 1u32
+                    }
+                }
+                if !visited.insert(cur) { break }
+            }
+        }
+
+        let off = cur.to_u64() * mini_sector_size
+        if off >= ministream.len() { break }
+
+        let run_start = cur
+        let run_end = cur
+        let rem_bytes = max_bytes - out.len()
+        let avail_bytes = ministream.len() - off
+        let run_cap = if rem_bytes < avail_bytes { rem_bytes } else { avail_bytes }
+        let run_bytes = if mini_sector_size < run_cap { mini_sector_size } else { run_cap }
+        steps += 1u64
+
+        let idx = run_end.to_u64()
+        let next_sec = if idx < minifat.len() { minifat[idx] } else { ENDOFCHAIN }
+        while !use_set
+            && run_bytes < run_cap
+            && steps < max_steps
+            && next_sec != ENDOFCHAIN
+            && next_sec != FREESECT
+            && run_end < 0xFFFFFFFBu32
+            && next_sec == run_end + 1u32
+        {
+            if has_seen && next_sec <= max_seen && runs_contains(runs.view_of(), next_sec) {
+                next_sec = ENDOFCHAIN
+                break
+            }
+            run_end = next_sec
+            let step_avail = run_cap - run_bytes
+            run_bytes += if mini_sector_size < step_avail { mini_sector_size } else { step_avail }
+            steps += 1u64
+            let nidx = run_end.to_u64()
+            next_sec = if nidx < minifat.len() { minifat[nidx] } else { ENDOFCHAIN }
+        }
+
+        out.push_bytes(ministream[off..off + run_bytes])
+        if next_sec == ENDOFCHAIN || next_sec == FREESECT || out.len() >= max_bytes {
             break
         }
-        cur = minifat[idx]
+        if !use_set {
+            runs.push((run_start, run_end))
+            if !has_seen || run_end > max_seen {
+                max_seen = run_end
+                has_seen = true
+            }
+        }
+        cur = next_sec
     }
     out.into_vec()
 }
 
-pub fn cfb_read_entry(cfb: Cfb, entry: CfbEntry, max_bytes: u64) -> Vec<u8> {
+pub fn cfb_read_entry(data: [u8], cfb: Cfb, entry: CfbEntry, max_bytes: u64) -> Vec<u8> {
     if entry.obj_type != 2u8 || entry.size == 0u64 || max_bytes == 0u64 {
         return []
     }
@@ -367,7 +470,7 @@ pub fn cfb_read_entry(cfb: Cfb, entry: CfbEntry, max_bytes: u64) -> Vec<u8> {
         )
     }
     read_fat_chain(
-        cfb.raw.view_of(),
+        data,
         cfb.fat.view_of(),
         entry.start_sector,
         cfb.sector_size,
@@ -401,19 +504,19 @@ pub fn cfb_has_root_stream(cfb: Cfb, name: str) -> bool {
     false
 }
 
-pub fn cfb_read_root_stream(cfb: Cfb, name: str, max_bytes: u64) -> Option<Vec<u8>> {
+pub fn cfb_read_root_stream(data: [u8], cfb: Cfb, name: str, max_bytes: u64) -> Option<Vec<u8>> {
     if cfb_find_child(cfb, 0i64, name) is .Some(e) {
         if e.obj_type == 2u8 {
-            return .Some(cfb_read_entry(cfb, e, max_bytes))
+            return .Some(cfb_read_entry(data, cfb, e, max_bytes))
         }
     }
     .None
 }
 
-pub fn cfb_read_child_stream(cfb: Cfb, parent_id: i64, name: str, max_bytes: u64) -> Option<Vec<u8>> {
+pub fn cfb_read_child_stream(data: [u8], cfb: Cfb, parent_id: i64, name: str, max_bytes: u64) -> Option<Vec<u8>> {
     if cfb_find_child(cfb, parent_id, name) is .Some(e) {
         if e.obj_type == 2u8 {
-            return .Some(cfb_read_entry(cfb, e, max_bytes))
+            return .Some(cfb_read_entry(data, cfb, e, max_bytes))
         }
     }
     .None

@@ -434,3 +434,96 @@ test "chm lzx_ensure adds 8 bits for odd trailing byte" {
     assert bs.bits_avail == 8u64
     assert bs.byte_pos == 1u64
 }
+
+test "latex bibtex asciidoc rst org extraction" {
+    let opts = autopsy.Options.default()
+    let tex = r"\documentclass{article}
+\title{Fast Parsing}
+\author{Alice \and Bob}
+\date{2026-12-29}
+\begin{document}
+% comment ignored
+\section{Intro}
+Hello \textbf{world} with 50\% gain and \href{https://example.com}{link}.
+\begin{itemize}
+\item First point
+\end{itemize}
+\end{document}"
+    let tex_doc = autopsy.extract(std.bytes.of_str(tex).view_of())?
+    assert tex_doc.mime_type == "application/x-latex"
+    assert tex_doc.metadata.title == .Some("Fast Parsing")
+    assert tex_doc.metadata.author == .Some("Alice ,  Bob") || tex_doc.metadata.author == .Some("Alice, Bob") || (tex_doc.metadata.author is .Some(a) && a.contains("Alice"))
+    assert tex_doc.content.contains("## Intro")
+    assert tex_doc.content.contains("50% gain")
+    assert tex_doc.content.contains("[link](https://example.com)")
+
+    let bib = "@article{knuth1984,\n  title = {Literate Programming},\n  author = {Donald E. Knuth},\n  year = {1984}\n}\n"
+    let bib_opts = autopsy.Options { limits: opts.limits, extract_images: true, filename_hint: .Some("refs.bib"), mime_hint: .None, password: .None, readability: false }
+    let bib_doc = autopsy.extract_with(std.bytes.of_str(bib).view_of(), bib_opts)?
+    assert bib_doc.mime_type == "application/x-bibtex"
+    assert bib_doc.metadata.title == .Some("Literate Programming")
+    assert bib_doc.content.contains("Donald E. Knuth")
+
+    let adoc = "= Guide Title\n:author: Jane Doe\n:lang: en\n\n== Section One\nBody text here.\n"
+    let adoc_opts = autopsy.Options { limits: opts.limits, extract_images: true, filename_hint: .Some("doc.adoc"), mime_hint: .None, password: .None, readability: false }
+    let adoc_doc = autopsy.extract_with(std.bytes.of_str(adoc).view_of(), adoc_opts)?
+    assert adoc_doc.mime_type == "text/asciidoc"
+    assert adoc_doc.metadata.title == .Some("Guide Title")
+    assert adoc_doc.metadata.author == .Some("Jane Doe")
+    assert adoc_doc.content.contains("## Section One")
+
+    let rst = "Doc Title\n=========\n\n:Author: Eve\n\nSubheading\n----------\n\nParagraph text.\n"
+    let rst_opts = autopsy.Options { limits: opts.limits, extract_images: true, filename_hint: .Some("readme.rst"), mime_hint: .None, password: .None, readability: false }
+    let rst_doc = autopsy.extract_with(std.bytes.of_str(rst).view_of(), rst_opts)?
+    assert rst_doc.mime_type == "text/x-rst"
+    assert rst_doc.metadata.title == .Some("Doc Title")
+    assert rst_doc.metadata.author == .Some("Eve")
+    assert rst_doc.content.contains("## Subheading")
+
+    let org = "#+TITLE: Org Notes\n#+AUTHOR: Ada\n\n* First Heading\n** Nested\nBody.\n"
+    let org_opts = autopsy.Options { limits: opts.limits, extract_images: true, filename_hint: .Some("notes.org"), mime_hint: .None, password: .None, readability: false }
+    let org_doc = autopsy.extract_with(std.bytes.of_str(org).view_of(), org_opts)?
+    assert org_doc.mime_type == "text/org"
+    assert org_doc.metadata.title == .Some("Org Notes")
+    assert org_doc.metadata.author == .Some("Ada")
+    assert org_doc.content.contains("# First Heading")
+    assert org_doc.content.contains("## Nested")
+}
+
+test "hwpx jats docbook opml and mhtml extraction" {
+    // HWPX synthetic zip
+    let arch = zip.Archive.new()
+    arch.put("mimetype", std.bytes.of_str("application/hwp+zip").view_of(), zip.Method.Stored)?
+    let hpf = r#"<?xml version="1.0" encoding="UTF-8"?><opf:package xmlns:opf="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/"><opf:metadata><dc:title>Korean Report</dc:title><dc:creator>Min</dc:creator></opf:metadata></opf:package>"#
+    let sec0 = r#"<?xml version="1.0" encoding="UTF-8"?><hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section" xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph"><hp:p><hp:run><hp:t>안녕하세요 HWPX</hp:t></hp:run></hp:p><hp:tbl><hp:tr><hp:tc><hp:p><hp:run><hp:t>A</hp:t></hp:run></hp:p></hp:tc><hp:tc><hp:p><hp:run><hp:t>B</hp:t></hp:run></hp:p></hp:tc></hp:tr></hp:tbl></hs:sec>"#
+    arch.put("Contents/content.hpf", std.bytes.of_str(hpf).view_of(), zip.Method.Stored)?
+    arch.put("Contents/section0.xml", std.bytes.of_str(sec0).view_of(), zip.Method.Stored)?
+    let hwpx_bytes = arch.to_bytes()
+    let hwpx_doc = autopsy.extract(hwpx_bytes.view_of())?
+    assert hwpx_doc.mime_type == "application/hwp+zip"
+    assert hwpx_doc.metadata.title == .Some("Korean Report")
+    assert hwpx_doc.content.contains("안녕하세요 HWPX")
+    assert hwpx_doc.content.contains("| A | B |")
+
+    // JATS XML
+    let jats = r#"<?xml version="1.0"?><article><front><article-meta><title-group><article-title>Cell Study</article-title></title-group><contrib-group><contrib><name><given-names>Alan</given-names><surname>Turing</surname></name></contrib></contrib-group></article-meta></front><body><p>Key finding.</p></body></article>"#
+    let jats_doc = autopsy.extract(std.bytes.of_str(jats).view_of())?
+    assert jats_doc.mime_type == "application/jats+xml"
+    assert jats_doc.metadata.title == .Some("Cell Study")
+    assert jats_doc.content.contains("Key finding.")
+
+    // OPML
+    let opml = r#"<?xml version="1.0"?><opml version="2.0"><head><title>Feeds</title><ownerName>Sam</ownerName></head><body><outline text="Tech"><outline text="Blog" xmlUrl="https://example.com/rss"/></outline></body></opml>"#
+    let opml_doc = autopsy.extract(std.bytes.of_str(opml).view_of())?
+    assert opml_doc.mime_type == "text/x-opml"
+    assert opml_doc.metadata.title == .Some("Feeds")
+    assert opml_doc.content.contains("[Blog](https://example.com/rss)")
+
+    // MHTML
+    let mhtml = "From: <Saved by Browser>\r\nSnapshot-Content-Location: https://example.org/page\r\nSubject: Saved Page\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body><h1>Hello MHTML</h1><p>Snapshot body.</p></body></html>\r\n--b1--\r\n"
+    let mhtml_doc = autopsy.extract(std.bytes.of_str(mhtml).view_of())?
+    assert mhtml_doc.mime_type == "application/x-mimearchive"
+    assert mhtml_doc.metadata.get_extra("source_url") == .Some("https://example.org/page")
+    assert mhtml_doc.content.contains("Hello MHTML")
+}
+

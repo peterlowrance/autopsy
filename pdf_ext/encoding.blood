@@ -170,6 +170,14 @@ pub fn pdfdoc_byte_to_unicode(b: u8) -> u32 {
     }
 }
 
+pub fn winansi_high_str(b: u8) -> str {
+    if b >= 0x80u8 {
+        WINANSI_HIGH_STRS[(b - 0x80u8).to_u64()]
+    } else {
+        ""
+    }
+}
+
 pub fn encoding_from_name(name: str) -> EncodingTable {
     let m: Vec<str> = Vec.with_capacity(256u64)
     for i in 0u64..128u64 {

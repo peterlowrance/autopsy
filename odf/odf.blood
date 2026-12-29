@@ -4,7 +4,8 @@ pub fn extract(data: [u8], mime: str, opts: autopsy.Options) -> autopsy.ParseOut
     match mime {
         "application/vnd.oasis.opendocument.text" => extract_odt(data, opts)?,
         "application/vnd.oasis.opendocument.spreadsheet" => extract_ods(data, opts)?,
-        "application/vnd.oasis.opendocument.presentation" => extract_odp(data, opts)?,
+        "application/vnd.oasis.opendocument.presentation"
+        | "application/vnd.oasis.opendocument.graphics" => extract_odp(data, opts)?,
         "application/epub+zip" => extract_epub(data, opts)?,
         _ => fail autopsy.Error.UnsupportedFormat,
     }

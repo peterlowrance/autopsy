@@ -13,12 +13,12 @@ fn parse_slide_rids(xml_bytes: [u8]) -> Vec<str> {
         match step {
             .Token { token } => {
                 let buf = sc.buffer()
-                let tag = tok_local(token, buf)
+                let tag = token.local(buf)
                 match token.kind {
                     .StartTag => {
-                        if tag == "sldIdLst" {
+                        if std.bytes.eq(tag, "sldIdLst") {
                             in_list = true
-                        } else if tag == "sldId" && in_list {
+                        } else if std.bytes.eq(tag, "sldId") && in_list {
                             if token.attr_qualified(buf, "r:id") is .Some(a) {
                                 rids.push(a.value(buf))
                             } else if attr_by_local(token, buf, "id") is .Some(rid) {
@@ -27,7 +27,7 @@ fn parse_slide_rids(xml_bytes: [u8]) -> Vec<str> {
                         }
                     }
                     .EmptyTag => {
-                        if tag == "sldId" && in_list {
+                        if std.bytes.eq(tag, "sldId") && in_list {
                             if token.attr_qualified(buf, "r:id") is .Some(a) {
                                 rids.push(a.value(buf))
                             } else if attr_by_local(token, buf, "id") is .Some(rid) {
@@ -36,7 +36,7 @@ fn parse_slide_rids(xml_bytes: [u8]) -> Vec<str> {
                         }
                     }
                     .EndTag => {
-                        if tag == "sldIdLst" {
+                        if std.bytes.eq(tag, "sldIdLst") {
                             in_list = false
                         }
                     }
@@ -91,14 +91,15 @@ fn extract_a_text(xml_bytes: [u8]) -> str {
         match step {
             .Token { token } => {
                 let buf = sc.buffer()
-                let tag = tok_local(token, buf)
+                let tag = token.local(buf)
                 match token.kind {
                     .StartTag => {
-                        if tag == "t" { in_t = true }
-                        else if tag == "p" { cur_p = "" }
+                        if std.bytes.eq(tag, "t") { in_t = true }
+                        else if std.bytes.eq(tag, "p") { cur_p = "" }
+                        else if std.bytes.eq(tag, "br") { cur_p.push("\n") }
                     }
                     .EmptyTag => {
-                        if tag == "br" { cur_p.push("\n") }
+                        if std.bytes.eq(tag, "br") { cur_p.push("\n") }
                     }
                     .Text | .Cdata => {
                         if in_t {
@@ -106,8 +107,8 @@ fn extract_a_text(xml_bytes: [u8]) -> str {
                         }
                     }
                     .EndTag => {
-                        if tag == "t" { in_t = false }
-                        else if tag == "p" {
+                        if std.bytes.eq(tag, "t") { in_t = false }
+                        else if std.bytes.eq(tag, "p") {
                             let tr = cur_p.trim()
                             if !tr.is_empty() {
                                 out.push(tr)
@@ -137,7 +138,7 @@ fn parse_comment_authors(xml_bytes: [u8]) -> Map<str, str> {
             .Token { token } => {
                 if token.kind is .StartTag || token.kind is .EmptyTag {
                     let buf = sc.buffer()
-                    if tok_local(token, buf) == "cmAuthor" {
+                    if std.bytes.eq(token.local(buf), "cmAuthor") {
                         let id = attr_by_local(token, buf, "id") ?? ""
                         let name = attr_by_local(token, buf, "name") ?? ""
                         let initials = attr_by_local(token, buf, "initials") ?? ""
@@ -189,10 +190,10 @@ fn extract_pptx_comments(
             match step {
                 .Token { token } => {
                     let buf = sc.buffer()
-                    let tag = tok_local(token, buf)
+                    let tag = token.local(buf)
                     match token.kind {
                         .StartTag => {
-                            if tag == "cm" {
+                            if std.bytes.eq(tag, "cm") {
                                 in_cm = true
                                 cur_text.clear()
                                 let aid = attr_by_local(token, buf, "authorId") ?? ""
@@ -201,19 +202,19 @@ fn extract_pptx_comments(
                                 } else {
                                     ""
                                 }
-                            } else if tag == "text" && in_cm {
+                            } else if std.bytes.eq(tag, "text") && in_cm {
                                 in_text = true
                             }
                         }
                         .Text | .Cdata => {
                             if in_text {
-                                xml.decode_into(token.content(buf), mut cur_text)
+                                tok_text_into(token, buf, mut cur_text)
                             }
                         }
                         .EndTag => {
-                            if tag == "text" {
+                            if std.bytes.eq(tag, "text") {
                                 in_text = false
-                            } else if tag == "cm" && in_cm {
+                            } else if std.bytes.eq(tag, "cm") && in_cm {
                                 in_cm = false
                                 let t = (try cur_text.to_str()).unwrap_or("").trim()
                                 if !t.is_empty() {
@@ -301,23 +302,26 @@ pub fn extract_pptx(
             match step {
                 .Token { token } => {
                     let buf = sc.buffer()
-                    let tag = tok_local(token, buf)
+                    let tag = token.local(buf)
                     match token.kind {
                         .StartTag => {
-                            if tag == "tbl" {
-                                in_tbl = true
-                                tbl_rows = []
-                            } else if tag == "tr" && in_tbl {
-                                cur_row = []
-                            } else if tag == "tc" && in_tbl {
-                                in_tc = true
-                                cur_cell = ""
-                            } else if tag == "p" {
+                            if std.bytes.eq(tag, "t") {
+                                in_t = true
+                            } else if std.bytes.eq(tag, "p") {
                                 in_p = true
                                 p_text = ""
-                            } else if tag == "t" {
-                                in_t = true
-                            } else if tag == "blip" {
+                            } else if std.bytes.eq(tag, "tbl") {
+                                in_tbl = true
+                                tbl_rows = []
+                            } else if std.bytes.eq(tag, "tr") && in_tbl {
+                                cur_row = []
+                            } else if std.bytes.eq(tag, "tc") && in_tbl {
+                                in_tc = true
+                                cur_cell = ""
+                            } else if std.bytes.eq(tag, "br") {
+                                if in_tc { cur_cell.push(" ") }
+                                else if in_p { p_text.push("\n") }
+                            } else if std.bytes.eq(tag, "blip") {
                                 if attr_by_local(token, buf, "embed")  is .Some(mrid) {
                                     if srels.lookup(mrid)  is .Some(mrel) {
                                         let mpath = resolve_opc_path(sdir, mrel.target)
@@ -327,10 +331,10 @@ pub fn extract_pptx(
                             }
                         }
                         .EmptyTag => {
-                            if tag == "br" {
+                            if std.bytes.eq(tag, "br") {
                                 if in_tc { cur_cell.push(" ") }
                                 else if in_p { p_text.push("\n") }
-                            } else if tag == "blip" {
+                            } else if std.bytes.eq(tag, "blip") {
                                 if attr_by_local(token, buf, "embed")  is .Some(mrid) {
                                     if srels.lookup(mrid)  is .Some(mrel) {
                                         let mpath = resolve_opc_path(sdir, mrel.target)
@@ -347,9 +351,9 @@ pub fn extract_pptx(
                             }
                         }
                         .EndTag => {
-                            if tag == "t" {
+                            if std.bytes.eq(tag, "t") {
                                 in_t = false
-                            } else if tag == "p" {
+                            } else if std.bytes.eq(tag, "p") {
                                 in_p = false
                                 if in_tc {
                                     if !cur_cell.is_empty() && !cur_cell.ends_with(" ") {
@@ -363,14 +367,14 @@ pub fn extract_pptx(
                                     }
                                 }
                                 p_text = ""
-                            } else if tag == "tc" && in_tbl {
+                            } else if std.bytes.eq(tag, "tc") && in_tbl {
                                 in_tc = false
                                 cur_row.push(cur_cell.trim())
                                 cur_cell = ""
-                            } else if tag == "tr" && in_tbl {
+                            } else if std.bytes.eq(tag, "tr") && in_tbl {
                                 tbl_rows.push(cur_row)
                                 cur_row = []
-                            } else if tag == "tbl" && in_tbl {
+                            } else if std.bytes.eq(tag, "tbl") && in_tbl {
                                 in_tbl = false
                                 let md = render_md_table(tbl_rows)
                                 if !md.is_empty() {

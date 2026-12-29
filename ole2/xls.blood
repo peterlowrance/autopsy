@@ -25,13 +25,13 @@ priv struct ChunkSpan {
     pub end: u64
 }
 
-pub fn extract_xls(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
-    let meta = read_ole_metadata(cfb, opts.limits.max_output_bytes)
+pub fn extract_xls(cfb_data: [u8], cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    let meta = read_ole_metadata(cfb_data, cfb, opts.limits.max_output_bytes)
     let warnings: Vec<str> = []
 
-    let (stream_vec, is_biff5) = if cfb_read_root_stream(cfb, "Workbook", opts.limits.max_input_bytes) is .Some(s) {
+    let (stream_vec, is_biff5) = if cfb_read_root_stream(cfb_data, cfb, "Workbook", opts.limits.max_input_bytes) is .Some(s) {
         (s, false)
-    } else if cfb_read_root_stream(cfb, "Book", opts.limits.max_input_bytes) is .Some(s) {
+    } else if cfb_read_root_stream(cfb_data, cfb, "Book", opts.limits.max_input_bytes) is .Some(s) {
         (s, true)
     } else {
         fail autopsy.Error.Malformed

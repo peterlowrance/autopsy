@@ -183,15 +183,11 @@ pub fn extract_epub(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fa
         let .Some(midx) = find_manifest_idx(manifest.view_of(), idref) else { continue }
         let full_path = resolve_relative(opf_dir, manifest[midx].href)
         let .Some(ch_bytes) = read_entry_opt(archive, full_path, opts) else { continue }
-        let ch_text = match (try autopsy.text.extract(ch_bytes.view_of(), "application/xhtml+xml", opts)) {
-            .Ok(out) => out.content,
-            .Err(_) => bytes_to_str(ch_bytes.view_of()),
-        }
-        let trimmed = ch_text.trim()
-        total_bytes += trimmed.len()
+        let ch_text = autopsy.text.extract_html_text(ch_bytes.view_of(), opts)
+        total_bytes += ch_text.len()
         pages.push(autopsy.Page {
             number: page_num,
-            content: trimmed,
+            content: ch_text,
             needs_ocr: false,
             width: .None,
             height: .None,
