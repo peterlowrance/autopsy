@@ -2,6 +2,8 @@
 
 **Auto-PSY: Automatic Parse, Structure, Yield**
 
+[![CI](https://github.com/peterlowrance/autopsy/actions/workflows/ci.yml/badge.svg)](https://github.com/peterlowrance/autopsy/actions/workflows/ci.yml)
+
 Autopsy is a pure-Blood, zero-IO, OCR-free document detection and extraction library designed as a modern replacement for Apache Tika. It models its output after Xberg's clean `ExtractedImage` hand-off contract. Built on Blood `0.0.26`.
 
 ## Features
