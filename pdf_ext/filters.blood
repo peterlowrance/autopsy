@@ -57,6 +57,10 @@ pub fn is_ccitt_filter(name: str) -> bool {
     name == "CCITTFaxDecode" || name == "CCF"
 }
 
+pub fn is_brotli_filter(name: str) -> bool {
+    name == "BrotliDecode" || name == "Br"
+}
+
 pub fn is_unsupported_image_filter(name: str) -> bool {
     name == "JBIG2Decode"
 }
@@ -177,6 +181,13 @@ priv fn apply_filter_by_name(
     }
     if is_rl_filter(name) {
         return decode_run_length(raw, limit)?
+    }
+    if is_brotli_filter(name) {
+        let decoded = brotli.decompress(raw, limit) catch {
+            brotli.Error.OutputTooLarge => fail autopsy.Error.LimitExceeded,
+            _ => fail autopsy.Error.Malformed,
+        }
+        return apply_predictor_if_needed(data, doc, parms_opt, move decoded, limit)?
     }
     fail autopsy.Error.UnsupportedFormat
 }

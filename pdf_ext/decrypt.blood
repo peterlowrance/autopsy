@@ -213,6 +213,203 @@ pub fn aes128_cbc_decrypt(key: [u8], input: [u8]) -> Option<Vec<u8>> {
     .Some(out)
 }
 
+priv fn aes128_encrypt_block(rk: [u8; 176], block: [u8]) -> [u8; 16] {
+    let st: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        st[i] = block[i] ^ rk[i]
+    }
+    for round in 1u64..=10u64 {
+        // SubBytes
+        for i in 0u64..16u64 { st[i] = aes_sbox(st[i]) }
+
+        // ShiftRows (column-major layout: st[row + 4*col])
+        let tmp = st[1]
+        st[1] = st[5]; st[5] = st[9]; st[9] = st[13]; st[13] = tmp
+        let tmp2 = st[2]
+        st[2] = st[10]; st[10] = tmp2
+        let tmp3 = st[6]
+        st[6] = st[14]; st[14] = tmp3
+        let tmp4 = st[15]
+        st[15] = st[11]; st[11] = st[7]; st[7] = st[3]; st[3] = tmp4
+
+        // MixColumns (skip on final round 10)
+        if round < 10u64 {
+            for c in 0u64..4u64 {
+                let b = c * 4u64
+                let s0 = st[b]; let s1 = st[b + 1u64]; let s2 = st[b + 2u64]; let s3 = st[b + 3u64]
+                st[b] = gf_mul(s0, 2u8) ^ gf_mul(s1, 3u8) ^ s2 ^ s3
+                st[b + 1u64] = s0 ^ gf_mul(s1, 2u8) ^ gf_mul(s2, 3u8) ^ s3
+                st[b + 2u64] = s0 ^ s1 ^ gf_mul(s2, 2u8) ^ gf_mul(s3, 3u8)
+                st[b + 3u64] = gf_mul(s0, 3u8) ^ s1 ^ s2 ^ gf_mul(s3, 2u8)
+            }
+        }
+
+        // AddRoundKey
+        let rbase = round * 16u64
+        for i in 0u64..16u64 { st[i] = st[i] ^ rk[rbase + i] }
+    }
+    st
+}
+
+/// Pure-Blood AES-128-CBC encryption without padding (input length must be a multiple of 16).
+priv fn aes128_cbc_encrypt_raw(key: [u8], iv: [u8], plaintext: [u8]) -> Vec<u8> {
+    if iv.len() < 16u64 || plaintext.len() % 16u64 != 0u64 {
+        return []
+    }
+    let rk = aes128_expand_key(key)
+    let out: Vec<u8> = Vec.with_capacity(plaintext.len())
+    let prev: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { prev[i] = iv[i] }
+    let nblocks = plaintext.len() / 16u64
+    let blk: [u8; 16] = [0u8; 16]
+    for b in 0u64..nblocks {
+        let off = b * 16u64
+        for i in 0u64..16u64 {
+            blk[i] = plaintext[off + i] ^ prev[i]
+        }
+        let enc = aes128_encrypt_block(rk, blk)
+        for i in 0u64..16u64 {
+            out.push(enc[i])
+            prev[i] = enc[i]
+        }
+    }
+    out
+}
+
+priv fn aes256_expand_key(key: [u8]) -> [u8; 240] {
+    let rk: [u8; 240] = [0u8; 240]
+    let rcon: [u8; 7] = [0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x20u8, 0x40u8]
+    for i in 0u64..32u64 {
+        rk[i] = if i < key.len() { key[i] } else { 0u8 }
+    }
+    for i in 8u64..60u64 {
+        let base = i * 4u64
+        let t0 = rk[base - 4u64]
+        let t1 = rk[base - 3u64]
+        let t2 = rk[base - 2u64]
+        let t3 = rk[base - 1u64]
+        if (i % 8u64) == 0u64 {
+            let tmp = t0
+            t0 = aes_sbox(t1) ^ rcon[i / 8u64 - 1u64]
+            t1 = aes_sbox(t2)
+            t2 = aes_sbox(t3)
+            t3 = aes_sbox(tmp)
+        } else if (i % 8u64) == 4u64 {
+            t0 = aes_sbox(t0)
+            t1 = aes_sbox(t1)
+            t2 = aes_sbox(t2)
+            t3 = aes_sbox(t3)
+        }
+        rk[base] = rk[base - 32u64] ^ t0
+        rk[base + 1u64] = rk[base - 31u64] ^ t1
+        rk[base + 2u64] = rk[base - 30u64] ^ t2
+        rk[base + 3u64] = rk[base - 29u64] ^ t3
+    }
+    rk
+}
+
+priv fn aes256_decrypt_block(rk: [u8; 240], block: [u8]) -> [u8; 16] {
+    let st: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        st[i] = block[i] ^ rk[224u64 + i]
+    }
+    let round: u64 = 13u64
+    loop {
+        // InvShiftRows (column-major layout: st[row + 4*col])
+        let tmp = st[13]
+        st[13] = st[9]; st[9] = st[5]; st[5] = st[1]; st[1] = tmp
+        let tmp2 = st[2]
+        st[2] = st[10]; st[10] = tmp2
+        let tmp3 = st[6]
+        st[6] = st[14]; st[14] = tmp3
+        let tmp4 = st[3]
+        st[3] = st[7]; st[7] = st[11]; st[11] = st[15]; st[15] = tmp4
+
+        // InvSubBytes
+        for i in 0u64..16u64 { st[i] = aes_inv_sbox(st[i]) }
+
+        // AddRoundKey
+        let rbase = round * 16u64
+        for i in 0u64..16u64 { st[i] = st[i] ^ rk[rbase + i] }
+
+        if round == 0u64 { break }
+
+        // InvMixColumns
+        for c in 0u64..4u64 {
+            let b = c * 4u64
+            let s0 = st[b]; let s1 = st[b + 1u64]; let s2 = st[b + 2u64]; let s3 = st[b + 3u64]
+            st[b] = gf_mul(s0, 14u8) ^ gf_mul(s1, 11u8) ^ gf_mul(s2, 13u8) ^ gf_mul(s3, 9u8)
+            st[b + 1u64] = gf_mul(s0, 9u8) ^ gf_mul(s1, 14u8) ^ gf_mul(s2, 11u8) ^ gf_mul(s3, 13u8)
+            st[b + 2u64] = gf_mul(s0, 13u8) ^ gf_mul(s1, 9u8) ^ gf_mul(s2, 14u8) ^ gf_mul(s3, 11u8)
+            st[b + 3u64] = gf_mul(s0, 11u8) ^ gf_mul(s1, 13u8) ^ gf_mul(s2, 9u8) ^ gf_mul(s3, 14u8)
+        }
+        round -= 1u64
+    }
+    st
+}
+
+/// Pure-Blood AES-256-CBC decryption without unpadding (used for `/UE` and `/OE`).
+priv fn aes256_cbc_decrypt_raw(key: [u8], iv: [u8], ciphertext: [u8]) -> Option<Vec<u8>> {
+    if iv.len() < 16u64 || ciphertext.len() % 16u64 != 0u64 {
+        return .None
+    }
+    if ciphertext.is_empty() {
+        return .Some([])
+    }
+    let rk = aes256_expand_key(key)
+    let out: Vec<u8> = Vec.with_capacity(ciphertext.len())
+    let nblocks = ciphertext.len() / 16u64
+    for b in 0u64..nblocks {
+        let off = b * 16u64
+        let dec = aes256_decrypt_block(rk, ciphertext[off..off + 16u64])
+        if b == 0u64 {
+            for i in 0u64..16u64 {
+                out.push(dec[i] ^ iv[i])
+            }
+        } else {
+            let prev_off = (b - 1u64) * 16u64
+            for i in 0u64..16u64 {
+                out.push(dec[i] ^ ciphertext[prev_off + i])
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// Pure-Blood AES-256-CBC decryption with 16-byte leading IV and PKCS#7 unpadding.
+pub fn aes256_cbc_decrypt(key: [u8], input: [u8]) -> Option<Vec<u8>> {
+    if input.len() < 16u64 {
+        return .None
+    }
+    if input.len() == 16u64 {
+        return .Some([])
+    }
+    let body_len = input.len() - 16u64
+    if body_len % 16u64 != 0u64 {
+        return .None
+    }
+    let .Some(out) = aes256_cbc_decrypt_raw(key, input[0u64..16u64], input[16u64..input.len()]) else {
+        return .None
+    }
+    // PKCS#7 unpadding
+    if out.is_empty() { return .Some(out) }
+    let pad = out[out.len() - 1u64].to_u64()
+    if pad == 0u64 || pad > 16u64 || pad > out.len() {
+        return .Some(out)
+    }
+    let valid_pad = for i in 0u64..pad {
+        if out[out.len() - 1u64 - i].to_u64() != pad {
+            break false
+        }
+    } else {
+        true
+    }
+    if valid_pad {
+        return .Some(out.view_of()[0u64..out.len() - pad].to_vec())
+    }
+    .Some(out)
+}
+
 /// Parsed PDF Standard Security Handler parameters.
 @derive(Eq, Show)
 pub struct EncryptInfo {
@@ -222,6 +419,8 @@ pub struct EncryptInfo {
     pub p: i32
     pub o: Vec<u8>
     pub u: Vec<u8>
+    pub oe: Vec<u8>
+    pub ue: Vec<u8>
     pub id0: Vec<u8>
     pub encrypt_metadata: bool
     pub is_aes_stm: bool
@@ -325,8 +524,126 @@ priv fn verify_user_password(info: EncryptInfo, user_pw: [u8]) -> Option<Vec<u8>
     .None
 }
 
+/// ISO 32000-2 Algorithm 2.A / R=5 hash: `SHA-256(pw[..127] || salt || u_data)`.
+priv fn compute_hash_r5(pw: [u8], salt: [u8], u_data: [u8]) -> Vec<u8> {
+    let pw_len = std.num.min<u64>(pw.len(), 127u64)
+    let buf = std.bytes.Bytes.with_capacity(pw_len + salt.len() + u_data.len())
+    buf.push_bytes(pw[0u64..pw_len])
+    buf.push_bytes(salt)
+    buf.push_bytes(u_data)
+    let d = std.crypto.sha256(buf.view_of())
+    d[0u64..32u64].to_vec()
+}
+
+/// ISO 32000-2 Algorithm 2.B / R=6 iterative hash (SHA-256/384/512 + AES-128-CBC).
+/// Returns the final 32-byte key slice.
+pub fn compute_hash_r6(pw: [u8], salt: [u8], u_data: [u8]) -> Vec<u8> {
+    let pw_len = std.num.min<u64>(pw.len(), 127u64)
+    let pw_t = pw[0u64..pw_len]
+    let init = std.bytes.Bytes.with_capacity(pw_len + salt.len() + u_data.len())
+    init.push_bytes(pw_t)
+    init.push_bytes(salt)
+    init.push_bytes(u_data)
+    let k = std.crypto.sha256(init.view_of())[0u64..32u64].to_vec()
+
+    let k1 = std.bytes.Bytes.new()
+    let step: u64 = 0u64
+    loop {
+        step += 1u64
+        k1.clear()
+        for _ in 0u64..64u64 {
+            k1.push_bytes(pw_t)
+            k1.push_bytes(k.view_of())
+            k1.push_bytes(u_data)
+        }
+        let e = aes128_cbc_encrypt_raw(k.view_of()[0u64..16u64], k.view_of()[16u64..32u64], k1.view_of())
+        if e.is_empty() { break }
+
+        // Big-endian first 16 bytes of E modulo 3.
+        let rem: u64 = 0u64
+        let n16 = std.num.min<u64>(e.len(), 16u64)
+        for i in 0u64..n16 {
+            rem = (rem * 256u64 + e[i].to_u64()) % 3u64
+        }
+        if rem == 0u64 {
+            k = std.crypto.sha256(e.view_of())[0u64..32u64].to_vec()
+        } else if rem == 1u64 {
+            k = std.crypto.sha384(e.view_of())[0u64..48u64].to_vec()
+        } else {
+            k = std.crypto.sha512(e.view_of())[0u64..64u64].to_vec()
+        }
+
+        let last = e[e.len() - 1u64].to_u64()
+        if step >= 64u64 && last <= step - 32u64 {
+            break
+        }
+        if step >= 512u64 {
+            break
+        }
+    }
+    k.view_of()[0u64..32u64].to_vec()
+}
+
+priv fn compute_hash_v5(r: i64, pw: [u8], salt: [u8], u_data: [u8]) -> Vec<u8> {
+    if r >= 6i64 {
+        compute_hash_r6(pw, salt, u_data)
+    } else {
+        compute_hash_r5(pw, salt, u_data)
+    }
+}
+
+/// ISO 32000-2 §7.6.4.4.3 / §7.6.4.4.4: Verify user password for V=5 (R=5 or R=6)
+/// and decrypt `/UE` into the 32-byte file encryption key.
+priv fn verify_user_password_v5(info: EncryptInfo, user_pw: [u8]) -> Option<Vec<u8>> {
+    if info.u.len() < 48u64 || info.ue.len() < 32u64 {
+        return .None
+    }
+    let u_val = info.u.view_of()[0u64..32u64]
+    let u_val_salt = info.u.view_of()[32u64..40u64]
+    let u_key_salt = info.u.view_of()[40u64..48u64]
+    let calc = compute_hash_v5(info.r, user_pw, u_val_salt, [])
+    if !std.bytes.eq(calc.view_of()[0u64..32u64], u_val) {
+        return .None
+    }
+    let inter = compute_hash_v5(info.r, user_pw, u_key_salt, [])
+    let zero_iv: [u8; 16] = [0u8; 16]
+    aes256_cbc_decrypt_raw(inter.view_of()[0u64..32u64], zero_iv, info.ue.view_of()[0u64..32u64])
+}
+
+/// ISO 32000-2 §7.6.4.4.3 / §7.6.4.4.4: Verify owner password for V=5 (R=5 or R=6)
+/// and decrypt `/OE` into the 32-byte file encryption key.
+priv fn verify_owner_password_v5(info: EncryptInfo, owner_pw: [u8]) -> Option<Vec<u8>> {
+    if info.o.len() < 48u64 || info.u.len() < 48u64 || info.oe.len() < 32u64 {
+        return .None
+    }
+    let o_val = info.o.view_of()[0u64..32u64]
+    let o_val_salt = info.o.view_of()[32u64..40u64]
+    let o_key_salt = info.o.view_of()[40u64..48u64]
+    let u_48 = info.u.view_of()[0u64..48u64]
+    let calc = compute_hash_v5(info.r, owner_pw, o_val_salt, u_48)
+    if !std.bytes.eq(calc.view_of()[0u64..32u64], o_val) {
+        return .None
+    }
+    let inter = compute_hash_v5(info.r, owner_pw, o_key_salt, u_48)
+    let zero_iv: [u8; 16] = [0u8; 16]
+    aes256_cbc_decrypt_raw(inter.view_of()[0u64..32u64], zero_iv, info.oe.view_of()[0u64..32u64])
+}
+
 /// Authenticate empty password first (auto-unlock!), then explicit `password` (user & owner).
 pub fn authenticate_pdf(info: EncryptInfo, password: Option<str>) -> Option<Vec<u8>> {
+    if info.v == 5i64 {
+        // 1. Auto-unlock empty user password (owner-only restrictions).
+        if verify_user_password_v5(info, []) is .Some(fk) {
+            return .Some(fk)
+        }
+        // 2. Try explicit user or owner password if provided.
+        let .Some(pw_str) = password else { return .None }
+        let pw = std.bytes.of_str(pw_str)
+        if verify_user_password_v5(info, pw.view_of()) is .Some(fk) {
+            return .Some(fk)
+        }
+        return verify_owner_password_v5(info, pw.view_of())
+    }
     // 1. Auto-unlock empty user password (owner-only restrictions).
     if verify_user_password(info, []) is .Some(fk) {
         return .Some(fk)
@@ -359,7 +676,7 @@ pub fn object_key(file_key: [u8], obj_num: u32, gen_num: u16, is_aes: bool) -> V
     digest[0u64..out_len].to_vec()
 }
 
-/// Decrypt a raw payload (string or stream) with per-object key.
+/// Decrypt a raw payload (string or stream) with per-object key (V<=4).
 pub fn decrypt_bytes(file_key: [u8], obj_num: u32, gen_num: u16, is_aes: bool, raw: [u8]) -> Option<Vec<u8>> {
     if raw.is_empty() { return .Some([]) }
     let okey = object_key(file_key, obj_num, gen_num, is_aes)
@@ -368,6 +685,15 @@ pub fn decrypt_bytes(file_key: [u8], obj_num: u32, gen_num: u16, is_aes: bool, r
     } else {
         .Some(rc4_crypt(okey.view_of(), raw))
     }
+}
+
+/// Decrypt a raw payload (string or stream) for any supported PDF encryption version (V=1,2,4,5).
+pub fn decrypt_bytes_v(version: i64, file_key: [u8], obj_num: u32, gen_num: u16, is_aes: bool, raw: [u8]) -> Option<Vec<u8>> {
+    if raw.is_empty() { return .Some([]) }
+    if version == 5i64 && is_aes {
+        return aes256_cbc_decrypt(file_key, raw)
+    }
+    decrypt_bytes(file_key, obj_num, gen_num, is_aes, raw)
 }
 
 // =============================================================================
@@ -829,18 +1155,22 @@ priv fn scan_trailer_encrypt_info(data: [u8]) -> Option<EncryptInfo> {
         .Some(rp) => match parse_i64_at(data, rp) { .Some((rv, _)) => rv, .None => 0i64 },
         .None => 0i64,
     }
-    // Only support V=1,2,4 and R=2,3,4 (V=5/R=5/6 fail cleanly with Error.Encrypted).
-    if (v != 1i64 && v != 2i64 && v != 4i64) || (r != 2i64 && r != 3i64 && r != 4i64) {
+    // Support V=1,2,4 (R=2,3,4) and V=5 (R=5,6).
+    let valid_vr = ((v == 1i64 || v == 2i64 || v == 4i64) && (r == 2i64 || r == 3i64 || r == 4i64))
+        || (v == 5i64 && (r == 5i64 || r == 6i64))
+    if !valid_vr {
         return .None
     }
 
-    let len_bits: i64 = if v == 1i64 { 40i64 } else {
+    let len_bits: i64 = if v == 1i64 { 40i64 } else if v == 5i64 { 256i64 } else {
         match dict_find_val_pos(data, ed_start, ed_end, "Length") {
             .Some(lp) => match parse_i64_at(data, lp) { .Some((lv, _)) => lv, .None => 128i64 },
             .None => if v == 2i64 || v == 4i64 { 128i64 } else { 40i64 },
         }
     }
-    let key_len: u64 = if len_bits >= 40i64 && len_bits <= 128i64 && len_bits % 8i64 == 0i64 {
+    let key_len: u64 = if v == 5i64 {
+        32u64
+    } else if len_bits >= 40i64 && len_bits <= 128i64 && len_bits % 8i64 == 0i64 {
         (len_bits / 8i64).to_u64()
     } else {
         16u64
@@ -859,6 +1189,22 @@ priv fn scan_trailer_encrypt_info(data: [u8]) -> Option<EncryptInfo> {
         .Some(up) => match parse_pdf_string_at(data, up) { .Some((uv, _)) => uv, .None => return .None },
         .None => return .None,
     }
+    let oe_bytes: Vec<u8> = if v == 5i64 {
+        match dict_find_val_pos(data, ed_start, ed_end, "OE") {
+            .Some(op) => match parse_pdf_string_at(data, op) { .Some((ov, _)) => ov, .None => return .None },
+            .None => return .None,
+        }
+    } else {
+        []
+    }
+    let ue_bytes: Vec<u8> = if v == 5i64 {
+        match dict_find_val_pos(data, ed_start, ed_end, "UE") {
+            .Some(up) => match parse_pdf_string_at(data, up) { .Some((uv, _)) => uv, .None => return .None },
+            .None => return .None,
+        }
+    } else {
+        []
+    }
 
     let encrypt_metadata = match dict_find_val_pos(data, ed_start, ed_end, "EncryptMetadata") {
         .Some(mp) => parse_bool_at(data, mp) ?? true,
@@ -867,9 +1213,9 @@ priv fn scan_trailer_encrypt_info(data: [u8]) -> Option<EncryptInfo> {
 
     let is_aes_stm = false
     let is_aes_str = false
-    let stm_encrypted = v != 4i64
-    let str_encrypted = v != 4i64
-    if v == 4i64 {
+    let stm_encrypted = v != 4i64 && v != 5i64
+    let str_encrypted = v != 4i64 && v != 5i64
+    if v == 4i64 || v == 5i64 {
         let stmf = match dict_find_val_pos(data, ed_start, ed_end, "StmF") {
             .Some(sp) => match parse_name_at(data, sp) { .Some((sn, _)) => sn, .None => "Identity" },
             .None => "Identity",
@@ -885,7 +1231,7 @@ priv fn scan_trailer_encrypt_info(data: [u8]) -> Option<EncryptInfo> {
                         if find_dict_end(data, spos) is .Some(send) {
                             if dict_find_val_pos(data, spos, send, "CFM") is .Some(cmpos) {
                                 if parse_name_at(data, cmpos) is .Some((cfm, _)) {
-                                    if cfm == "AESV2" {
+                                    if cfm == "AESV2" || cfm == "AESV3" {
                                         is_aes_stm = true
                                         stm_encrypted = true
                                     } else if cfm == "V2" {
@@ -901,7 +1247,7 @@ priv fn scan_trailer_encrypt_info(data: [u8]) -> Option<EncryptInfo> {
                         if find_dict_end(data, spos) is .Some(send) {
                             if dict_find_val_pos(data, spos, send, "CFM") is .Some(cmpos) {
                                 if parse_name_at(data, cmpos) is .Some((cfm, _)) {
-                                    if cfm == "AESV2" {
+                                    if cfm == "AESV2" || cfm == "AESV3" {
                                         is_aes_str = true
                                         str_encrypted = true
                                     } else if cfm == "V2" {
@@ -923,6 +1269,8 @@ priv fn scan_trailer_encrypt_info(data: [u8]) -> Option<EncryptInfo> {
         p: p_i64.to_i32(),
         o: o_bytes,
         u: u_bytes,
+        oe: oe_bytes,
+        ue: ue_bytes,
         id0,
         encrypt_metadata,
         is_aes_stm,
@@ -949,6 +1297,7 @@ priv fn push_hex_string(mut out: std.bytes.Bytes, bytes: [u8]) {
 
 /// Decrypt all strings inside a PDF object header/dictionary slice, emitting valid PDF syntax.
 priv fn decrypt_dict_or_body(
+    version: i64,
     slice: [u8],
     file_key: [u8],
     obj_num: u32,
@@ -988,7 +1337,7 @@ priv fn decrypt_dict_or_body(
         let _ = skip_len_val
         if b == '(' {
             if parse_literal_string_at(slice, i) is .Some((sbytes, next)) {
-                match decrypt_bytes(file_key, obj_num, gen_num, is_aes_str, sbytes.view_of()) {
+                match decrypt_bytes_v(version, file_key, obj_num, gen_num, is_aes_str, sbytes.view_of()) {
                     .Some(pt) => push_hex_string(mut out, pt.view_of()),
                     .None => out.push_bytes(slice[i..next]),
                 }
@@ -997,7 +1346,7 @@ priv fn decrypt_dict_or_body(
             }
         } else if b == '<' && (i + 1u64 >= n || slice[i + 1u64] != '<') {
             if parse_hex_string_at(slice, i) is .Some((hbytes, next)) {
-                match decrypt_bytes(file_key, obj_num, gen_num, is_aes_str, hbytes.view_of()) {
+                match decrypt_bytes_v(version, file_key, obj_num, gen_num, is_aes_str, hbytes.view_of()) {
                     .Some(pt) => push_hex_string(mut out, pt.view_of()),
                     .None => out.push_bytes(slice[i..next]),
                 }
@@ -1021,6 +1370,98 @@ priv fn dict_is_type(data: [u8], dstart: u64, dend: u64, tname: str) -> bool {
         }
     }
     false
+}
+
+/// Decrypt (already done by caller), decompress, and unpack a `/Type /ObjStm` stream
+/// into top-level `N 0 obj ... endobj` definitions in `out`.
+priv fn unpack_objstm_into(
+    data: [u8],
+    dstart: u64,
+    dend: u64,
+    sdec: [u8],
+    mut out: std.bytes.Bytes,
+    mut offsets: Map<u32, u64>,
+    mut gens: Map<u32, u16>,
+    mut max_obj: u32,
+) -> bool {
+    let n_objs = match dict_find_val_pos(data, dstart, dend, "N") {
+        .Some(np) => match parse_u64_at(data, np) { .Some((nv, _)) => nv, .None => return false },
+        .None => return false,
+    }
+    let first = match dict_find_val_pos(data, dstart, dend, "First") {
+        .Some(fp) => match parse_u64_at(data, fp) { .Some((fv, _)) => fv, .None => return false },
+        .None => return false,
+    }
+    if n_objs == 0u64 || n_objs > 100_000u64 {
+        return false
+    }
+
+    let filter_name: str = match dict_find_val_pos(data, dstart, dend, "Filter") {
+        .Some(fp) => match parse_name_at(data, fp) { .Some((fn_str, _)) => fn_str, .None => "" },
+        .None => "",
+    }
+    let max_out: u64 = 16_777_216u64
+    let raw_objs: Vec<u8> = if filter_name == "" {
+        if sdec.len() > max_out { return false }
+        sdec.to_vec()
+    } else if filter_name == "FlateDecode" || filter_name == "Fl" {
+        let opts = std.compress.deflate.Options { max_out, max_blocks: pdf.MAX_DEFLATE_BLOCKS, size_hint: 0u64 }
+        match try std.compress.deflate.inflate_zlib(sdec, opts) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+    } else if filter_name == "BrotliDecode" || filter_name == "Br" {
+        match try brotli.decompress(sdec, max_out) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+    } else {
+        return false
+    }
+
+    let rview = raw_objs.view_of()
+    if first > rview.len() {
+        return false
+    }
+    let obj_nums: Vec<u32> = Vec.with_capacity(n_objs)
+    let rel_offs: Vec<u64> = Vec.with_capacity(n_objs)
+    let hpos: u64 = 0u64
+    for _ in 0u64..n_objs {
+        let .Some((onum, p1)) = parse_u64_at(rview[0u64..first], hpos) else { return false }
+        let .Some((roff, p2)) = parse_u64_at(rview[0u64..first], p1) else { return false }
+        obj_nums.push(onum.to_u32())
+        rel_offs.push(roff)
+        hpos = p2
+    }
+
+    let unpacked_any = false
+    for idx in 0u64..n_objs {
+        let onum = obj_nums[idx]
+        if onum == 0u32 || onum >= 1_000_000u32 { continue }
+        let roff = rel_offs[idx]
+        if roff > rview.len() - first { continue }
+        let start = first + roff
+        let end = if idx + 1u64 < n_objs {
+            let next_roff = rel_offs[idx + 1u64]
+            if next_roff <= rview.len() - first && next_roff >= roff {
+                first + next_roff
+            } else {
+                rview.len()
+            }
+        } else {
+            rview.len()
+        }
+        if start > end || end > rview.len() { continue }
+        offsets.insert(onum, out.len())
+        gens.insert(onum, 0u16)
+        if onum > max_obj { max_obj = onum }
+        out.push_u64(onum.to_u64())
+        out.push_str(" 0 obj\n")
+        out.push_bytes(rview[start..end])
+        out.push_str("\nendobj\n")
+        unpacked_any = true
+    }
+    unpacked_any
 }
 
 /// Fast check whether a raw PDF appears to have a Standard Security Handler `/Encrypt` dict.
@@ -1093,6 +1534,36 @@ pub fn try_decrypt_pdf(data: [u8], password: Option<str>) -> Vec<u8> fails { aut
                                     if is_xref_stm {
                                         continue
                                     }
+                                    let is_objstm = match dend_opt {
+                                        .Some(de) => dict_is_type(data, dstart, de, "ObjStm"),
+                                        .None => false,
+                                    }
+                                    if is_objstm {
+                                        if dend_opt is .Some(de) {
+                                            let sp = skip_ws(data, de)
+                                            if sp + 6u64 <= bend && std.bytes.eq(data[sp..sp + 6u64], "stream") {
+                                                let sdata_start = sp + 6u64
+                                                if sdata_start < bend && data[sdata_start] == '\r' { sdata_start += 1u64 }
+                                                if sdata_start < bend && data[sdata_start] == '\n' { sdata_start += 1u64 }
+                                                if find_bytes(data[0u64..bend], "endstream", sdata_start) is .Some(es_pos) {
+                                                    let sdata_end = es_pos
+                                                    if sdata_end > sdata_start && data[sdata_end - 1u64] == '\n' { sdata_end -= 1u64 }
+                                                    if sdata_end > sdata_start && data[sdata_end - 1u64] == '\r' { sdata_end -= 1u64 }
+                                                    let sraw = data[sdata_start..sdata_end]
+                                                    let sdec = if !info.stm_encrypted {
+                                                        sraw.to_vec()
+                                                    } else {
+                                                        match decrypt_bytes_v(info.v, file_key.view_of(), obj_num, gen_num, info.is_aes_stm, sraw) {
+                                                            .Some(v) => v,
+                                                            .None => sraw.to_vec(),
+                                                        }
+                                                    }
+                                                    let _ = unpack_objstm_into(data, dstart, de, sdec.view_of(), mut out, mut offsets, mut gens, mut max_obj)
+                                                }
+                                            }
+                                        }
+                                        continue
+                                    }
                                     let is_meta_stm = match dend_opt {
                                         .Some(de) => dict_is_type(data, dstart, de, "Metadata"),
                                         .None => false,
@@ -1122,13 +1593,14 @@ pub fn try_decrypt_pdf(data: [u8], password: Option<str>) -> Vec<u8> fails { aut
                                                 let sdec = if exempt {
                                                     sraw.to_vec()
                                                 } else {
-                                                    match decrypt_bytes(file_key.view_of(), obj_num, gen_num, info.is_aes_stm, sraw) {
+                                                    match decrypt_bytes_v(info.v, file_key.view_of(), obj_num, gen_num, info.is_aes_stm, sraw) {
                                                         .Some(v) => v,
                                                         .None => sraw.to_vec(),
                                                     }
                                                 }
                                                 if info.str_encrypted {
                                                     decrypt_dict_or_body(
+                                                        info.v,
                                                         data[dstart..de],
                                                         file_key.view_of(),
                                                         obj_num,
@@ -1151,6 +1623,7 @@ pub fn try_decrypt_pdf(data: [u8], password: Option<str>) -> Vec<u8> fails { aut
                                     // Non-stream object
                                     if info.str_encrypted {
                                         decrypt_dict_or_body(
+                                            info.v,
                                             data[bstart..bend],
                                             file_key.view_of(),
                                             obj_num,
