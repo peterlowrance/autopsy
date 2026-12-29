@@ -502,7 +502,7 @@ pub fn extract_mobi(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fa
     } else {
         ""
     }
-    let final_content = autopsy.text.enforce_output_limit(content, max_out, mut warnings)
+    let final_content = autopsy.text.enforce_output_limit(move content, max_out, mut warnings)
     autopsy.text.single_page_output(move meta, move final_content, move images, move warnings)
 }
 

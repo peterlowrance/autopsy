@@ -28,13 +28,12 @@ pub fn ascii_lower_byte(b: u8) -> u8 {
 }
 
 pub fn ascii_lower(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        out.push_byte(ascii_lower_byte(s.byte(i)))
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        out.push_byte(ascii_lower_byte(b))
     }
-    try {
-        out.to_str()?
-    } catch {
+    std.bytes.Bytes.into_str(move out) catch {
         std.Malformed => s.clone(),
     }
 }
@@ -86,9 +85,7 @@ pub fn latin1_to_utf8(data: [u8]) -> str {
             push_unicode_scalar(mut out, b.to_u32())
         }
     }
-    try {
-        out.to_str()?
-    } catch {
+    std.bytes.Bytes.into_str(move out) catch {
         std.Malformed => "\u{FFFD}",
     }
 }
@@ -114,6 +111,10 @@ pub fn bytes_to_str_lossy(data: [u8]) -> str {
     }
 }
 
+pub fn bytes_into_str_lossy(move b: std.bytes.Bytes) -> str {
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
 pub fn decode_text_with_charset(data: [u8], declared: Option<str>, mut meta: autopsy.Metadata) -> str {
     let (text, cs_opt) = decode_to_utf8(data, declared)
     if cs_opt is .Some(cs) {
@@ -124,9 +125,9 @@ pub fn decode_text_with_charset(data: [u8], declared: Option<str>, mut meta: aut
     text
 }
 
-pub fn enforce_output_limit(s: str, max_bytes: u64, mut warnings: Vec<str>) -> str {
+pub fn enforce_output_limit(move s: str, max_bytes: u64, mut warnings: Vec<str>) -> str {
     if max_bytes == 0u64 || s.len() <= max_bytes {
-        return s.clone()
+        return s
     }
     let cut = s.floor_char_boundary(max_bytes)
     warnings.push("output truncated to max_output_bytes")
@@ -173,9 +174,7 @@ pub fn hex_digit_value(b: u8) -> i64 {
 
 pub fn slice_to_vec(data: [u8]) -> Vec<u8> {
     let out = Vec.with_capacity<u8>(data.len())
-    for i in 0..data.len() {
-        out.push(data[i])
-    }
+    out.push_bytes(data)
     out
 }
 

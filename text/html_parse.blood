@@ -1,61 +1,95 @@
 namespace autopsy.text
 
-struct HtmlAttr {
-    name: str
-    value: str
-}
-
-struct HtmlTag {
-    name: str
-    is_end: bool
-    is_self_close: bool
-    attrs: Vec<HtmlAttr>
-}
-
-fn find_attr(attrs: [HtmlAttr], target: str) -> Option<str> {
-    for a in attrs {
-        if a.name == target {
-            return .Some(a.value.clone())
+fn tag_eq(buf: [u8; 32], len: u64, pat: [u8]) -> bool {
+    if len != pat.len() {
+        return false
+    }
+    for i in 0..len {
+        if buf[i] != pat[i] {
+            return false
         }
     }
-    .None
+    true
 }
 
-fn is_skip_tag(name: str) -> bool {
-    name == "script" || name == "style" || name == "noscript" || name == "template"
+fn slice_eq_ci(s: [u8], pat_lower: [u8]) -> bool {
+    if s.len() != pat_lower.len() {
+        return false
+    }
+    for i in 0..s.len() {
+        if ascii_lower_byte(s[i]) != pat_lower[i] {
+            return false
+        }
+    }
+    true
 }
 
-fn is_boilerplate_tag(name: str) -> bool {
-    name == "nav" || name == "header" || name == "footer" || name == "aside"
-        || name == "form" || name == "menu" || name == "dialog"
+fn slice_contains_ci(hay: [u8], needle_lower: [u8]) -> bool {
+    let hn = hay.len()
+    let nn = needle_lower.len()
+    if nn == 0u64 || hn < nn {
+        return false
+    }
+    let first = needle_lower[0u64]
+    let limit = hn - nn
+    let i: u64 = 0u64
+    while i <= limit {
+        if ascii_lower_byte(hay[i]) == first {
+            let ok = true
+            let j: u64 = 1u64
+            while j < nn {
+                if ascii_lower_byte(hay[i + j]) != needle_lower[j] {
+                    ok = false
+                    break
+                }
+                j += 1u64
+            }
+            if ok {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
 }
 
-fn has_boilerplate_token(val: str) -> bool {
+fn is_skip_tag_buf(buf: [u8; 32], len: u64) -> bool {
+    if len == 5u64 {
+        return tag_eq(buf, len, "style")
+    }
+    if len == 6u64 {
+        return tag_eq(buf, len, "script")
+    }
+    if len == 8u64 {
+        return tag_eq(buf, len, "noscript") || tag_eq(buf, len, "template")
+    }
+    false
+}
+
+fn is_boilerplate_tag_buf(buf: [u8; 32], len: u64) -> bool {
+    if len == 3u64 {
+        return tag_eq(buf, len, "nav")
+    }
+    if len == 4u64 {
+        return tag_eq(buf, len, "form") || tag_eq(buf, len, "menu")
+    }
+    if len == 5u64 {
+        return tag_eq(buf, len, "aside")
+    }
+    if len == 6u64 {
+        return tag_eq(buf, len, "header") || tag_eq(buf, len, "footer") || tag_eq(buf, len, "dialog")
+    }
+    false
+}
+
+fn has_boilerplate_token_bytes(val: [u8]) -> bool {
     if val.is_empty() {
         return false
     }
-    let lv = ascii_lower(val)
-    lv.contains("sidebar") || lv.contains("cookie") || lv.contains("banner")
-        || lv.contains("nav") || lv.contains("footer") || lv.contains("breadcrumb")
-        || lv.contains("social-share") || lv.contains("comment") || lv.contains("advert")
-        || lv.contains("promo") || lv.contains("modal") || lv.contains("popup")
-}
-
-fn is_boilerplate_element(tag: HtmlTag) -> bool {
-    if is_boilerplate_tag(tag.name) {
-        return true
-    }
-    if find_attr(tag.attrs.view_of(), "class") is .Some(cls) {
-        if has_boilerplate_token(cls) {
-            return true
-        }
-    }
-    if find_attr(tag.attrs.view_of(), "id") is .Some(id) {
-        if has_boilerplate_token(id) {
-            return true
-        }
-    }
-    false
+    slice_contains_ci(val, "sidebar") || slice_contains_ci(val, "cookie") || slice_contains_ci(val, "banner")
+        || slice_contains_ci(val, "nav") || slice_contains_ci(val, "footer") || slice_contains_ci(val, "breadcrumb")
+        || slice_contains_ci(val, "social-share") || slice_contains_ci(val, "comment") || slice_contains_ci(val, "advert")
+        || slice_contains_ci(val, "promo") || slice_contains_ci(val, "modal") || slice_contains_ci(val, "popup")
 }
 
 fn is_name_char(b: u8) -> bool {
@@ -67,23 +101,46 @@ fn is_name_char(b: u8) -> bool {
         || b == 58u8
 }
 
-fn parse_html_tag(src: [u8], start: u64) -> (HtmlTag, u64) {
+/// Skip the remainder of an HTML tag starting at `start` (right after tag name),
+/// returning `(is_self_close, next_pos_after_gt)`. Zero heap allocations!
+fn skip_html_tag_rest(src: [u8], start: u64) -> (bool, u64) {
     let n = src.len()
-    let i = start + 1u64
-    let is_end = false
-    if i < n && src[i] == 47u8 {
-        is_end = true
-        i += 1u64
-    }
-    let name_buf = std.bytes.Bytes.new()
-    while i < n && is_name_char(src[i]) {
-        name_buf.push_byte(ascii_lower_byte(src[i]))
-        i += 1u64
-    }
-    let name = bytes_to_str_lossy(name_buf.view_of())
-    let attrs: Vec<HtmlAttr> = []
+    let i = start
     let is_self_close = false
+    while i < n {
+        let b = src[i]
+        if b == 62u8 {
+            return (is_self_close, i + 1u64)
+        }
+        if b == 34u8 || b == 39u8 {
+            let q = b
+            i += 1u64
+            while i < n && src[i] != q {
+                i += 1u64
+            }
+            if i < n {
+                i += 1u64
+            }
+            is_self_close = false
+            continue
+        }
+        if b == 47u8 {
+            is_self_close = true
+        } else if !is_space_byte(b) {
+            is_self_close = false
+        }
+        i += 1u64
+    }
+    (is_self_close, n)
+}
 
+/// Extract the value of a single named attribute (case-insensitive) while advancing
+/// to the end of the tag. Returns `(attr_val_opt, is_self_close, next_pos)`.
+fn scan_single_attr(src: [u8], start: u64, target_lower: [u8]) -> (Option<str>, bool, u64) {
+    let n = src.len()
+    let i = start
+    let is_self_close = false
+    let found: Option<str> = .None
     while i < n {
         while i < n && is_space_byte(src[i]) {
             i += 1u64
@@ -104,21 +161,19 @@ fn parse_html_tag(src: [u8], start: u64) -> (HtmlTag, u64) {
             }
             continue
         }
-        // Parse attribute name
-        let an_buf = std.bytes.Bytes.new()
+        let an_start = i
         while i < n && !is_space_byte(src[i]) && src[i] != 61u8 && src[i] != 62u8 && src[i] != 47u8 {
-            an_buf.push_byte(ascii_lower_byte(src[i]))
             i += 1u64
         }
-        if an_buf.len() == 0u64 {
+        let an_end = i
+        if an_end == an_start {
             i += 1u64
             continue
         }
-        let aname = bytes_to_str_lossy(an_buf.view_of())
+        let want = found.is_none() && slice_eq_ci(src[an_start..an_end], target_lower)
         while i < n && is_space_byte(src[i]) {
             i += 1u64
         }
-        let aval = ""
         if i < n && src[i] == 61u8 {
             i += 1u64
             while i < n && is_space_byte(src[i]) {
@@ -135,24 +190,186 @@ fn parse_html_tag(src: [u8], start: u64) -> (HtmlTag, u64) {
                 if i < n && src[i] == q {
                     i += 1u64
                 }
-                let av_str = bytes_to_str_lossy(av_slice)
-                aval = if has_byte(av_slice, 38u8) { html.decode_entities(av_str) } else { av_str }
+                if want {
+                    let av_str = bytes_to_str_lossy(av_slice)
+                    found = .Some(if has_byte(av_slice, 38u8) { html.decode_entities(av_str) } else { av_str })
+                }
             } else {
                 let av_start = i
                 while i < n && !is_space_byte(src[i]) && src[i] != 62u8 {
                     i += 1u64
                 }
                 let av_slice = src[av_start..i]
-                let av_str = bytes_to_str_lossy(av_slice)
-                aval = if has_byte(av_slice, 38u8) { html.decode_entities(av_str) } else { av_str }
+                if want {
+                    let av_str = bytes_to_str_lossy(av_slice)
+                    found = .Some(if has_byte(av_slice, 38u8) { html.decode_entities(av_str) } else { av_str })
+                }
             }
-        }
-        if attrs.len() < 64u64 {
-            attrs.push(HtmlAttr { name: aname, value: aval })
+        } else if want {
+            found = .Some("")
         }
     }
+    (found, is_self_close, i)
+}
 
-    (HtmlTag { name: name, is_end: is_end, is_self_close: is_self_close, attrs: attrs }, i)
+/// Scan `<meta ...>` attributes (`name`, `property`, `content`) without allocating a Vec.
+fn scan_meta_attrs(src: [u8], start: u64) -> (Option<str>, Option<str>, Option<str>, u64) {
+    let n = src.len()
+    let i = start
+    let name_opt: Option<str> = .None
+    let prop_opt: Option<str> = .None
+    let content_opt: Option<str> = .None
+    while i < n {
+        while i < n && is_space_byte(src[i]) {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        if src[i] == 62u8 {
+            i += 1u64
+            break
+        }
+        if src[i] == 47u8 {
+            i += 1u64
+            if i < n && src[i] == 62u8 {
+                i += 1u64
+                break
+            }
+            continue
+        }
+        let an_start = i
+        while i < n && !is_space_byte(src[i]) && src[i] != 61u8 && src[i] != 62u8 && src[i] != 47u8 {
+            i += 1u64
+        }
+        let an_end = i
+        if an_end == an_start {
+            i += 1u64
+            continue
+        }
+        let an = src[an_start..an_end]
+        let slot: u8 = if name_opt.is_none() && slice_eq_ci(an, "name") {
+            1u8
+        } else if prop_opt.is_none() && slice_eq_ci(an, "property") {
+            2u8
+        } else if content_opt.is_none() && slice_eq_ci(an, "content") {
+            3u8
+        } else {
+            0u8
+        }
+        while i < n && is_space_byte(src[i]) {
+            i += 1u64
+        }
+        if i < n && src[i] == 61u8 {
+            i += 1u64
+            while i < n && is_space_byte(src[i]) {
+                i += 1u64
+            }
+            let av_slice: [u8] = if i < n && (src[i] == 34u8 || src[i] == 39u8) {
+                let q = src[i]
+                i += 1u64
+                let av_start = i
+                while i < n && src[i] != q {
+                    i += 1u64
+                }
+                let sl = src[av_start..i]
+                if i < n && src[i] == q {
+                    i += 1u64
+                }
+                sl
+            } else {
+                let av_start = i
+                while i < n && !is_space_byte(src[i]) && src[i] != 62u8 {
+                    i += 1u64
+                }
+                src[av_start..i]
+            }
+            if slot != 0u8 {
+                let av_str = bytes_to_str_lossy(av_slice)
+                let decoded = if has_byte(av_slice, 38u8) { html.decode_entities(av_str) } else { av_str }
+                if slot == 1u8 {
+                    name_opt = .Some(decoded)
+                } else if slot == 2u8 {
+                    prop_opt = .Some(decoded)
+                } else {
+                    content_opt = .Some(decoded)
+                }
+            }
+        }
+    }
+    (name_opt, prop_opt, content_opt, i)
+}
+
+/// Scan tag attributes for readability boilerplate detection (`class`/`id`), zero allocations!
+fn scan_readability_attrs(src: [u8], start: u64) -> (bool, bool, u64) {
+    let n = src.len()
+    let i = start
+    let is_self_close = false
+    let is_bp = false
+    while i < n {
+        while i < n && is_space_byte(src[i]) {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        if src[i] == 62u8 {
+            i += 1u64
+            break
+        }
+        if src[i] == 47u8 {
+            is_self_close = true
+            i += 1u64
+            if i < n && src[i] == 62u8 {
+                i += 1u64
+                break
+            }
+            continue
+        }
+        let an_start = i
+        while i < n && !is_space_byte(src[i]) && src[i] != 61u8 && src[i] != 62u8 && src[i] != 47u8 {
+            i += 1u64
+        }
+        let an_end = i
+        if an_end == an_start {
+            i += 1u64
+            continue
+        }
+        let an = src[an_start..an_end]
+        let check = !is_bp && (slice_eq_ci(an, "class") || slice_eq_ci(an, "id"))
+        while i < n && is_space_byte(src[i]) {
+            i += 1u64
+        }
+        if i < n && src[i] == 61u8 {
+            i += 1u64
+            while i < n && is_space_byte(src[i]) {
+                i += 1u64
+            }
+            let av_slice: [u8] = if i < n && (src[i] == 34u8 || src[i] == 39u8) {
+                let q = src[i]
+                i += 1u64
+                let av_start = i
+                while i < n && src[i] != q {
+                    i += 1u64
+                }
+                let sl = src[av_start..i]
+                if i < n && src[i] == q {
+                    i += 1u64
+                }
+                sl
+            } else {
+                let av_start = i
+                while i < n && !is_space_byte(src[i]) && src[i] != 62u8 {
+                    i += 1u64
+                }
+                src[av_start..i]
+            }
+            if check && has_boilerplate_token_bytes(av_slice) {
+                is_bp = true
+            }
+        }
+    }
+    (is_bp, is_self_close, i)
 }
 
 fn match_bytes_at(src: [u8], pos: u64, pat: [u8]) -> bool {
@@ -301,20 +518,18 @@ pub fn extract_html(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
     let warnings: Vec<str> = []
     let meta = autopsy.Metadata.empty()
     let declared_cs = sniff_html_charset(data)
-    let (decoded_html, detected_cs) = decode_to_utf8(data, declared_cs)
-    let decoded_buf: Vec<u8> = match detected_cs {
-        .Some(cs) => {
-            if cs != "utf-8" {
-                meta.add_extra("charset", cs)
-                std.bytes.of_str(decoded_html)
-            } else {
-                []
-            }
-        },
+    let (legacy_opt, detected_cs) = decode_to_utf8_if_legacy(data, declared_cs)
+    if detected_cs is .Some(cs) {
+        if cs != "utf-8" {
+            meta.add_extra("charset", cs)
+        }
+    }
+    let legacy_buf: Vec<u8> = match legacy_opt {
+        .Some(v) => v,
         .None => [],
     }
-    let src = if !decoded_buf.is_empty() {
-        decoded_buf.view_of()
+    let src = if !legacy_buf.is_empty() {
+        legacy_buf.view_of()
     } else {
         strip_utf8_bom(data)
     }
@@ -326,7 +541,8 @@ pub fn extract_html(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
     let title_buf = std.bytes.Bytes.new()
 
     let i: u64 = 0u64
-    let skip_tag = ""
+    let skip_tag_buf: [u8; 32] = [0u8; 32]
+    let skip_tag_len: u64 = 0u64
     let in_title = false
     let in_pre = false
     let in_code = false
@@ -342,40 +558,37 @@ pub fn extract_html(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
     let list_depth: u64 = 0u64
     let in_blockquote = false
     let readability = opts.readability
-    let bp_skip_tag = ""
+    let bp_skip_buf: [u8; 32] = [0u8; 32]
+    let bp_skip_len: u64 = 0u64
     let bp_skip_depth: u64 = 0u64
     let main_depth: u64 = 0u64
     let main_start: u64 = 0u64
     let main_buf = std.bytes.Bytes.new()
-
-    let comment_start = std.bytes.of_str("<!--")
-    let comment_end = std.bytes.of_str("-->")
-    let cdata_start = std.bytes.of_str("<![CDATA[")
-    let cdata_end = std.bytes.of_str("]]>")
+    let tag_buf: [u8; 32] = [0u8; 32]
 
     while i < n {
-        if max_bytes > 0u64 && out.len() > max_bytes && skip_tag.is_empty() && !in_title {
+        if max_bytes > 0u64 && out.len() > max_bytes && skip_tag_len == 0u64 && !in_title {
             break
         }
         if src[i] == 60u8 {
             // Comment <!-- ... -->
-            if match_bytes_at(src, i, comment_start.view_of()) {
-                match find_bytes_from(src, i + 4u64, comment_end.view_of()) {
+            if match_bytes_at(src, i, "<!--") {
+                match find_bytes_from(src, i + 4u64, "-->") {
                     .Some(end_pos) => { i = end_pos + 3u64 },
                     .None => { i = n },
                 }
                 continue
             }
             // CDATA <![CDATA[ ... ]]>
-            if match_bytes_at(src, i, cdata_start.view_of()) {
-                match find_bytes_from(src, i + 9u64, cdata_end.view_of()) {
+            if match_bytes_at(src, i, "<![CDATA[") {
+                match find_bytes_from(src, i + 9u64, "]]>") {
                     .Some(end_pos) => {
-                        if skip_tag.is_empty() && !in_title {
-                            let cdata = bytes_to_str_lossy(src[i + 9u64..end_pos])
+                        if skip_tag_len == 0u64 && !in_title {
+                            let cdata = src[i + 9u64..end_pos]
                             if in_cell {
-                                cell_buf.push_str(cdata)
+                                cell_buf.push_bytes(cdata)
                             } else {
-                                out.push_str(cdata)
+                                out.push_bytes(cdata)
                             }
                         }
                         i = end_pos + 3u64
@@ -394,48 +607,95 @@ pub fn extract_html(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
                 continue
             }
 
-            let (tag, next_i) = parse_html_tag(src, i)
-            i = next_i
-            if tag.name.is_empty() {
+            // Parse tag name directly into stack buffer (zero heap allocations!)
+            let ti = i + 1u64
+            let is_end = false
+            if ti < n && src[ti] == 47u8 {
+                is_end = true
+                ti += 1u64
+            }
+            let tag_len: u64 = 0u64
+            while ti < n && is_name_char(src[ti]) {
+                if tag_len < 32u64 {
+                    tag_buf[tag_len] = ascii_lower_byte(src[ti])
+                }
+                tag_len += 1u64
+                ti += 1u64
+            }
+            let attr_start = ti
+
+            if tag_len == 0u64 || tag_len > 32u64 {
+                let (_, next_i) = skip_html_tag_rest(src, attr_start)
+                i = next_i
                 continue
             }
 
-            // If inside a skipped tag (<script>, <style>, <noscript>, <template>)
-            if !skip_tag.is_empty() {
-                if tag.is_end && tag.name == skip_tag {
-                    skip_tag = ""
+            // Inside <script>, <style>, <noscript>, <template>
+            if skip_tag_len > 0u64 {
+                let (_, next_i) = skip_html_tag_rest(src, attr_start)
+                i = next_i
+                if is_end && tag_len == skip_tag_len {
+                    let eq = for k in 0..tag_len {
+                        if tag_buf[k] != skip_tag_buf[k] {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    if eq {
+                        skip_tag_len = 0u64
+                    }
                 }
                 continue
             }
 
-            if !tag.is_end && is_skip_tag(tag.name) {
-                if !tag.is_self_close {
-                    skip_tag = tag.name.clone()
+            if !is_end && is_skip_tag_buf(tag_buf, tag_len) {
+                let (is_self_close, next_i) = skip_html_tag_rest(src, attr_start)
+                i = next_i
+                if !is_self_close {
+                    for k in 0..tag_len {
+                        skip_tag_buf[k] = tag_buf[k]
+                    }
+                    skip_tag_len = tag_len
                 }
                 continue
             }
 
+            // Readability boilerplate / main-content tracking
             if readability {
-                if !bp_skip_tag.is_empty() {
-                    if tag.name == bp_skip_tag && !tag.is_self_close {
-                        if tag.is_end {
-                            bp_skip_depth -= 1u64
-                            if bp_skip_depth == 0u64 {
-                                bp_skip_tag = ""
+                if bp_skip_len > 0u64 {
+                    let (is_self_close, next_i) = skip_html_tag_rest(src, attr_start)
+                    i = next_i
+                    if !is_self_close && tag_len == bp_skip_len {
+                        let eq = for k in 0..tag_len {
+                            if tag_buf[k] != bp_skip_buf[k] {
+                                break false
                             }
                         } else {
-                            bp_skip_depth += 1u64
+                            true
+                        }
+                        if eq {
+                            if is_end {
+                                bp_skip_depth -= 1u64
+                                if bp_skip_depth == 0u64 {
+                                    bp_skip_len = 0u64
+                                }
+                            } else {
+                                bp_skip_depth += 1u64
+                            }
                         }
                     }
                     continue
                 }
-                if tag.name == "article" || tag.name == "main" {
-                    if !tag.is_end && !tag.is_self_close {
+                if tag_eq(tag_buf, tag_len, "article") || tag_eq(tag_buf, tag_len, "main") {
+                    let (is_self_close, next_i) = skip_html_tag_rest(src, attr_start)
+                    i = next_i
+                    if !is_end && !is_self_close {
                         if main_depth == 0u64 {
                             main_start = out.len()
                         }
                         main_depth += 1u64
-                    } else if tag.is_end && main_depth > 0u64 {
+                    } else if is_end && main_depth > 0u64 {
                         main_depth -= 1u64
                         if main_depth == 0u64 && out.len() > main_start {
                             let seg = out.view_of()[main_start..out.len()]
@@ -443,26 +703,53 @@ pub fn extract_html(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
                             main_buf.push_str("\n\n")
                         }
                     }
-                } else if !tag.is_end && !tag.is_self_close && main_depth == 0u64 && is_boilerplate_element(tag) {
-                    bp_skip_tag = tag.name.clone()
-                    bp_skip_depth = 1u64
+                    append_newline(mut out, 2u64)
                     continue
+                }
+                if !is_end && main_depth == 0u64 {
+                    if is_boilerplate_tag_buf(tag_buf, tag_len) {
+                        let (is_self_close, next_i) = skip_html_tag_rest(src, attr_start)
+                        i = next_i
+                        if !is_self_close {
+                            for k in 0..tag_len {
+                                bp_skip_buf[k] = tag_buf[k]
+                            }
+                            bp_skip_len = tag_len
+                            bp_skip_depth = 1u64
+                        }
+                        continue
+                    }
+                    // Check class/id boilerplate only for elements that can be skipped
+                    let (is_bp, is_self_close, bp_next_i) = scan_readability_attrs(src, attr_start)
+                    if !is_self_close && is_bp {
+                        i = bp_next_i
+                        for k in 0..tag_len {
+                            bp_skip_buf[k] = tag_buf[k]
+                        }
+                        bp_skip_len = tag_len
+                        bp_skip_depth = 1u64
+                        continue
+                    }
                 }
             }
 
-            // Metadata tags
-            if tag.name == "html" && !tag.is_end {
-                if find_attr(tag.attrs.view_of(), "lang") is .Some(lang) {
+            // Metadata & attribute-bearing tags (only these parse attributes!)
+            if !is_end && tag_len == 4u64 && tag_eq(tag_buf, tag_len, "html") {
+                let (lang_opt, _, next_i) = scan_single_attr(src, attr_start, "lang")
+                i = next_i
+                if lang_opt is .Some(lang) {
                     if !lang.is_empty() {
                         meta.language = .Some(lang)
                     }
                 }
                 continue
             }
-            if tag.name == "title" {
-                if !tag.is_end && !tag.is_self_close {
+            if tag_len == 5u64 && tag_eq(tag_buf, tag_len, "title") {
+                let (is_self_close, next_i) = skip_html_tag_rest(src, attr_start)
+                i = next_i
+                if !is_end && !is_self_close {
                     in_title = true
-                } else if tag.is_end {
+                } else if is_end {
                     in_title = false
                     let t = html.decode_entities(bytes_to_str_lossy(title_buf.view_of())).trim()
                     if !t.is_empty() {
@@ -472,12 +759,13 @@ pub fn extract_html(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
                 }
                 continue
             }
-            if tag.name == "meta" && !tag.is_end {
-                let content_opt = find_attr(tag.attrs.view_of(), "content")
+            if !is_end && tag_len == 4u64 && tag_eq(tag_buf, tag_len, "meta") {
+                let (name_opt, prop_opt, content_opt, next_i) = scan_meta_attrs(src, attr_start)
+                i = next_i
                 if content_opt is .Some(mval) {
                     let mv = mval.trim()
                     if !mv.is_empty() {
-                        if find_attr(tag.attrs.view_of(), "name") is .Some(mname) {
+                        if name_opt is .Some(mname) {
                             let mn = ascii_lower(mname)
                             if mn == "author" && meta.author.is_none() {
                                 meta.author = .Some(mv)
@@ -488,7 +776,7 @@ pub fn extract_html(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
                             } else if mn == "generator" {
                                 meta.creator = .Some(mv)
                             }
-                        } else if find_attr(tag.attrs.view_of(), "property") is .Some(prop) {
+                        } else if prop_opt is .Some(prop) {
                             let p = ascii_lower(prop)
                             if p == "og:title" {
                                 meta.add_extra("og:title", mv)
@@ -503,76 +791,128 @@ pub fn extract_html(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
                 }
                 continue
             }
+            if tag_len == 1u64 && tag_buf[0] == 'a' {
+                if !is_end {
+                    let (href_opt, _, next_i) = scan_single_attr(src, attr_start, "href")
+                    i = next_i
+                    if href_opt is .Some(href) {
+                        let h = href.trim()
+                        let hb: [u8] = h
+                        if !h.is_empty() && h != "#" && !(hb.len() >= 11u64 && slice_eq_ci(hb[0..11u64], "javascript:")) {
+                            in_a = true
+                            a_href = h
+                            if !in_cell {
+                                out.push_byte(91u8)
+                                a_text_start = out.len()
+                            }
+                        }
+                    }
+                } else {
+                    let (_, next_i) = skip_html_tag_rest(src, attr_start)
+                    i = next_i
+                    if in_a {
+                        in_a = false
+                        if !in_cell {
+                            if out.len() > a_text_start {
+                                out.push_str("](")
+                                out.push_str(a_href)
+                                out.push_byte(41u8)
+                            }
+                        }
+                        a_href = ""
+                    }
+                }
+                continue
+            }
+            if !is_end && tag_len == 3u64 && tag_eq(tag_buf, tag_len, "img") {
+                let (alt_opt, _, next_i) = scan_single_attr(src, attr_start, "alt")
+                i = next_i
+                if alt_opt is .Some(alt) {
+                    let a = alt.trim()
+                    if !a.is_empty() {
+                        if in_cell {
+                            cell_buf.push_str(a)
+                        } else {
+                            out.push_str("[$a]")
+                        }
+                    }
+                }
+                continue
+            }
 
-            // Structure -> Markdown
-            match tag.name {
-                "h1" => {
-                    if !tag.is_end {
-                        append_newline(mut out, 2u64)
-                        out.push_str("# ")
-                    } else {
-                        append_newline(mut out, 2u64)
-                    }
-                },
-                "h2" => {
-                    if !tag.is_end {
-                        append_newline(mut out, 2u64)
-                        out.push_str("## ")
-                    } else {
-                        append_newline(mut out, 2u64)
-                    }
-                },
-                "h3" => {
-                    if !tag.is_end {
-                        append_newline(mut out, 2u64)
-                        out.push_str("### ")
-                    } else {
-                        append_newline(mut out, 2u64)
-                    }
-                },
-                "h4" => {
-                    if !tag.is_end {
-                        append_newline(mut out, 2u64)
-                        out.push_str("#### ")
-                    } else {
-                        append_newline(mut out, 2u64)
-                    }
-                },
-                "h5" => {
-                    if !tag.is_end {
-                        append_newline(mut out, 2u64)
-                        out.push_str("##### ")
-                    } else {
-                        append_newline(mut out, 2u64)
-                    }
-                },
-                "h6" => {
-                    if !tag.is_end {
-                        append_newline(mut out, 2u64)
-                        out.push_str("###### ")
-                    } else {
-                        append_newline(mut out, 2u64)
-                    }
-                },
-                "p" | "section" | "article" | "header" | "footer" | "main" => {
+            // All remaining tags need NO attributes — fast zero-alloc skip!
+            let (_, next_i) = skip_html_tag_rest(src, attr_start)
+            i = next_i
+
+            // Structure -> Markdown (fast dispatch by tag_len & first byte)
+            let c0 = tag_buf[0]
+            if tag_len == 1u64 {
+                if c0 == 'p' {
                     append_newline(mut out, 2u64)
-                },
-                "div" => {
-                    append_newline(mut out, 1u64)
-                },
-                "br" => {
+                }
+            } else if tag_len == 2u64 {
+                if c0 == 'h' {
+                    let c1 = tag_buf[1]
+                    if c1 >= '1' && c1 <= '6' {
+                        if !is_end {
+                            append_newline(mut out, 2u64)
+                            if c1 == '1' { out.push_str("# ") }
+                            else if c1 == '2' { out.push_str("## ") }
+                            else if c1 == '3' { out.push_str("### ") }
+                            else if c1 == '4' { out.push_str("#### ") }
+                            else if c1 == '5' { out.push_str("##### ") }
+                            else { out.push_str("###### ") }
+                        } else {
+                            append_newline(mut out, 2u64)
+                        }
+                    } else if c1 == 'r' {
+                        append_newline(mut out, 2u64)
+                        out.push_str("---\n")
+                    }
+                } else if c0 == 't' {
+                    let c1 = tag_buf[1]
+                    if c1 == 'r' {
+                        if !is_end {
+                            table_row.clear()
+                            row_is_header = false
+                        } else if in_table {
+                            if in_cell {
+                                table_row.push(bytes_to_str_lossy(cell_buf.view_of()))
+                                cell_buf.clear()
+                                in_cell = false
+                            }
+                            let emit_sep = row_is_header && !header_emitted
+                            flush_table_row(mut out, mut table_row, emit_sep)
+                            if emit_sep {
+                                header_emitted = true
+                            }
+                        }
+                    } else if c1 == 'd' || c1 == 'h' {
+                        if !is_end {
+                            in_cell = true
+                            cell_buf.clear()
+                            if c1 == 'h' {
+                                row_is_header = true
+                            }
+                        } else if in_cell {
+                            table_row.push(bytes_to_str_lossy(cell_buf.view_of()))
+                            cell_buf.clear()
+                            in_cell = false
+                        }
+                    }
+                } else if c0 == 'b' && tag_buf[1] == 'r' {
                     if in_cell {
                         cell_buf.push_byte(32u8)
                     } else {
                         out.push_byte(10u8)
                     }
-                },
-                "hr" => {
-                    append_newline(mut out, 2u64)
-                    out.push_str("---\n")
-                },
-                "ul" | "ol" => {
-                    if !tag.is_end {
+                } else if c0 == 'l' && tag_buf[1] == 'i' {
+                    if !is_end {
+                        append_newline(mut out, 1u64)
+                        out.push_str("- ")
+                    }
+                } else if (c0 == 'u' || c0 == 'o') && tag_buf[1] == 'l' {
+                    if !is_end {
                         list_depth += 1u64
                         append_newline(mut out, 1u64)
                     } else if list_depth > 0u64 {
@@ -581,25 +921,12 @@ pub fn extract_html(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
                             append_newline(mut out, 2u64)
                         }
                     }
-                },
-                "li" => {
-                    if !tag.is_end {
-                        append_newline(mut out, 1u64)
-                        out.push_str("- ")
-                    }
-                },
-                "blockquote" => {
-                    if !tag.is_end {
-                        in_blockquote = true
-                        append_newline(mut out, 2u64)
-                        out.push_str("> ")
-                    } else {
-                        in_blockquote = false
-                        append_newline(mut out, 2u64)
-                    }
-                },
-                "pre" => {
-                    if !tag.is_end {
+                }
+            } else if tag_len == 3u64 {
+                if tag_eq(tag_buf, tag_len, "div") {
+                    append_newline(mut out, 1u64)
+                } else if tag_eq(tag_buf, tag_len, "pre") {
+                    if !is_end {
                         in_pre = true
                         append_newline(mut out, 2u64)
                         out.push_str("```\n")
@@ -608,10 +935,11 @@ pub fn extract_html(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
                         append_newline(mut out, 1u64)
                         out.push_str("```\n\n")
                     }
-                },
-                "code" => {
+                }
+            } else if tag_len == 4u64 {
+                if tag_eq(tag_buf, tag_len, "code") {
                     if !in_pre {
-                        if !tag.is_end {
+                        if !is_end {
                             in_code = true
                             out.push_byte(96u8)
                         } else if in_code {
@@ -619,105 +947,43 @@ pub fn extract_html(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
                             out.push_byte(96u8)
                         }
                     }
-                },
-                "table" => {
-                    if !tag.is_end {
-                        in_table = true
-                        header_emitted = false
-                        append_newline(mut out, 2u64)
-                    } else {
-                        if in_cell {
-                            table_row.push(bytes_to_str_lossy(cell_buf.view_of()))
-                            cell_buf.clear()
-                            in_cell = false
-                        }
-                        if !table_row.is_empty() {
-                            flush_table_row(mut out, mut table_row, row_is_header && !header_emitted)
-                        }
-                        in_table = false
-                        append_newline(mut out, 2u64)
-                    }
-                },
-                "tr" => {
-                    if !tag.is_end {
-                        table_row.clear()
-                        row_is_header = false
-                    } else if in_table {
-                        if in_cell {
-                            table_row.push(bytes_to_str_lossy(cell_buf.view_of()))
-                            cell_buf.clear()
-                            in_cell = false
-                        }
-                        let emit_sep = row_is_header && !header_emitted
-                        flush_table_row(mut out, mut table_row, emit_sep)
-                        if emit_sep {
-                            header_emitted = true
-                        }
-                    }
-                },
-                "th" | "td" => {
-                    if !tag.is_end {
-                        in_cell = true
-                        cell_buf.clear()
-                        if tag.name == "th" {
-                            row_is_header = true
-                        }
-                    } else if in_cell {
+                } else if tag_eq(tag_buf, tag_len, "main") {
+                    append_newline(mut out, 2u64)
+                }
+            } else if tag_len == 5u64 && tag_eq(tag_buf, tag_len, "table") {
+                if !is_end {
+                    in_table = true
+                    header_emitted = false
+                    append_newline(mut out, 2u64)
+                } else {
+                    if in_cell {
                         table_row.push(bytes_to_str_lossy(cell_buf.view_of()))
                         cell_buf.clear()
                         in_cell = false
                     }
-                },
-                "a" => {
-                    if !tag.is_end {
-                        if find_attr(tag.attrs.view_of(), "href") is .Some(href) {
-                            let h = href.trim()
-                            if !h.is_empty() && h != "#" && !ascii_lower(h).starts_with("javascript:") {
-                                in_a = true
-                                a_href = h
-                                if !in_cell {
-                                    out.push_byte(91u8)
-                                    a_text_start = out.len()
-                                }
-                            }
-                        }
-                    } else if in_a {
-                        in_a = false
-                        if !in_cell {
-                            if out.len() > a_text_start {
-                                out.push_str("](")
-                                out.push_str(a_href)
-                                out.push_byte(41u8)
-                            } else {
-                                // Empty link text: drop opening '['
-                                let v = out.view_of()
-                                if v.len() > 0u64 && v[v.len() - 1u64] == 91u8 {
-                                    let _ = out
-                                }
-                            }
-                        }
-                        a_href = ""
+                    if !table_row.is_empty() {
+                        flush_table_row(mut out, mut table_row, row_is_header && !header_emitted)
                     }
-                },
-                "img" => {
-                    if !tag.is_end {
-                        if find_attr(tag.attrs.view_of(), "alt") is .Some(alt) {
-                            let a = alt.trim()
-                            if !a.is_empty() {
-                                if in_cell {
-                                    cell_buf.push_str(a)
-                                } else {
-                                    out.push_str("[$a]")
-                                }
-                            }
-                        }
-                    }
-                },
-                _ => {
-                    if in_blockquote && tag.is_end {
-                        ()
-                    }
-                },
+                    in_table = false
+                    append_newline(mut out, 2u64)
+                }
+            } else if tag_len == 6u64 {
+                if tag_eq(tag_buf, tag_len, "header") || tag_eq(tag_buf, tag_len, "footer") {
+                    append_newline(mut out, 2u64)
+                }
+            } else if tag_len == 7u64 {
+                if tag_eq(tag_buf, tag_len, "section") || tag_eq(tag_buf, tag_len, "article") {
+                    append_newline(mut out, 2u64)
+                }
+            } else if tag_len == 10u64 && tag_eq(tag_buf, tag_len, "blockquote") {
+                if !is_end {
+                    in_blockquote = true
+                    append_newline(mut out, 2u64)
+                    out.push_str("> ")
+                } else {
+                    in_blockquote = false
+                    append_newline(mut out, 2u64)
+                }
             }
         } else {
             // Text run up to next '<'
@@ -725,38 +991,37 @@ pub fn extract_html(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
             while i < n && src[i] != 60u8 {
                 i += 1u64
             }
-            if !skip_tag.is_empty() || !bp_skip_tag.is_empty() {
+            if skip_tag_len > 0u64 || bp_skip_len > 0u64 {
                 continue
             }
             if in_title {
                 title_buf.push_bytes(src[start..i])
             } else if in_cell {
                 let raw_cell = src[start..i]
-                let chunk = bytes_to_str_lossy(raw_cell)
-                let decoded = if has_byte(raw_cell, 38u8) { html.decode_entities(chunk) } else { chunk }
-                let cleaned = decoded.replace("\r\n", " ").replace("\n", " ").replace("|", "\\|")
-                cell_buf.push_str(cleaned)
+                if has_byte(raw_cell, 38u8) {
+                    let decoded = html.decode_entities(bytes_to_str_lossy(raw_cell))
+                    let db: [u8] = decoded
+                    push_escaped_csv_cell(mut cell_buf, db)
+                } else {
+                    push_escaped_csv_cell(mut cell_buf, raw_cell)
+                }
             } else {
                 push_collapsed_text_bytes(mut out, src[start..i], in_pre, max_bytes)
             }
         }
     }
 
+    let _ = in_blockquote
     let chosen = if readability && main_buf.len() >= 80u64 {
-        let mt = try {
-            main_buf.to_str()?
-        } catch {
-            std.Malformed => bytes_to_str_lossy(main_buf.view_of()),
-        }
-        let mt_trimmed = mt.trim()
-        if mt_trimmed.len() >= 80u64 {
-            mt_trimmed
+        let mt = std.bytes.Bytes.into_str_lossy(move main_buf).trim()
+        if mt.len() >= 80u64 {
+            mt
         } else {
-            (try { out.to_str()? } catch { std.Malformed => bytes_to_str_lossy(out.view_of()) }).trim()
+            std.bytes.Bytes.into_str_lossy(move out).trim()
         }
     } else {
-        (try { out.to_str()? } catch { std.Malformed => bytes_to_str_lossy(out.view_of()) }).trim()
+        std.bytes.Bytes.into_str_lossy(move out).trim()
     }
-    let final_text = enforce_output_limit(chosen, max_bytes, mut warnings)
+    let final_text = enforce_output_limit(move chosen, max_bytes, mut warnings)
     single_page_output(move meta, move final_text, [], move warnings)
 }

@@ -121,10 +121,8 @@ fn push_fffd(mut out: std.bytes.Bytes) {
     out.push_byte(189u8)
 }
 
-fn finish_utf8(out: std.bytes.Bytes) -> str {
-    try {
-        out.to_str()?
-    } catch {
+fn finish_utf8(move out: std.bytes.Bytes) -> str {
+    std.bytes.Bytes.into_str(move out) catch {
         std.Malformed => "\u{FFFD}",
     }
 }
@@ -166,7 +164,7 @@ fn decode_utf16_to_utf8(data: [u8], little_endian: bool) -> str {
     if i < n {
         push_fffd(mut out)
     }
-    finish_utf8(out)
+    finish_utf8(move out)
 }
 
 fn decode_single_byte(data: [u8], table: [u16; 128]) -> str {
@@ -180,7 +178,7 @@ fn decode_single_byte(data: [u8], table: [u16; 128]) -> str {
             push_unicode_scalar(mut out, cp)
         }
     }
-    finish_utf8(out)
+    finish_utf8(move out)
 }
 
 fn cp932_ext_row_index(b1: u8) -> i64 {
@@ -276,7 +274,7 @@ fn decode_shift_jis(data: [u8]) -> str {
             i += 1u64
         }
     }
-    finish_utf8(out)
+    finish_utf8(move out)
 }
 
 fn decode_euc_jp(data: [u8]) -> str {
@@ -320,7 +318,7 @@ fn decode_euc_jp(data: [u8]) -> str {
             i += 1u64
         }
     }
-    finish_utf8(out)
+    finish_utf8(move out)
 }
 
 fn gbk_lookup(b1: u8, b2: u8) -> u32 {
@@ -366,7 +364,7 @@ fn decode_gbk(data: [u8]) -> str {
             i += 1u64
         }
     }
-    finish_utf8(out)
+    finish_utf8(move out)
 }
 
 fn big5_lookup(b1: u8, b2: u8) -> u32 {
@@ -412,7 +410,7 @@ fn decode_big5(data: [u8]) -> str {
             i += 1u64
         }
     }
-    finish_utf8(out)
+    finish_utf8(move out)
 }
 
 fn decode_euc_kr(data: [u8]) -> str {
@@ -444,7 +442,7 @@ fn decode_euc_kr(data: [u8]) -> str {
             i += 1u64
         }
     }
-    finish_utf8(out)
+    finish_utf8(move out)
 }
 
 fn decode_with_charset(data: [u8], name: str) -> str {
@@ -867,18 +865,7 @@ pub fn decode_to_utf8(data: [u8], declared_charset: Option<str>) -> (str, Option
     // 1. BOM checks (zero-table fast path)
     if data.len() >= 3u64 && data[0] == 239u8 && data[1] == 187u8 && data[2] == 191u8 {
         let body = data[3..data.len()]
-        let ok = try {
-            std.bytes.validate_utf8(body)?
-            true
-        } catch {
-            std.Malformed => false,
-        }
-        if ok {
-            let s = try {
-                std.text.from_utf8_slice(body)?
-            } catch {
-                std.Malformed => latin1_to_utf8(body),
-            }
+        if (try std.text.from_utf8_slice(body)) is .Ok(s) {
             return (s, .None)
         }
     }
@@ -901,7 +888,7 @@ pub fn decode_to_utf8(data: [u8], declared_charset: Option<str>) -> (str, Option
         }
     }
 
-    // 2b. BOM-less UTF-16 check (0x00 is valid UTF-8, so check before validate_utf8)
+    // 2b. BOM-less UTF-16 check (0x00 is valid UTF-8, so check before from_utf8_slice)
     if data.len() >= 4u64 && (data[0] == 0u8 || data[1] == 0u8 || data[2] == 0u8 || data[3] == 0u8) {
         let sl = if data.len() > 1024u64 { 1024u64 } else { data.len() }
         if detect_utf16_bomless(data[0..sl]) is .Some(u16_name) {
@@ -909,19 +896,8 @@ pub fn decode_to_utf8(data: [u8], declared_charset: Option<str>) -> (str, Option
         }
     }
 
-    // 3. Valid UTF-8 / pure ASCII fast path (zero table work, zero extra alloc)
-    let is_valid_utf8 = try {
-        std.bytes.validate_utf8(data)?
-        true
-    } catch {
-        std.Malformed => false,
-    }
-    if is_valid_utf8 {
-        let s = try {
-            std.text.from_utf8_slice(data)?
-        } catch {
-            std.Malformed => latin1_to_utf8(data),
-        }
+    // 3. Valid UTF-8 / pure ASCII fast path (single pass: validate + copy once)
+    if (try std.text.from_utf8_slice(data)) is .Ok(s) {
         return (s, .None)
     }
 
@@ -938,48 +914,144 @@ pub fn decode_to_utf8(data: [u8], declared_charset: Option<str>) -> (str, Option
     (decode_with_charset(data, detected), .Some(detected))
 }
 
-pub fn sniff_xml_charset(data: [u8]) -> Option<str> {
-    let limit = if data.len() > 256u64 { 256u64 } else { data.len() }
-    let head = ascii_lower(latin1_to_utf8(data[0..limit]))
-    if !head.contains("<?xml") {
+/// Zero-allocation fast path for byte-oriented parsers (HTML, XML, CSV):
+/// returns `(.None, .None)` when `data` is already valid UTF-8/ASCII (with or without
+/// UTF-8 BOM) so callers can parse `strip_utf8_bom(data)` directly without copying.
+/// Only allocates when transcoding from UTF-16 or a legacy non-UTF-8 charset.
+pub fn decode_to_utf8_if_legacy(data: [u8], declared_charset: Option<str>) -> (Option<Vec<u8>>, Option<str>) {
+    if data.is_empty() {
+        return (.None, .None)
+    }
+
+    // 1. BOM checks
+    if data.len() >= 3u64 && data[0] == 239u8 && data[1] == 187u8 && data[2] == 191u8 {
+        let body = data[3..data.len()]
+        if (try std.bytes.validate_utf8(body)).is_ok() {
+            return (.None, .None)
+        }
+    }
+    if data.len() >= 2u64 && data[0] == 255u8 && data[1] == 254u8 {
+        let s = decode_utf16_to_utf8(data[2..data.len()], true)
+        return (.Some(std.bytes.of_str(s)), .Some("utf-16le"))
+    }
+    if data.len() >= 2u64 && data[0] == 254u8 && data[1] == 255u8 {
+        let s = decode_utf16_to_utf8(data[2..data.len()], false)
+        return (.Some(std.bytes.of_str(s)), .Some("utf-16be"))
+    }
+
+    // 2. Explicit UTF-16 declaration check
+    let declared_norm: Option<str> = match declared_charset {
+        .Some(dc) => normalize_charset_name(dc),
+        .None => .None,
+    }
+    if declared_norm is .Some(dn) {
+        if dn == "utf-16le" || dn == "utf-16be" {
+            let owned = dn.clone()
+            let s = decode_with_charset(data, owned)
+            return (.Some(std.bytes.of_str(s)), .Some(owned))
+        }
+    }
+
+    // 2b. BOM-less UTF-16 check
+    if data.len() >= 4u64 && (data[0] == 0u8 || data[1] == 0u8 || data[2] == 0u8 || data[3] == 0u8) {
+        let sl = if data.len() > 1024u64 { 1024u64 } else { data.len() }
+        if detect_utf16_bomless(data[0..sl]) is .Some(u16_name) {
+            let s = decode_with_charset(data, u16_name)
+            return (.Some(std.bytes.of_str(s)), .Some(u16_name))
+        }
+    }
+
+    // 3. Valid UTF-8 / pure ASCII fast path (zero allocations, zero copies!)
+    if (try std.bytes.validate_utf8(data)).is_ok() {
+        return (.None, .None)
+    }
+
+    // 4. Respect explicit non-UTF-8 charset declaration
+    if declared_norm is .Some(dn) {
+        if dn != "utf-8" {
+            let owned = dn.clone()
+            let s = decode_with_charset(data, owned)
+            return (.Some(std.bytes.of_str(s)), .Some(owned))
+        }
+    }
+
+    // 5. Auto-detect legacy charset
+    let detected = detect_charset(data)
+    let s = decode_with_charset(data, detected)
+    (.Some(std.bytes.of_str(s)), .Some(detected))
+}
+
+fn find_ascii_ci(hay: [u8], needle_lower: [u8], start: u64) -> Option<u64> {
+    let hn = hay.len()
+    let nn = needle_lower.len()
+    if nn == 0u64 || start >= hn || hn - start < nn {
         return .None
     }
-    let end_pi = try {
-        head.find("?>")?
-    } catch {
-        NotFound => return .None,
-    }
-    let pi = head[0..end_pi]
-    let enc_idx = try {
-        pi.find("encoding")?
-    } catch {
-        NotFound => return .None,
-    }
-    let i = enc_idx + 8u64
-    while i < pi.len() && is_space_byte(pi.byte(i)) {
+    let first = needle_lower[0u64]
+    let limit = hn - nn
+    let i = start
+    while i <= limit {
+        if ascii_lower_byte(hay[i]) == first {
+            let matched = true
+            let j: u64 = 1u64
+            while j < nn {
+                if ascii_lower_byte(hay[i + j]) != needle_lower[j] {
+                    matched = false
+                    break
+                }
+                j += 1u64
+            }
+            if matched {
+                return .Some(i)
+            }
+        }
         i += 1u64
     }
-    if i >= pi.len() || pi.byte(i) != 61u8 {
+    .None
+}
+
+pub fn sniff_xml_charset(data: [u8]) -> Option<str> {
+    let limit = if data.len() > 256u64 { 256u64 } else { data.len() }
+    let head = data[0..limit]
+    let .Some(xml_pos) = find_ascii_ci(head, "<?xml", 0u64) else {
+        return .None
+    }
+    let .Some(end_pi) = find_ascii_ci(head, "?>", xml_pos + 5u64) else {
+        return .None
+    }
+    let pi = head[xml_pos..end_pi]
+    let .Some(enc_idx) = find_ascii_ci(pi, "encoding", 0u64) else {
+        return .None
+    }
+    let i = enc_idx + 8u64
+    while i < pi.len() && is_space_byte(pi[i]) {
+        i += 1u64
+    }
+    if i >= pi.len() || pi[i] != 61u8 {
         return .None
     }
     i += 1u64
-    while i < pi.len() && is_space_byte(pi.byte(i)) {
+    while i < pi.len() && is_space_byte(pi[i]) {
         i += 1u64
     }
     if i >= pi.len() {
         return .None
     }
-    let q = pi.byte(i)
+    let q = pi[i]
     if q != 34u8 && q != 39u8 {
         return .None
     }
     i += 1u64
     let start = i
-    while i < pi.len() && pi.byte(i) != q {
+    while i < pi.len() && pi[i] != q {
         i += 1u64
     }
     if i > start {
-        normalize_charset_name(pi[start..i].clone())
+        if (try std.text.from_utf8_slice(pi[start..i])) is .Ok(raw_cs) {
+            normalize_charset_name(raw_cs)
+        } else {
+            .None
+        }
     } else {
         .None
     }
@@ -987,35 +1059,32 @@ pub fn sniff_xml_charset(data: [u8]) -> Option<str> {
 
 pub fn sniff_html_charset(data: [u8]) -> Option<str> {
     let limit = if data.len() > 2048u64 { 2048u64 } else { data.len() }
-    let head = ascii_lower(latin1_to_utf8(data[0..limit]))
+    let head = data[0..limit]
     let pos: u64 = 0u64
     while pos < head.len() {
-        let meta_idx = try {
-            head.find_from("<meta", pos)?
-        } catch {
-            NotFound => return .None,
+        let .Some(meta_idx) = find_ascii_ci(head, "<meta", pos) else {
+            return .None
         }
-        let gt = try {
-            head.find_from(">", meta_idx)?
-        } catch {
-            NotFound => return .None,
+        let gt = meta_idx + 5u64
+        while gt < head.len() && head[gt] != 62u8 {
+            gt += 1u64
+        }
+        if gt >= head.len() {
+            return .None
         }
         let tag = head[meta_idx..gt]
-        // Look for charset= attribute or inside content="...; charset=..."
         let cs_pos: u64 = 0u64
         let found = false
-        let search_from: u64 = 0u64
+        let search_from: u64 = 5u64
         while search_from < tag.len() {
-            let idx = try {
-                tag.find_from("charset", search_from)?
-            } catch {
-                NotFound => break,
+            let .Some(idx) = find_ascii_ci(tag, "charset", search_from) else {
+                break
             }
             let j = idx + 7u64
-            while j < tag.len() && is_space_byte(tag.byte(j)) {
+            while j < tag.len() && is_space_byte(tag[j]) {
                 j += 1u64
             }
-            if j < tag.len() && tag.byte(j) == 61u8 {
+            if j < tag.len() && tag[j] == 61u8 {
                 cs_pos = j + 1u64
                 found = true
                 break
@@ -1024,21 +1093,23 @@ pub fn sniff_html_charset(data: [u8]) -> Option<str> {
         }
         if found {
             let j = cs_pos
-            while j < tag.len() && (is_space_byte(tag.byte(j)) || tag.byte(j) == 34u8 || tag.byte(j) == 39u8) {
+            while j < tag.len() && (is_space_byte(tag[j]) || tag[j] == 34u8 || tag[j] == 39u8) {
                 j += 1u64
             }
             let start = j
             while j < tag.len() {
-                let b = tag.byte(j)
+                let b = tag[j]
                 if is_space_byte(b) || b == 34u8 || b == 39u8 || b == 59u8 || b == 47u8 || b == 62u8 {
                     break
                 }
                 j += 1u64
             }
             if j > start {
-                let norm = normalize_charset_name(tag[start..j].clone())
-                if norm.is_some() {
-                    return norm
+                if (try std.text.from_utf8_slice(tag[start..j])) is .Ok(raw_cs) {
+                    let norm = normalize_charset_name(raw_cs)
+                    if norm.is_some() {
+                        return norm
+                    }
                 }
             }
         }

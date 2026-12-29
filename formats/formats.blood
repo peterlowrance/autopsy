@@ -284,6 +284,6 @@ pub fn push_extracted_text_safe(
             autopsy.text.bytes_to_str_lossy(out_bytes.view_of())
         },
     }
-    let content = autopsy.text.enforce_output_limit(raw, opts.limits.max_output_bytes, mut warnings)
+    let content = autopsy.text.enforce_output_limit(move raw, opts.limits.max_output_bytes, mut warnings)
     autopsy.text.single_page_output(move meta, move content, move images, move warnings)
 }

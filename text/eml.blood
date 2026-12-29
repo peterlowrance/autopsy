@@ -464,6 +464,7 @@ pub fn extract_eml(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
         summary.push_str(bytes_to_str_lossy(body_out.view_of()))
     }
 
-    let final_text = enforce_output_limit(bytes_to_str_lossy(summary.view_of()).trim(), opts.limits.max_output_bytes, mut warnings)
+    let trimmed_summary = std.bytes.Bytes.into_str_lossy(move summary).trim()
+    let final_text = enforce_output_limit(move trimmed_summary, opts.limits.max_output_bytes, mut warnings)
     single_page_output(move meta, move final_text, move images, move warnings)
 }

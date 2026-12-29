@@ -1,11 +1,28 @@
 namespace autopsy.text
 
+@derive(Copy, Eq)
+enum RtfInfoField {
+    None
+    Title
+    Author
+    Subject
+    Operator
+}
+
+@derive(Copy, Eq)
+enum RtfPictFmt {
+    None
+    Jpeg
+    Png
+}
+
+@derive(Copy)
 struct RtfState {
     skip: bool
     in_info: bool
-    info_field: str
+    info_field: RtfInfoField
     in_pict: bool
-    pict_fmt: str
+    pict_fmt: RtfPictFmt
     in_objdata: bool
     uc: i64
 }
@@ -14,25 +31,32 @@ fn rtf_state_default() -> RtfState {
     RtfState {
         skip: false,
         in_info: false,
-        info_field: "",
+        info_field: .None,
         in_pict: false,
-        pict_fmt: "",
+        pict_fmt: .None,
         in_objdata: false,
         uc: 1i64,
     }
 }
 
-fn rtf_state_clone(s: RtfState) -> RtfState {
-    RtfState {
-        skip: s.skip,
-        in_info: s.in_info,
-        info_field: s.info_field.clone(),
-        in_pict: s.in_pict,
-        pict_fmt: s.pict_fmt.clone(),
-        in_objdata: s.in_objdata,
-        uc: s.uc,
-    }
-}
+priv const RTF_HEX_LUT: [u8; 256] = [
+    255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,
+    255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,
+    255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,
+    0u8,  1u8,  2u8,  3u8,  4u8,  5u8,  6u8,  7u8,  8u8,  9u8,  255u8,255u8,255u8,255u8,255u8,255u8,
+    255u8,10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,
+    255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,
+    255u8,10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,
+    255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,
+    255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,
+    255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,
+    255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,
+    255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,
+    255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,
+    255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,
+    255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,
+    255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,
+]
 
 fn rtf_word_eq(w: [u8], pat: [u8]) -> bool {
     if w.len() != pat.len() {
@@ -129,33 +153,33 @@ fn is_ascii_digit(b: u8) -> bool {
     b >= 48u8 && b <= 57u8
 }
 
-fn flush_rtf_info(mut meta: autopsy.Metadata, field: str, buf: std.bytes.Bytes) {
+fn flush_rtf_info(mut meta: autopsy.Metadata, field: RtfInfoField, buf: std.bytes.Bytes) {
     let val = bytes_to_str_lossy(buf.view_of()).trim()
     if val.is_empty() {
         return
     }
     match field {
-        "title" => {
+        .Title => {
             if meta.title.is_none() {
                 meta.title = .Some(val)
             }
         },
-        "author" => {
+        .Author => {
             if meta.author.is_none() {
                 meta.author = .Some(val)
             }
         },
-        "subject" => {
+        .Subject => {
             if meta.subject.is_none() {
                 meta.subject = .Some(val)
             }
         },
-        "operator" => {
+        .Operator => {
             if meta.creator.is_none() {
                 meta.creator = .Some(val)
             }
         },
-        _ => (),
+        .None => (),
     }
 }
 
@@ -244,6 +268,44 @@ fn process_ole_objdata(
     }
 }
 
+fn decode_hex_run_into(run: [u8], max_bytes: u64, mut pict_buf: std.bytes.Bytes, mut pict_hi: u8) {
+    if pict_buf.len() >= max_bytes {
+        return
+    }
+    let avail_out = max_bytes - pict_buf.len()
+    let max_add = std.num.min<u64>(run.len() / 2u64 + 1u64, avail_out)
+    pict_buf.reserve(max_add)
+    let p: u64 = 0u64
+    let rlen = run.len()
+    // Fast paired loop when pict_hi == 255 (aligned)
+    while pict_hi == 255u8 && p + 1u64 < rlen && pict_buf.len() < max_bytes {
+        let h = RTF_HEX_LUT[run[p].to_u64()]
+        let l = RTF_HEX_LUT[run[p + 1u64].to_u64()]
+        if h < 16u8 && l < 16u8 {
+            pict_buf.push_byte((h << 4u8) | l)
+            p += 2u64
+        } else {
+            if h < 16u8 {
+                pict_hi = h
+            }
+            p += 1u64
+            break
+        }
+    }
+    while p < rlen && pict_buf.len() < max_bytes {
+        let hv = RTF_HEX_LUT[run[p].to_u64()]
+        if hv < 16u8 {
+            if pict_hi == 255u8 {
+                pict_hi = hv
+            } else {
+                pict_buf.push_byte((pict_hi << 4u8) | hv)
+                pict_hi = 255u8
+            }
+        }
+        p += 1u64
+    }
+}
+
 pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
     let warnings: Vec<str> = []
     let n = data.len()
@@ -253,11 +315,11 @@ pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
     let images: Vec<autopsy.ExtractedImage> = []
     let pages: Vec<autopsy.Page> = []
     let init_cap = if max_bytes > 0u64 && n / 4u64 > max_bytes { max_bytes } else { n / 4u64 }
-    let page_buf = std.bytes.Bytes.with_capacity(init_cap)
     let all_out = std.bytes.Bytes.with_capacity(init_cap)
+    let page_start: u64 = 0u64
     let info_buf = std.bytes.Bytes.new()
     let pict_buf = std.bytes.Bytes.new()
-    let pict_hi: i64 = -1i64
+    let pict_hi: u8 = 255u8
     let page_num: u64 = 1u64
 
     let stack: Vec<RtfState> = Vec.with_capacity(16u64)
@@ -272,33 +334,34 @@ pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
         }
         let b = data[i]
         if b == 123u8 {
-            // '{' push group state
+            // '{' push group state (Copy, zero alloc!)
             if stack.len() >= 256u64 {
                 warnings.push("rtf: group stack depth limit reached")
                 break
             }
-            stack.push(rtf_state_clone(cur))
-            cur.info_field = ""
+            stack.push(cur)
+            cur.info_field = .None
             i += 1u64
             continue
         }
         if b == 125u8 {
             // '}' pop group state
-            if !cur.info_field.is_empty() && info_buf.len() > 0u64 {
+            if cur.info_field != .None && info_buf.len() > 0u64 {
                 flush_rtf_info(mut meta, cur.info_field, info_buf)
                 info_buf.clear()
             }
-            if cur.in_pict && !cur.pict_fmt.is_empty() && pict_buf.len() > 0u64 {
+            if cur.in_pict && cur.pict_fmt != .None && pict_buf.len() > 0u64 {
                 let img_vec = std.bytes.Bytes.into_vec(move pict_buf)
                 pict_buf = std.bytes.Bytes.new()
-                pict_hi = -1i64
-                probe_and_push_image(mut images, move img_vec, cur.pict_fmt, .Some(page_num), opts, mut warnings)
+                pict_hi = 255u8
+                let fmt_str = if cur.pict_fmt == .Jpeg { "jpeg" } else { "png" }
+                probe_and_push_image(mut images, move img_vec, fmt_str, .Some(page_num), opts, mut warnings)
             }
             if cur.in_objdata && pict_buf.len() > 0u64 {
                 let raw_obj = pict_buf.view_of()
                 process_ole_objdata(raw_obj, page_num, opts, mut meta, mut images, mut warnings)
                 pict_buf.clear()
-                pict_hi = -1i64
+                pict_hi = 255u8
             }
             if !stack.is_empty() {
                 cur = try {
@@ -324,10 +387,9 @@ pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
             // Escaped literals
             if next == 92u8 || next == 123u8 || next == 125u8 {
                 if !cur.skip && !cur.in_pict && skip_chars <= 0i64 {
-                    if !cur.info_field.is_empty() {
+                    if cur.info_field != .None {
                         info_buf.push_byte(next)
                     } else if !cur.in_info {
-                        page_buf.push_byte(next)
                         all_out.push_byte(next)
                     }
                 } else if skip_chars > 0i64 {
@@ -345,7 +407,6 @@ pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
             if next == 126u8 {
                 // \~ non-breaking space
                 if !cur.skip && !cur.in_pict && !cur.in_info {
-                    page_buf.push_byte(32u8)
                     all_out.push_byte(32u8)
                 }
                 i += 1u64
@@ -354,7 +415,6 @@ pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
             if next == 95u8 {
                 // \_ non-breaking hyphen
                 if !cur.skip && !cur.in_pict && !cur.in_info {
-                    page_buf.push_byte(45u8)
                     all_out.push_byte(45u8)
                 }
                 i += 1u64
@@ -368,18 +428,17 @@ pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
             if next == 39u8 {
                 // \'hh hex escape (Windows-1252)
                 if i + 2u64 < n {
-                    let hi = hex_digit_value(data[i + 1u64])
-                    let lo = hex_digit_value(data[i + 2u64])
-                    if hi >= 0i64 && lo >= 0i64 {
+                    let hi = RTF_HEX_LUT[data[i + 1u64].to_u64()]
+                    let lo = RTF_HEX_LUT[data[i + 2u64].to_u64()]
+                    if hi < 16u8 && lo < 16u8 {
                         i += 3u64
                         if skip_chars > 0i64 {
                             skip_chars -= 1i64
                         } else if !cur.skip && !cur.in_pict {
-                            let cp = win1252_to_unicode((hi * 16i64 + lo).to_u8())
-                            if !cur.info_field.is_empty() {
+                            let cp = win1252_to_unicode((hi << 4u8) | lo)
+                            if cur.info_field != .None {
                                 push_unicode_scalar(mut info_buf, cp)
                             } else if !cur.in_info {
-                                push_unicode_scalar(mut page_buf, cp)
                                 push_unicode_scalar(mut all_out, cp)
                             }
                         }
@@ -435,22 +494,22 @@ pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
             }
             if cur.in_info && !cur.skip {
                 if rtf_word_eq(wb, "title") {
-                    cur.info_field = "title"
+                    cur.info_field = .Title
                     info_buf.clear()
                     continue
                 }
                 if rtf_word_eq(wb, "author") {
-                    cur.info_field = "author"
+                    cur.info_field = .Author
                     info_buf.clear()
                     continue
                 }
                 if rtf_word_eq(wb, "subject") {
-                    cur.info_field = "subject"
+                    cur.info_field = .Subject
                     info_buf.clear()
                     continue
                 }
                 if rtf_word_eq(wb, "operator") {
-                    cur.info_field = "operator"
+                    cur.info_field = .Operator
                     info_buf.clear()
                     continue
                 }
@@ -459,7 +518,7 @@ pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
                 cur.in_objdata = true
                 cur.skip = false
                 pict_buf.clear()
-                pict_hi = -1i64
+                pict_hi = 255u8
                 continue
             }
             if cur.in_objdata {
@@ -467,22 +526,22 @@ pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
             }
             if rtf_word_eq(wb, "pict") {
                 cur.in_pict = true
-                cur.pict_fmt = ""
+                cur.pict_fmt = .None
                 cur.skip = false
                 pict_buf.clear()
-                pict_hi = -1i64
+                pict_hi = 255u8
                 continue
             }
             if cur.in_pict {
                 if rtf_word_eq(wb, "jpegblip") {
-                    cur.pict_fmt = "jpeg"
+                    cur.pict_fmt = .Jpeg
                 } else if rtf_word_eq(wb, "pngblip") {
-                    cur.pict_fmt = "png"
+                    cur.pict_fmt = .Png
                 } else if rtf_word_eq(wb, "bin") && has_param && param > 0i64 {
                     let count = param.to_u64()
                     let avail = n - i
                     let take = if count < avail { count } else { avail }
-                    if !cur.pict_fmt.is_empty() && take <= opts.limits.max_image_bytes {
+                    if cur.pict_fmt != .None && take <= opts.limits.max_image_bytes {
                         pict_buf.push_bytes(data[i..i + take])
                     }
                     i += take
@@ -501,18 +560,16 @@ pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
                     } else if cp >= 56320u32 && cp <= 57343u32 && pending_high_surr != 0u32 {
                         let full = 65536u32 + ((pending_high_surr - 55296u32) << 10u32) + (cp - 56320u32)
                         pending_high_surr = 0u32
-                        if !cur.info_field.is_empty() {
+                        if cur.info_field != .None {
                             push_unicode_scalar(mut info_buf, full)
                         } else if !cur.in_info {
-                            push_unicode_scalar(mut page_buf, full)
                             push_unicode_scalar(mut all_out, full)
                         }
                     } else {
                         pending_high_surr = 0u32
-                        if !cur.info_field.is_empty() {
+                        if cur.info_field != .None {
                             push_unicode_scalar(mut info_buf, cp)
                         } else if !cur.in_info {
-                            push_unicode_scalar(mut page_buf, cp)
                             push_unicode_scalar(mut all_out, cp)
                         }
                     }
@@ -528,21 +585,19 @@ pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
             }
             if rtf_word_eq(wb, "par") || rtf_word_eq(wb, "line") {
                 if !cur.in_info {
-                    page_buf.push_byte(10u8)
                     all_out.push_byte(10u8)
                 }
                 continue
             }
             if rtf_word_eq(wb, "tab") {
                 if !cur.in_info {
-                    page_buf.push_byte(9u8)
                     all_out.push_byte(9u8)
                 }
                 continue
             }
             if rtf_word_eq(wb, "page") {
                 if !cur.in_info {
-                    let ptext = bytes_to_str_lossy(page_buf.view_of()).trim()
+                    let ptext = bytes_to_str_lossy(all_out.view_of()[page_start..all_out.len()]).trim()
                     pages.push(autopsy.Page {
                         number: page_num,
                         content: ptext,
@@ -550,9 +605,9 @@ pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
                         width: .None,
                         height: .None,
                     })
-                    page_buf.clear()
                     page_num += 1u64
                     all_out.push_str("\n\n")
+                    page_start = all_out.len()
                 }
                 continue
             }
@@ -570,20 +625,8 @@ pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
             i += 1u64
         }
         if cur.in_pict || cur.in_objdata {
-            if (!cur.pict_fmt.is_empty() || cur.in_objdata) && pict_buf.len() < opts.limits.max_image_bytes {
-                let p = run_start
-                while p < i && pict_buf.len() < opts.limits.max_image_bytes {
-                    let hv = hex_digit_value(data[p])
-                    if hv >= 0i64 {
-                        if pict_hi < 0i64 {
-                            pict_hi = hv
-                        } else {
-                            pict_buf.push_byte((pict_hi * 16i64 + hv).to_u8())
-                            pict_hi = -1i64
-                        }
-                    }
-                    p += 1u64
-                }
+            if cur.pict_fmt != .None || cur.in_objdata {
+                decode_hex_run_into(data[run_start..i], opts.limits.max_image_bytes, mut pict_buf, mut pict_hi)
             }
             continue
         }
@@ -598,18 +641,22 @@ pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
             skip_chars = 0i64
         }
         if !cur.skip && run_start < i {
-            if !cur.info_field.is_empty() {
+            if cur.info_field != .None {
                 info_buf.push_bytes(data[run_start..i])
             } else if !cur.in_info {
-                page_buf.push_bytes(data[run_start..i])
                 all_out.push_bytes(data[run_start..i])
             }
         }
     }
 
     // Flush final page
-    let last_text = bytes_to_str_lossy(page_buf.view_of()).trim()
-    if !last_text.is_empty() || pages.is_empty() {
+    if pages.is_empty() {
+        let final_str = std.bytes.Bytes.into_str_lossy(move all_out).trim()
+        let limited = enforce_output_limit(move final_str, max_bytes, mut warnings)
+        return single_page_output(move meta, move limited, move images, move warnings)
+    }
+    let last_text = bytes_to_str_lossy(all_out.view_of()[page_start..all_out.len()]).trim()
+    if !last_text.is_empty() {
         pages.push(autopsy.Page {
             number: page_num,
             content: last_text,
@@ -621,7 +668,8 @@ pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
     if pages.len() > 1u64 {
         meta.page_count = .Some(pages.len())
     }
-    let final_text = enforce_output_limit(bytes_to_str_lossy(all_out.view_of()).trim(), max_bytes, mut warnings)
+    let trimmed_all = std.bytes.Bytes.into_str_lossy(move all_out).trim()
+    let final_text = enforce_output_limit(move trimmed_all, max_bytes, mut warnings)
     autopsy.ParseOutput {
         metadata: meta,
         content: final_text,

@@ -504,7 +504,7 @@ pub fn extract_warc(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
     meta.page_count = .Some(pages.len())
     meta.add_extra("warc.record_pages", std.text.show(pages.len()))
     let out_str = try { combined.to_str()? } catch { std.Malformed => autopsy.text.bytes_to_str_lossy(combined.view_of()) }
-    let content = autopsy.text.enforce_output_limit(out_str, opts.limits.max_output_bytes, mut warnings)
+    let content = autopsy.text.enforce_output_limit(move out_str, opts.limits.max_output_bytes, mut warnings)
     if pages.is_empty() {
         return autopsy.text.single_page_output(move meta, move content, move images, move warnings)
     }
@@ -569,7 +569,7 @@ pub fn extract_wacz(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fa
     meta.page_count = .Some(pages.len())
     meta.add_extra("wacz.record_pages", std.text.show(pages.len()))
     let out_str = try { combined.to_str()? } catch { std.Malformed => autopsy.text.bytes_to_str_lossy(combined.view_of()) }
-    let content = autopsy.text.enforce_output_limit(out_str, opts.limits.max_output_bytes, mut warnings)
+    let content = autopsy.text.enforce_output_limit(move out_str, opts.limits.max_output_bytes, mut warnings)
     if pages.is_empty() {
         return autopsy.text.single_page_output(move meta, move content, move images, move warnings)
     }
