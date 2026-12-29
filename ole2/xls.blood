@@ -73,22 +73,22 @@ pub fn extract_xls(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails
     }
 
     // Parse each sheet starting at its BOF offset.
-    let pages: Vec<autopsy.Page> = []
-    let content_parts: Vec<str> = []
+    let pages: Vec<autopsy.Page> = Vec.with_capacity(if sheets.is_empty() { 1u64 } else { sheets.len() })
+    let total_content_bytes: u64 = 0u64
 
     if sheets.is_empty() {
         // Fallback: parse whole stream as a single sheet if BOUNDSHEETs are absent.
-        let cells = parse_sheet_cells(data, 0u64, sst.view_of(), is_biff5)
+        let cells = parse_sheet_cells(data, 0u64, data.len(), sst.view_of(), is_biff5)
         let md = render_sheet_markdown("Sheet1", mut cells)
         if !md.is_empty() {
+            total_content_bytes += md.len()
             pages.push(autopsy.Page {
                 number: 1u64,
-                content: md.clone(),
+                content: md,
                 needs_ocr: false,
                 width: .None,
                 height: .None,
             })
-            content_parts.push(md)
         }
     } else {
         for si in 0..sheets.len() {
@@ -97,16 +97,21 @@ pub fn extract_xls(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails
                 break
             }
             let bs = sheets[si].clone()
-            let cells = parse_sheet_cells(data, bs.bof_offset, sst.view_of(), is_biff5)
+            let est_end = if si + 1u64 < sheets.len() && sheets[si + 1u64].bof_offset > bs.bof_offset {
+                sheets[si + 1u64].bof_offset
+            } else {
+                data.len()
+            }
+            let cells = parse_sheet_cells(data, bs.bof_offset, est_end, sst.view_of(), is_biff5)
             let md = render_sheet_markdown(bs.name, mut cells)
+            total_content_bytes += md.len()
             pages.push(autopsy.Page {
                 number: (si + 1u64),
-                content: md.clone(),
+                content: md,
                 needs_ocr: false,
                 width: .None,
                 height: .None,
             })
-            content_parts.push(md)
         }
     }
 
@@ -114,9 +119,25 @@ pub fn extract_xls(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails
         meta.page_count = .Some(pages.len())
     }
 
+    let content = if pages.is_empty() {
+        ""
+    } else if pages.len() == 1u64 {
+        pages[0].content.clone()
+    } else {
+        let sep_bytes = (pages.len() - 1u64) * 2u64
+        let out = std.bytes.Bytes.with_capacity(total_content_bytes + sep_bytes)
+        for pi in 0..pages.len() {
+            if pi > 0u64 {
+                out.push_str("\n\n")
+            }
+            out.push_str(pages[pi].content)
+        }
+        (try out.to_str()).ok() ?? ""
+    }
+
     autopsy.ParseOutput {
         metadata: meta,
-        content: std.text.join(content_parts, "\n\n"),
+        content: content,
         pages: pages,
         images: [],
         warnings: warnings,
@@ -332,10 +353,11 @@ priv fn parse_biff_unicode_str(payload: [u8], off: u64, is_biff5: bool) -> str {
     }
 }
 
-priv fn parse_sheet_cells(data: [u8], start_off: u64, sst: [str], is_biff5: bool) -> Vec<CellValue> {
-    let rem = if start_off < data.len() { data.len() - start_off } else { 0u64 }
-    let est = rem / 24u64
-    let init_cap = if est > 16384u64 { 16384u64 } else { est }
+priv fn parse_sheet_cells(data: [u8], start_off: u64, est_end: u64, sst: [str], is_biff5: bool) -> Vec<CellValue> {
+    let clamped_end = if est_end > data.len() { data.len() } else { est_end }
+    let rem = if start_off < clamped_end { clamped_end - start_off } else { 0u64 }
+    let est = rem / 10u64
+    let init_cap = if est > 131072u64 { 131072u64 } else { est }
     let cells: Vec<CellValue> = Vec.with_capacity(init_cap)
     let pos = start_off
     let last_formula_row: u64 = 0u64
