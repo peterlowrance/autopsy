@@ -273,3 +273,287 @@ test "col_letters_to_index caps and avoids overflow" {
     assert col_letters_to_index("ZZZZZZ1") == 16383u64
     assert col_letters_to_index("AAAAAAAAAAAAAAA1") == 16383u64
 }
+
+const XLSB_MIME: str = "application/vnd.ms-excel.sheet.binary.macroenabled.12"
+const VSDX_MIME: str = "application/vnd.ms-visio.drawing.main+xml"
+const XPS_MIME: str = "application/vnd.ms-xpsdocument"
+
+priv fn biff12_push_var_id(mut b: std.bytes.Bytes, id: u32) {
+    if id < 0x80u32 {
+        b.push_byte(id.to_u8())
+    } else {
+        b.push_byte(((id & 0x7Fu32) | 0x80u32).to_u8())
+        b.push_byte(((id >> 7u32) & 0x7Fu32).to_u8())
+    }
+}
+
+priv fn biff12_push_var_size(mut b: std.bytes.Bytes, sz: u64) {
+    let v = sz
+    loop {
+        let byte = (v & 0x7Fu64).to_u8()
+        v = v >> 7u64
+        if v == 0u64 {
+            b.push_byte(byte)
+            break
+        }
+        b.push_byte(byte | 0x80u8)
+    }
+}
+
+priv fn biff12_push_wide_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_le(s.len().to_u32())
+    for i in 0..s.len() {
+        b.push_u16_le(s.byte(i).to_u16())
+    }
+}
+
+priv fn biff12_push_rec(mut b: std.bytes.Bytes, id: u32, payload: [u8]) {
+    biff12_push_var_id(mut b, id)
+    biff12_push_var_size(mut b, payload.len())
+    b.push_bytes(payload)
+}
+
+test "xlsb synthetic workbook shared strings and all cell types" {
+    let arch = zip.Archive.new()
+
+    let wb = std.bytes.Bytes.new()
+    let sh_p = std.bytes.Bytes.new()
+    sh_p.push_u32_le(0u32) // hsState
+    sh_p.push_u32_le(1u32) // iTabID
+    biff12_push_wide_str(mut sh_p, "rId1")
+    biff12_push_wide_str(mut sh_p, "Metrics")
+    biff12_push_rec(mut wb, 0x009Cu32, sh_p.into_vec().view_of())
+
+    let rels_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.bin"/>
+</Relationships>"#
+
+    let ss = std.bytes.Bytes.new()
+    let sst_p = std.bytes.Bytes.new()
+    sst_p.push_byte(0u8)
+    biff12_push_wide_str(mut sst_p, "Item")
+    biff12_push_rec(mut ss, 0x0013u32, sst_p.into_vec().view_of())
+
+    let ws = std.bytes.Bytes.new()
+    let rh = std.bytes.Bytes.new()
+    rh.push_u32_le(0u32)
+    biff12_push_rec(mut ws, 0x0000u32, rh.into_vec().view_of())
+
+    // Col 0: BrtCellIsst -> "Item"
+    let c0 = std.bytes.Bytes.new()
+    c0.push_u32_le(0u32)
+    c0.push_u32_le(0u32)
+    c0.push_u32_le(0u32)
+    biff12_push_rec(mut ws, 0x0007u32, c0.into_vec().view_of())
+
+    // Col 1: BrtCellSt -> "Alpha"
+    let c1 = std.bytes.Bytes.new()
+    c1.push_u32_le(1u32)
+    c1.push_u32_le(0u32)
+    biff12_push_wide_str(mut c1, "Alpha")
+    biff12_push_rec(mut ws, 0x0006u32, c1.into_vec().view_of())
+
+    // Col 2: BrtCellRk -> 42
+    let c2 = std.bytes.Bytes.new()
+    c2.push_u32_le(2u32)
+    c2.push_u32_le(0u32)
+    c2.push_u32_le((42u32 << 2u32) | 0x02u32)
+    biff12_push_rec(mut ws, 0x0002u32, c2.into_vec().view_of())
+
+    // Col 3: BrtCellReal -> 3.5
+    let c3 = std.bytes.Bytes.new()
+    c3.push_u32_le(3u32)
+    c3.push_u32_le(0u32)
+    c3.push_u64_le((3.5f64).to_bits())
+    biff12_push_rec(mut ws, 0x0005u32, c3.into_vec().view_of())
+
+    // Col 4: BrtCellBool -> true
+    let c4 = std.bytes.Bytes.new()
+    c4.push_u32_le(4u32)
+    c4.push_u32_le(0u32)
+    c4.push_byte(1u8)
+    biff12_push_rec(mut ws, 0x0004u32, c4.into_vec().view_of())
+
+    // Col 5: BrtFmlaString -> "OK"
+    let c5 = std.bytes.Bytes.new()
+    c5.push_u32_le(5u32)
+    c5.push_u32_le(0u32)
+    biff12_push_wide_str(mut c5, "OK")
+    biff12_push_rec(mut ws, 0x0008u32, c5.into_vec().view_of())
+
+    // Col 6: BrtFmlaNum -> 99
+    let c6 = std.bytes.Bytes.new()
+    c6.push_u32_le(6u32)
+    c6.push_u32_le(0u32)
+    c6.push_u64_le((99.0f64).to_bits())
+    biff12_push_rec(mut ws, 0x0009u32, c6.into_vec().view_of())
+
+    arch.put("xl/workbook.bin", wb.into_vec().view_of(), zip.Method.Stored)?
+    arch.put("xl/_rels/workbook.bin.rels", std.bytes.of_str(rels_xml).view_of(), zip.Method.Stored)?
+    arch.put("xl/sharedStrings.bin", ss.into_vec().view_of(), zip.Method.Stored)?
+    arch.put("xl/worksheets/sheet1.bin", ws.into_vec().view_of(), zip.Method.Stored)?
+
+    let out = extract(arch.to_bytes().view_of(), XLSB_MIME, autopsy.Options.default())?
+    assert out.pages.len() == 1u64
+    assert out.content.contains("## Metrics")
+    assert out.content.contains("Item")
+    assert out.content.contains("Alpha")
+    assert out.content.contains("42")
+    assert out.content.contains("3.5")
+    assert out.content.contains("true")
+    assert out.content.contains("OK")
+    assert out.content.contains("99")
+}
+
+test "vsdx synthetic diagram pages and shape text" {
+    let arch = zip.Archive.new()
+    let pages_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Pages xmlns="http://schemas.microsoft.com/office/visio/2012/main"
+  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <Page ID="0" Name="Overview"><Rel r:id="rId1"/></Page>
+  <Page ID="1" Name="Detail"><Rel r:id="rId2"/></Page>
+</Pages>"#
+    let pages_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.microsoft.com/visio/2010/relationships/page" Target="page1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.microsoft.com/visio/2010/relationships/page" Target="page2.xml"/>
+</Relationships>"#
+    let p1 = r#"<?xml version="1.0" encoding="UTF-8"?><PageContents><Shapes><Shape><Text>Start Node</Text></Shape></Shapes></PageContents>"#
+    let p2 = r#"<?xml version="1.0" encoding="UTF-8"?><PageContents><Shapes><Shape><Text>End Node</Text></Shape></Shapes></PageContents>"#
+
+    arch.put("visio/pages/pages.xml", std.bytes.of_str(pages_xml).view_of(), zip.Method.Stored)?
+    arch.put("visio/pages/_rels/pages.xml.rels", std.bytes.of_str(pages_rels).view_of(), zip.Method.Stored)?
+    arch.put("visio/pages/page1.xml", std.bytes.of_str(p1).view_of(), zip.Method.Stored)?
+    arch.put("visio/pages/page2.xml", std.bytes.of_str(p2).view_of(), zip.Method.Stored)?
+
+    let out = extract(arch.to_bytes().view_of(), VSDX_MIME, autopsy.Options.default())?
+    assert out.pages.len() == 2u64
+    assert out.pages[0].content.contains("Start Node")
+    assert out.pages[1].content.contains("End Node")
+}
+
+test "xps synthetic fdseq fdoc fpage glyphs" {
+    let arch = zip.Archive.new()
+    let fdseq = r#"<FixedDocumentSequence xmlns="http://schemas.microsoft.com/xps/2005/06"><DocumentReference Source="/Documents/1/FixedDoc.fdoc"/></FixedDocumentSequence>"#
+    let fdoc = r#"<FixedDocument xmlns="http://schemas.microsoft.com/xps/2005/06"><PageContent Source="Pages/1.fpage"/></FixedDocument>"#
+    let fpage = r#"<FixedPage xmlns="http://schemas.microsoft.com/xps/2005/06"><Glyphs UnicodeString="Hello OpenXPS!"/></FixedPage>"#
+
+    arch.put("FixedDocSeq.fdseq", std.bytes.of_str(fdseq).view_of(), zip.Method.Stored)?
+    arch.put("Documents/1/FixedDoc.fdoc", std.bytes.of_str(fdoc).view_of(), zip.Method.Stored)?
+    arch.put("Documents/1/Pages/1.fpage", std.bytes.of_str(fpage).view_of(), zip.Method.Stored)?
+
+    let out = extract(arch.to_bytes().view_of(), XPS_MIME, autopsy.Options.default())?
+    assert out.pages.len() == 1u64
+    assert out.content.contains("Hello OpenXPS!")
+}
+
+test "wmf and emf dimension probe and text extraction" {
+    // Minimal placeable WMF with META_TEXTOUT "Hi!"
+    let wmf = std.bytes.Bytes.new()
+    wmf.push_bytes([0xD7u8, 0xCDu8, 0xC6u8, 0x9Au8, 0u8, 0u8])
+    wmf.push_u16_le(0u16) // left
+    wmf.push_u16_le(0u16) // top
+    wmf.push_u16_le(200u16) // right
+    wmf.push_u16_le(100u16) // bottom
+    wmf.push_bytes([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    // Standard 18-byte WMF header
+    wmf.push_bytes([1u8, 0u8, 9u8, 0u8, 0u8, 3u8])
+    wmf.push_u32_le(20u32)
+    wmf.push_u16_le(0u16)
+    wmf.push_u32_le(10u32)
+    wmf.push_u16_le(0u16)
+    // META_TEXTOUT (0x0521): size_words=6 (12B), func, len=3, "Hi!" + pad, y, x
+    wmf.push_u32_le(6u32)
+    wmf.push_u16_le(0x0521u16)
+    wmf.push_u16_le(3u16)
+    wmf.push_str("Hi!")
+    wmf.push_byte(0u8)
+    // EOF
+    wmf.push_u32_le(3u32)
+    wmf.push_u16_le(0u16)
+
+    let wb = wmf.into_vec()
+    let (ww, wh) = probe_wmf_emf_dims(wb.view_of(), "wmf")
+    assert ww == .Some(200u32)
+    assert wh == .Some(100u32)
+    assert extract_metafile_text(wb.view_of(), "wmf").contains("Hi!")
+
+    // Minimal EMF header + EMR_EXTTEXTOUTW "Go"
+    let emf = std.bytes.Bytes.new()
+    emf.push_u32_le(1u32) // EMR_HEADER
+    emf.push_u32_le(88u32) // size
+    emf.push_u32_le(0u32) // left
+    emf.push_u32_le(0u32) // top
+    emf.push_u32_le(320u32) // right
+    emf.push_u32_le(240u32) // bottom
+    while emf.len() < 40u64 { emf.push_byte(0u8) }
+    emf.push_str(" EMF")
+    while emf.len() < 88u64 { emf.push_byte(0u8) }
+    // EMR_EXTTEXTOUTW (0x54): total size 80 (76 header + 4 UTF-16LE bytes)
+    emf.push_u32_le(0x54u32)
+    emf.push_u32_le(80u32)
+    while emf.len() < 88u64 + 44u64 { emf.push_byte(0u8) }
+    emf.push_u32_le(2u32) // nChars = 2
+    emf.push_u32_le(76u32) // offString = 76
+    while emf.len() < 88u64 + 76u64 { emf.push_byte(0u8) }
+    emf.push_u16_le(71u16) // 'G'
+    emf.push_u16_le(111u16) // 'o'
+    // EMR_EOF
+    emf.push_u32_le(0x0Eu32)
+    emf.push_u32_le(8u32)
+
+    let eb = emf.into_vec()
+    let (ew, eh) = probe_wmf_emf_dims(eb.view_of(), "emf")
+    assert ew == .Some(320u32)
+    assert eh == .Some(240u32)
+    assert extract_metafile_text(eb.view_of(), "emf").contains("Go")
+}
+
+test "property fuzz new ooxml formats never panic" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let buf = random.bytes(512u64)
+    let mimes: Vec<str> = [XLSB_MIME, VSDX_MIME, XPS_MIME]
+    let m = mimes[random.pick(mimes.len())]
+    let res = try extract(buf.view_of(), m, autopsy.Options.default())
+    assert res.is_ok() || res.is_err()
+}
+
+test "tika real xlsb vsdx xps and embedded ole corpus" {
+    let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/"
+
+    for f in ["testEXCEL.xlsb", "testEXCEL_various.xlsb"] {
+        let data = provide { std.sys.Host } { read_tika("$base$f") }
+        assert !data.is_empty()
+        let out = extract(data.view_of(), XLSB_MIME, autopsy.Options.default())?
+        assert !out.pages.is_empty()
+        assert !out.content.is_empty()
+    }
+
+    for f in ["testVISIO.vsdx", "testVISIO_text.vsdx"] {
+        let data = provide { std.sys.Host } { read_tika("$base$f") }
+        assert !data.is_empty()
+        let out = extract(data.view_of(), VSDX_MIME, autopsy.Options.default())?
+        assert !out.pages.is_empty()
+        assert !out.content.is_empty()
+    }
+
+    for f in ["test_text.xps", "testXLSX.xps", "testPPT.xps"] {
+        let data = provide { std.sys.Host } { read_tika("$base$f") }
+        assert !data.is_empty()
+        let out = extract(data.view_of(), XPS_MIME, autopsy.Options.default())?
+        assert !out.pages.is_empty()
+        assert !out.content.is_empty()
+    }
+
+    // Embedded OLE + WMF/EMF inside real DOCX and PPTX
+    let emb_docx = provide { std.sys.Host } { read_tika("${base}testWORD_embeded.docx") }
+    assert !emb_docx.is_empty()
+    let docx_out = extract(emb_docx.view_of(), DOCX_MIME, autopsy.Options.default())?
+    assert !docx_out.pages.is_empty()
+
+    let emb_pptx = provide { std.sys.Host } { read_tika("${base}testPPT_embeded.pptx") }
+    assert !emb_pptx.is_empty()
+    let pptx_out = extract(emb_pptx.view_of(), PPTX_MIME, autopsy.Options.default())?
+    assert !pptx_out.pages.is_empty()
+}

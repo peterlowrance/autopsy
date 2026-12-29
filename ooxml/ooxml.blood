@@ -20,6 +20,12 @@ pub fn extract(data: [u8], mime: str, opts: autopsy.Options) -> autopsy.ParseOut
             extract_xlsx(archive, zopts, opts, move meta, move warnings)?,
         "application/vnd.openxmlformats-officedocument.presentationml.presentation" =>
             extract_pptx(archive, zopts, opts, move meta, move warnings)?,
+        "application/vnd.ms-excel.sheet.binary.macroenabled.12" =>
+            extract_xlsb(archive, zopts, opts, move meta, move warnings)?,
+        "application/vnd.ms-visio.drawing.main+xml" =>
+            extract_vsdx(archive, zopts, opts, move meta, move warnings)?,
+        "application/vnd.ms-xpsdocument" =>
+            extract_xps(archive, zopts, opts, move meta, move warnings)?,
         _ => fail autopsy.Error.UnsupportedFormat,
     }
 }

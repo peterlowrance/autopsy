@@ -1,0 +1,262 @@
+namespace autopsy.ole2
+
+// OneNote Revision Store (.one) extractor.
+// Note: .one is NOT a CFB container. It starts with the MS-ONESTORE header GUID:
+// E4 52 5C 7B 8C D8 A7 4D AE B1 53 78 D0 29 96 D3
+
+pub fn is_onenote_magic(data: [u8]) -> bool {
+    if data.len() < 16u64 {
+        return false
+    }
+    data[0] == 0xE4u8 && data[1] == 0x52u8 && data[2] == 0x5Cu8 && data[3] == 0x7Bu8 &&
+    data[4] == 0x8Cu8 && data[5] == 0xD8u8 && data[6] == 0xA7u8 && data[7] == 0x4Du8 &&
+    data[8] == 0xAEu8 && data[9] == 0xB1u8 && data[10] == 0x53u8 && data[11] == 0x78u8 &&
+    data[12] == 0xD0u8 && data[13] == 0x29u8 && data[14] == 0x96u8 && data[15] == 0xD3u8
+}
+
+pub fn extract_onenote(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    if !is_onenote_magic(data) {
+        fail autopsy.Error.Malformed
+    }
+    let meta = autopsy.Metadata.empty()
+    let warnings: Vec<str> = []
+    let lines: Vec<str> = []
+    let seen: Set<str> = Set.new()
+
+    // 1. Structured scan for MS-ONE RichEditTextUnicode (0x1C001C22) properties.
+    // Property layout in ObjectSpaceObjectPropSet: property tag (4B LE), followed by
+    // inline byte length (u32 LE) + UTF-16LE bytes (for inline 4-byte-length strings).
+    extract_onenote_prop_strings(data, 0x1C001C22u32, opts.limits.max_output_bytes, mut lines, mut seen)
+
+    // 2. Fallback/supplement: scan for clean UTF-16LE prose runs when property tags
+    // are stored indirectly in FileNode chunks.
+    if lines.is_empty() {
+        scan_utf16le_prose(data, opts.limits.max_output_bytes, mut lines, mut seen)
+    } else {
+        // Also pick up CachedTitleString (0x1C001CF3) if present and not yet seen.
+        extract_onenote_prop_strings(data, 0x1C001CF3u32, opts.limits.max_output_bytes, mut lines, mut seen)
+    }
+
+    // 3. Scan for embedded PNG / JPEG images inside FileDataStoreObject payloads.
+    let images: Vec<autopsy.ExtractedImage> = []
+    if opts.extract_images && opts.limits.max_images > 0u64 {
+        scan_embedded_images(data, opts.limits.max_images, opts.limits.max_image_bytes, mut images)
+    }
+
+    let content = std.text.join(lines, "\n")
+    let pages: Vec<autopsy.Page> = []
+    if !content.is_empty() {
+        pages.push(autopsy.Page {
+            number: 1u64,
+            content: content.clone(),
+            needs_ocr: false,
+            width: .None,
+            height: .None,
+        })
+    }
+
+    autopsy.ParseOutput {
+        metadata: meta,
+        content: content,
+        pages: pages,
+        images: images,
+        warnings: warnings,
+    }
+}
+
+priv fn extract_onenote_prop_strings(
+    data: [u8],
+    prop_tag: u32,
+    max_bytes: u64,
+    mut lines: Vec<str>,
+    mut seen: Set<str>,
+) {
+    if data.len() < 12u64 {
+        return
+    }
+    let total: u64 = 0u64
+    let b0 = (prop_tag & 0xFFu32).to_u8()
+    let b1 = ((prop_tag >> 8u32) & 0xFFu32).to_u8()
+    let b2 = ((prop_tag >> 16u32) & 0xFFu32).to_u8()
+    let b3 = ((prop_tag >> 24u32) & 0xFFu32).to_u8()
+
+    let pos: u64 = 0u64
+    let end = data.len() - 8u64
+    while pos < end && total < max_bytes {
+        if data[pos] == b0 && data[pos + 1u64] == b1 && data[pos + 2u64] == b2 && data[pos + 3u64] == b3 {
+            let blen = (read_u32_le(data, pos + 4u64) ?? 0u32).to_u64()
+            if blen >= 2u64 && blen <= 65536u64 && (blen % 2u64) == 0u64 && pos + 8u64 + blen <= data.len() {
+                let s = decode_utf16le(data[(pos + 8u64)..(pos + 8u64 + blen)]).trim()
+                if is_readable_onenote_text(s) && !seen.contains(s) {
+                    let _ = seen.insert(s.clone())
+                    total += s.len() + 1u64
+                    lines.push(s)
+                    pos += 8u64 + blen
+                    continue
+                }
+            }
+        }
+        pos += 1u64
+    }
+}
+
+priv fn is_readable_onenote_text(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let printable: u64 = 0u64
+    let total: u64 = 0u64
+    for ch in s.chars() {
+        total += 1u64
+        if (ch >= 0x20u32 && ch <= 0x7Eu32) || ch == 0x09u32 || ch == 0x0Au32 || ch == 0x0Du32 ||
+           (ch >= 0x00A0u32 && ch <= 0x024Fu32) ||
+           (ch >= 0x4E00u32 && ch <= 0x9FFFu32) ||
+           (ch >= 0x3040u32 && ch <= 0x30FFu32) ||
+           (ch >= 0x0400u32 && ch <= 0x04FFu32) {
+            printable += 1u64
+        } else if ch == 0xFFFDu32 || ch < 0x20u32 {
+            return false
+        }
+    }
+    printable > 0u64 && printable * 10u64 >= total * 8u64
+}
+
+priv fn is_onenote_u16_char(unit: u16) -> bool {
+    (unit >= 0x20u16 && unit <= 0x7Eu16) ||
+    unit == 0x09u16 || unit == 0x0Au16 || unit == 0x0Du16 ||
+    (unit >= 0x00A0u16 && unit <= 0x024Fu16) ||
+    (unit >= 0x4E00u16 && unit <= 0x9FFFu16) ||
+    (unit >= 0x3040u16 && unit <= 0x30FFu16) ||
+    (unit >= 0x0400u16 && unit <= 0x04FFu16)
+}
+
+priv fn scan_utf16le_prose(data: [u8], max_bytes: u64, mut lines: Vec<str>, mut seen: Set<str>) {
+    let total: u64 = 0u64
+    let start_off: u64 = if data.len() > 1024u64 { 1024u64 } else { 0u64 }
+    let pos = start_off
+    while pos + 8u64 <= data.len() && total < max_bytes {
+        let u = read_u16_le(data, pos) ?? 0u16
+        if !is_onenote_u16_char(u) {
+            pos += 1u64
+            continue
+        }
+        let run_start = pos
+        let run_units: u64 = 0u64
+        let letters: u64 = 0u64
+        while pos + 2u64 <= data.len() && run_units < 4096u64 {
+            let cu = read_u16_le(data, pos) ?? 0u16
+            if !is_onenote_u16_char(cu) {
+                break
+            }
+            if (cu >= 65u16 && cu <= 90u16) || (cu >= 97u16 && cu <= 122u16) ||
+               (cu >= 0x00C0u16 && cu <= 0x024Fu16) ||
+               (cu >= 0x4E00u16 && cu <= 0x9FFFu16) ||
+               (cu >= 0x0400u16 && cu <= 0x04FFu16) {
+                letters += 1u64
+            }
+            run_units += 1u64
+            pos += 2u64
+        }
+        if run_units >= 4u64 && letters >= 2u64 {
+            let s = decode_utf16le(data[run_start..pos]).trim()
+            if s.len() >= 4u64 && !is_onenote_noise(s) && !seen.contains(s) {
+                let _ = seen.insert(s.clone())
+                total += s.len() + 1u64
+                lines.push(s)
+            }
+        }
+        if pos == run_start {
+            pos += 2u64
+        }
+    }
+}
+
+priv fn is_onenote_noise(s: str) -> bool {
+    let low = std.text.lower(s)
+    low == "calibri" || low == "arial" || low == "segoe ui" ||
+    low == "times new roman" || low == "consolas" ||
+    low.ends_with(".ttf") || low.starts_with("http://schemas.")
+}
+
+/// Shared signature scanner for embedded JPEG and PNG payloads.
+pub fn scan_embedded_images(
+    data: [u8],
+    max_images: u64,
+    max_image_bytes: u64,
+    mut images: Vec<autopsy.ExtractedImage>,
+) {
+    let pos: u64 = 0u64
+    while pos + 16u64 < data.len() && images.len() < max_images {
+        // PNG signature: 89 50 4E 47 0D 0A 1A 0A
+        if data[pos] == 0x89u8 && data[pos + 1u64] == 0x50u8 &&
+           data[pos + 2u64] == 0x4Eu8 && data[pos + 3u64] == 0x47u8 &&
+           data[pos + 4u64] == 0x0Du8 && data[pos + 5u64] == 0x0Au8 &&
+           data[pos + 6u64] == 0x1Au8 && data[pos + 7u64] == 0x0Au8 {
+            if find_png_end(data, pos, max_image_bytes) is .Some(end_pos) {
+                if end_pos > pos && end_pos - pos <= max_image_bytes {
+                    images.push(make_extracted_image(images.len(), .None, "png", data[pos..end_pos]))
+                }
+                pos = end_pos
+                continue
+            }
+        }
+        // JPEG signature: FF D8 FF (E0/E1/E2/DB/EE/FE)
+        if data[pos] == 0xFFu8 && data[pos + 1u64] == 0xD8u8 && data[pos + 2u64] == 0xFFu8 {
+            let m = data[pos + 3u64]
+            if m == 0xE0u8 || m == 0xE1u8 || m == 0xE2u8 || m == 0xDBu8 || m == 0xEEu8 || m == 0xFEu8 {
+                if find_jpeg_end(data, pos, max_image_bytes) is .Some(end_pos) {
+                    if end_pos > pos + 32u64 && end_pos - pos <= max_image_bytes {
+                        images.push(make_extracted_image(images.len(), .None, "jpeg", data[pos..end_pos]))
+                        pos = end_pos
+                        continue
+                    }
+                }
+            }
+        }
+        pos += 1u64
+    }
+}
+
+priv fn find_png_end(data: [u8], start: u64, max_bytes: u64) -> Option<u64> {
+    let pos = start + 8u64
+    let limit = if data.len() - start < max_bytes { data.len() } else { start + max_bytes }
+    while pos + 12u64 <= limit {
+        let len = (read_u32_be(data, pos) ?? 0u32).to_u64()
+        let t0 = data[pos + 4u64]
+        let t1 = data[pos + 5u64]
+        let t2 = data[pos + 6u64]
+        let t3 = data[pos + 7u64]
+        if len > limit - (pos + 12u64) {
+            return .None
+        }
+        let next = pos + 12u64 + len
+        if t0 == 73u8 && t1 == 69u8 && t2 == 78u8 && t3 == 68u8 { // "IEND"
+            return .Some(next)
+        }
+        pos = next
+    }
+    .None
+}
+
+priv fn find_jpeg_end(data: [u8], start: u64, max_bytes: u64) -> Option<u64> {
+    let limit = if data.len() - start < max_bytes { data.len() } else { start + max_bytes }
+    let pos = start + 2u64
+    while pos + 1u64 < limit {
+        if data[pos] == 0xFFu8 && data[pos + 1u64] == 0xD9u8 {
+            return .Some(pos + 2u64)
+        }
+        pos += 1u64
+    }
+    .None
+}
+
+priv fn read_u32_be(b: [u8], off: u64) -> Option<u32> {
+    if off > b.len() || b.len() - off < 4u64 {
+        return .None
+    }
+    let b0 = b[off].to_u32()
+    let b1 = b[off + 1u64].to_u32()
+    let b2 = b[off + 2u64].to_u32()
+    let b3 = b[off + 3u64].to_u32()
+    .Some((b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3)
+}

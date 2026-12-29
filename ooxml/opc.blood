@@ -268,6 +268,8 @@ pub fn media_format(path: str) -> Option<str> {
         "tif" | "tiff" => .Some("tiff"),
         "bmp" => .Some("bmp"),
         "svg" => .Some("svg"),
+        "wmf" => .Some("wmf"),
+        "emf" => .Some("emf"),
         _ => .None,
     }
 }
@@ -285,6 +287,185 @@ pub fn ascii_lower(s: str) -> str {
     b.to_str() catch { std.Malformed => s.clone() }
 }
 
+pub fn oox_u16_le(b: [u8], off: u64) -> Option<u16> {
+    if off > b.len() || b.len() - off < 2u64 { return .None }
+    .Some(b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16))
+}
+
+pub fn oox_i16_le(b: [u8], off: u64) -> Option<i16> {
+    if oox_u16_le(b, off) is .Some(v) { .Some(v.to_i16()) } else { .None }
+}
+
+pub fn oox_u32_le(b: [u8], off: u64) -> Option<u32> {
+    if off > b.len() || b.len() - off < 4u64 { return .None }
+    let b0 = b[off].to_u32()
+    let b1 = b[off + 1u64].to_u32()
+    let b2 = b[off + 2u64].to_u32()
+    let b3 = b[off + 3u64].to_u32()
+    .Some(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+}
+
+pub fn oox_i32_le(b: [u8], off: u64) -> Option<i32> {
+    if oox_u32_le(b, off) is .Some(v) { .Some(v.to_i32()) } else { .None }
+}
+
+pub fn oox_u64_le(b: [u8], off: u64) -> Option<u64> {
+    if off > b.len() || b.len() - off < 8u64 { return .None }
+    let lo = (oox_u32_le(b, off) ?? 0u32).to_u64()
+    let hi = (oox_u32_le(b, off + 4u64) ?? 0u32).to_u64()
+    .Some(lo | (hi << 32u64))
+}
+
+pub fn oox_f64_le(b: [u8], off: u64) -> Option<f64> {
+    if oox_u64_le(b, off) is .Some(bits) { .Some(std.f64.from_bits(bits)) } else { .None }
+}
+
+pub fn is_wmf_bytes(data: [u8]) -> bool {
+    if data.len() >= 22u64 && data[0] == 0xD7u8 && data[1] == 0xCDu8 && data[2] == 0xC6u8 && data[3] == 0x9Au8 {
+        return true
+    }
+    data.len() >= 18u64 && (data[0] == 0x01u8 || data[0] == 0x02u8) && data[1] == 0x00u8 && data[2] == 0x09u8 && data[3] == 0x00u8
+}
+
+pub fn is_emf_bytes(data: [u8]) -> bool {
+    data.len() >= 44u64 &&
+        data[0] == 0x01u8 && data[1] == 0x00u8 && data[2] == 0x00u8 && data[3] == 0x00u8 &&
+        data[40] == 0x20u8 && data[41] == 0x45u8 && data[42] == 0x4Du8 && data[43] == 0x46u8 // " EMF"
+}
+
+pub fn probe_wmf_emf_dims(data: [u8], fmt: str) -> (Option<u32>, Option<u32>) {
+    if fmt == "wmf" && data.len() >= 22u64 &&
+       data[0] == 0xD7u8 && data[1] == 0xCDu8 && data[2] == 0xC6u8 && data[3] == 0x9Au8 {
+        // Placeable WMF header: left(6), top(8), right(10), bottom(12) as i16 LE
+        let left = (oox_i16_le(data, 6u64) ?? 0i16).to_i64()
+        let top = (oox_i16_le(data, 8u64) ?? 0i16).to_i64()
+        let right = (oox_i16_le(data, 10u64) ?? 0i16).to_i64()
+        let bottom = (oox_i16_le(data, 12u64) ?? 0i16).to_i64()
+        let w = if right > left { right - left } else { left - right }
+        let h = if bottom > top { bottom - top } else { top - bottom }
+        if w > 0i64 && h > 0i64 {
+            return (.Some(w.to_u32()), .Some(h.to_u32()))
+        }
+        return (.None, .None)
+    }
+    if fmt == "emf" && is_emf_bytes(data) {
+        // EMR_HEADER rclBounds: left(8), top(12), right(16), bottom(20) as i32 LE
+        let left = (oox_i32_le(data, 8u64) ?? 0i32).to_i64()
+        let top = (oox_i32_le(data, 12u64) ?? 0i32).to_i64()
+        let right = (oox_i32_le(data, 16u64) ?? 0i32).to_i64()
+        let bottom = (oox_i32_le(data, 20u64) ?? 0i32).to_i64()
+        let w = if right > left { right - left } else { left - right }
+        let h = if bottom > top { bottom - top } else { top - bottom }
+        if w > 0i64 && h > 0i64 && w <= 1000000i64 && h <= 1000000i64 {
+            return (.Some(w.to_u32()), .Some(h.to_u32()))
+        }
+        // Fallback to rclFrame (24..40) in 0.01 mm units
+        let fl = (oox_i32_le(data, 24u64) ?? 0i32).to_i64()
+        let ft = (oox_i32_le(data, 28u64) ?? 0i32).to_i64()
+        let fr = (oox_i32_le(data, 32u64) ?? 0i32).to_i64()
+        let fb = (oox_i32_le(data, 36u64) ?? 0i32).to_i64()
+        let fw = if fr > fl { fr - fl } else { fl - fr }
+        let fh = if fb > ft { fb - ft } else { ft - fb }
+        if fw > 0i64 && fh > 0i64 {
+            let pw = if fw >= 100i64 { fw / 100i64 } else { 1i64 }
+            let ph = if fh >= 100i64 { fh / 100i64 } else { 1i64 }
+            return (.Some(pw.to_u32()), .Some(ph.to_u32()))
+        }
+        return (.None, .None)
+    }
+    (.None, .None)
+}
+
+/// Extract readable text runs from WMF (`META_EXTTEXTOUT`/`META_TEXTOUT`) or EMF (`EMR_EXTTEXTOUTW`/`EMR_EXTTEXTOUTA`).
+pub fn extract_metafile_text(data: [u8], fmt: str) -> str {
+    let parts: Vec<str> = []
+    if fmt == "wmf" {
+        let start: u64 = if data.len() >= 22u64 && data[0] == 0xD7u8 && data[1] == 0xCDu8 && data[2] == 0xC6u8 && data[3] == 0x9Au8 {
+            22u64
+        } else {
+            0u64
+        }
+        if start + 18u64 > data.len() {
+            return ""
+        }
+        let pos = start + 18u64
+        let steps: u64 = 0u64
+        while pos + 6u64 <= data.len() && steps < 100000u64 {
+            steps += 1u64
+            let size_words = (oox_u32_le(data, pos) ?? 0u32).to_u64()
+            let func = oox_u16_le(data, pos + 4u64) ?? 0u16
+            if size_words < 3u64 || func == 0u16 {
+                break
+            }
+            if size_words > (data.len() - pos) / 2u64 {
+                break
+            }
+            let rec_bytes = size_words * 2u64
+            if func == 0x0A32u16 && rec_bytes >= 14u64 { // META_EXTTEXTOUT
+                let ch_len = (oox_u16_le(data, pos + 10u64) ?? 0u16).to_u64()
+                let fw_opts = oox_u16_le(data, pos + 12u64) ?? 0u16
+                let has_rect = (fw_opts & 0x06u16) != 0u16
+                let str_off = pos + (if has_rect { 22u64 } else { 14u64 })
+                if ch_len > 0u64 && str_off < pos + rec_bytes && ch_len <= (pos + rec_bytes - str_off) {
+                    let s = autopsy.ole2.decode_cp1252(data[str_off..(str_off + ch_len)]).trim()
+                    if !s.is_empty() {
+                        parts.push(s)
+                    }
+                }
+            } else if func == 0x0521u16 && rec_bytes >= 8u64 { // META_TEXTOUT
+                let ch_len = (oox_u16_le(data, pos + 6u64) ?? 0u16).to_u64()
+                let str_off = pos + 8u64
+                if ch_len > 0u64 && str_off < pos + rec_bytes && ch_len <= (pos + rec_bytes - str_off) {
+                    let s = autopsy.ole2.decode_cp1252(data[str_off..(str_off + ch_len)]).trim()
+                    if !s.is_empty() {
+                        parts.push(s)
+                    }
+                }
+            }
+            pos += rec_bytes
+        }
+    } else if fmt == "emf" {
+        if !is_emf_bytes(data) {
+            return ""
+        }
+        let pos: u64 = 0u64
+        let steps: u64 = 0u64
+        while pos + 8u64 <= data.len() && steps < 100000u64 {
+            steps += 1u64
+            let rtype = oox_u32_le(data, pos) ?? 0u32
+            let rsize = (oox_u32_le(data, pos + 4u64) ?? 0u32).to_u64()
+            if rsize < 8u64 || rsize > data.len() - pos {
+                break
+            }
+            if rtype == 0x0Eu32 { // EMR_EOF
+                break
+            }
+            if (rtype == 0x54u32 || rtype == 0x53u32) && rsize >= 76u64 {
+                // EMR_EXTTEXTOUTW (0x54) / EMR_EXTTEXTOUTA (0x53)
+                // EmrText starts at offset 36: nChars at +8 (44), offString at +12 (48)
+                let n_chars = (oox_u32_le(data, pos + 44u64) ?? 0u32).to_u64()
+                let off_str = (oox_u32_le(data, pos + 48u64) ?? 0u32).to_u64()
+                if n_chars > 0u64 && off_str >= 76u64 && off_str < rsize {
+                    let byte_len = if rtype == 0x54u32 { n_chars * 2u64 } else { n_chars }
+                    if byte_len <= rsize - off_str {
+                        let slice = data[(pos + off_str)..(pos + off_str + byte_len)]
+                        let s = if rtype == 0x54u32 {
+                            autopsy.ole2.decode_utf16le(slice).trim()
+                        } else {
+                            autopsy.ole2.decode_cp1252(slice).trim()
+                        }
+                        if !s.is_empty() {
+                            parts.push(s)
+                        }
+                    }
+                }
+            }
+            pos += rsize
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
 pub fn probe_image_dims(data: [u8], fmt: str) -> (Option<u32>, Option<u32>) {
     if fmt == "svg" {
         let vp = svg.probe_svg_viewport(data, 0u64, 0u64) catch {
@@ -293,6 +474,9 @@ pub fn probe_image_dims(data: [u8], fmt: str) -> (Option<u32>, Option<u32>) {
         let w: Option<u32> = if vp.width > 0u64 { .Some(vp.width.to_u32()) } else { .None }
         let h: Option<u32> = if vp.height > 0u64 { .Some(vp.height.to_u32()) } else { .None }
         return (w, h)
+    }
+    if fmt == "wmf" || fmt == "emf" {
+        return probe_wmf_emf_dims(data, fmt)
     }
     let caps = image.Caps { max_pixels: 268435456u64, max_chunks: 4096u64 }
     match image.probe(data, caps) {
@@ -366,6 +550,138 @@ pub fn extract_remaining_media(
                 return
             }
             extract_media_file(archive, entry.path, zopts, .None, opts, mut images, mut warnings, mut seen)
+        }
+    }
+}
+
+/// Collect text runs from any WMF/EMF metafiles under `prefix`.
+pub fn extract_metafile_texts_in_prefix(
+    archive: zip.Archive,
+    prefix: str,
+    zopts: zip.Options,
+    opts: autopsy.Options,
+    mut extra_parts: Vec<str>,
+) {
+    let seen_count: u64 = 0u64
+    let max_mf: u64 = 32u64
+    for entry in archive.entries() {
+        if seen_count >= max_mf {
+            break
+        }
+        if !entry.path.starts_with(prefix) {
+            continue
+        }
+        let .Some(fmt) = media_format(entry.path) else {
+            continue
+        }
+        if fmt != "wmf" && fmt != "emf" {
+            continue
+        }
+        seen_count += 1u64
+        let .Some(bytes) = read_entry_opt(archive, entry.path, zopts) else {
+            continue
+        }
+        if bytes.len() > opts.limits.max_image_bytes {
+            continue
+        }
+        let txt = extract_metafile_text(bytes.view_of(), fmt).trim()
+        if !txt.is_empty() {
+            extra_parts.push(txt)
+        }
+    }
+}
+
+/// Extract embedded OLE2 objects under `{word,xl,ppt}/embeddings/*.bin`.
+pub fn extract_embedded_ole_objects(
+    archive: zip.Archive,
+    prefix: str,
+    zopts: zip.Options,
+    opts: autopsy.Options,
+    mut extra_parts: Vec<str>,
+    mut images: Vec<autopsy.ExtractedImage>,
+    mut warnings: Vec<str>,
+) {
+    let max_embeds: u64 = 16u64
+    let max_embed_bytes: u64 = if opts.limits.max_input_bytes < 16777216u64 {
+        opts.limits.max_input_bytes
+    } else {
+        16777216u64
+    }
+    let count: u64 = 0u64
+    for entry in archive.entries() {
+        if count >= max_embeds {
+            warnings.push("embedded OLE object limit reached; skipping remaining embeddings")
+            break
+        }
+        if !entry.path.starts_with(prefix) {
+            continue
+        }
+        if !ascii_lower(entry.path).ends_with(".bin") {
+            continue
+        }
+        let .Some(ebytes) = read_entry_opt(archive, entry.path, zopts) else {
+            continue
+        }
+        if ebytes.len() < 8u64 || ebytes.len() > max_embed_bytes {
+            continue
+        }
+        if !autopsy.ole2.is_cfb_magic(ebytes.view_of()) {
+            continue
+        }
+        count += 1u64
+        let rem_imgs = if opts.extract_images && images.len() < opts.limits.max_images {
+            opts.limits.max_images - images.len()
+        } else {
+            0u64
+        }
+        let sub_opts = autopsy.Options {
+            limits: autopsy.Limits {
+                max_input_bytes: max_embed_bytes,
+                max_output_bytes: if opts.limits.max_output_bytes < 8388608u64 { opts.limits.max_output_bytes } else { 8388608u64 },
+                max_images: rem_imgs,
+                max_image_bytes: opts.limits.max_image_bytes,
+                max_pages: if opts.limits.max_pages < 256u64 { opts.limits.max_pages } else { 256u64 },
+                max_zip_entries: 256u64,
+            },
+            extract_images: opts.extract_images && rem_imgs > 0u64,
+            filename_hint: .Some(entry.path.clone()),
+            mime_hint: .Some("application/x-ole-storage"),
+            password: .None,
+            readability: false,
+        }
+        let sub = try {
+            autopsy.ole2.extract(ebytes.view_of(), "application/x-ole-storage", sub_opts)?
+        } catch {
+            autopsy.Error.EmptyInput
+            | autopsy.Error.TooLarge
+            | autopsy.Error.UnsupportedFormat
+            | autopsy.Error.Malformed
+            | autopsy.Error.Encrypted
+            | autopsy.Error.LimitExceeded
+            | autopsy.Error.Internal => continue,
+        }
+        let st = sub.content.trim()
+        if !st.is_empty() {
+            extra_parts.push("### Embedded Object (${entry.path})\n\n${st}")
+        }
+        if opts.extract_images {
+            for img in sub.images {
+                if images.len() >= opts.limits.max_images {
+                    break
+                }
+                images.push(autopsy.ExtractedImage {
+                    index: images.len(),
+                    page: .None,
+                    format: img.format.clone(),
+                    width: img.width,
+                    height: img.height,
+                    colorspace: img.colorspace.clone(),
+                    bits_per_component: img.bits_per_component,
+                    is_mask: img.is_mask,
+                    bbox: img.bbox,
+                    data: img.data.clone(),
+                })
+            }
         }
     }
 }

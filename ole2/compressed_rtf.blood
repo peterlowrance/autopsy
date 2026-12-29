@@ -208,6 +208,176 @@ pub fn extract_rtf_text(rtf: [u8]) -> str {
     out.into_str_lossy().trim()
 }
 
+/// Detect and extract HTML encapsulated in RTF (`\fromhtml1`) per MS-OXRTFHTML.
+/// Processes `{\*\htmltag...}`, `{\*\mhtmltag...}`, skips `\htmlrtf ... \htmlrtf0`
+/// RTF-only regions, and decodes `\'hh` and `\uN` escapes.
+pub fn extract_html_from_rtf(rtf: [u8]) -> Option<str> {
+    let head_len = if rtf.len() < 4096u64 { rtf.len() } else { 4096u64 }
+    let head = std.text.from_utf8_lossy(rtf[0..head_len])
+    if !head.contains("\\fromhtml") {
+        return .None
+    }
+
+    let out = std.bytes.Bytes.new()
+    let in_htmlrtf = false
+    let pos: u64 = 0u64
+    let depth: u64 = 0u64
+    let skip_depth: u64 = 0u64
+    let in_skip_group = false
+    let htmltag_depth: u64 = 0u64
+    let in_htmltag = false
+
+    while pos < rtf.len() {
+        let b = rtf[pos]
+        if b == 123u8 { // '{'
+            depth += 1u64
+            pos += 1u64
+            if pos + 1u64 < rtf.len() && rtf[pos] == 92u8 && rtf[pos + 1u64] == 42u8 { // '\*'
+                let kw_start = pos + 2u64
+                if kw_start < rtf.len() && rtf[kw_start] == 92u8 {
+                    kw_start += 1u64
+                }
+                let kw_end = kw_start
+                while kw_end < rtf.len() && is_ascii_alpha(rtf[kw_end]) {
+                    kw_end += 1u64
+                }
+                let kw = std.text.from_utf8_lossy(rtf[kw_start..kw_end])
+                if kw == "htmltag" || kw == "mhtmltag" {
+                    // Advance past optional numeric arg and single space delimiter.
+                    let p = kw_end
+                    while p < rtf.len() && rtf[p] >= 48u8 && rtf[p] <= 57u8 {
+                        p += 1u64
+                    }
+                    if p < rtf.len() && rtf[p] == 32u8 {
+                        p += 1u64
+                    }
+                    if !in_skip_group {
+                        in_htmltag = true
+                        htmltag_depth = depth
+                    }
+                    pos = p
+                    continue
+                }
+                if !in_skip_group {
+                    in_skip_group = true
+                    skip_depth = depth
+                }
+                pos += 2u64
+                continue
+            }
+            continue
+        }
+        if b == 125u8 { // '}'
+            if in_htmltag && depth == htmltag_depth {
+                in_htmltag = false
+            }
+            if in_skip_group && depth == skip_depth {
+                in_skip_group = false
+            }
+            if depth > 0u64 {
+                depth -= 1u64
+            }
+            pos += 1u64
+            continue
+        }
+        if b == 92u8 { // '\'
+            pos += 1u64
+            if pos >= rtf.len() { break }
+            let next = rtf[pos]
+            if next == 39u8 && pos + 2u64 < rtf.len() { // \'hh
+                let h1 = hex_nibble(rtf[pos + 1u64])
+                let h2 = hex_nibble(rtf[pos + 2u64])
+                pos += 3u64
+                if !in_skip_group && (!in_htmlrtf || in_htmltag) {
+                    if h1 is .Some(v1) {
+                        if h2 is .Some(v2) {
+                            let _ = out.push_scalar(cp1252_scalar((v1 << 4u8) | v2))
+                        }
+                    }
+                }
+                continue
+            }
+            if next == 92u8 || next == 123u8 || next == 125u8 {
+                if !in_skip_group && (!in_htmlrtf || in_htmltag) {
+                    out.push_byte(next)
+                }
+                pos += 1u64
+                continue
+            }
+            if next == 126u8 {
+                if !in_skip_group && (!in_htmlrtf || in_htmltag) {
+                    out.push_byte(32u8)
+                }
+                pos += 1u64
+                continue
+            }
+            if is_ascii_alpha(next) {
+                let start = pos
+                while pos < rtf.len() && is_ascii_alpha(rtf[pos]) {
+                    pos += 1u64
+                }
+                let word = std.text.from_utf8_lossy(rtf[start..pos])
+                let neg = false
+                if pos < rtf.len() && rtf[pos] == 45u8 {
+                    neg = true
+                    pos += 1u64
+                }
+                let has_num = false
+                let num: i64 = 0i64
+                while pos < rtf.len() && rtf[pos] >= 48u8 && rtf[pos] <= 57u8 {
+                    has_num = true
+                    num = num * 10i64 + (rtf[pos] - 48u8).to_i64()
+                    pos += 1u64
+                }
+                if neg { num = -num }
+                if pos < rtf.len() && rtf[pos] == 32u8 {
+                    pos += 1u64
+                }
+                if word == "htmlrtf" {
+                    in_htmlrtf = !(has_num && num == 0i64)
+                } else if word == "fonttbl" || word == "colortbl" || word == "stylesheet" ||
+                          word == "info" || word == "generator" || word == "listtable" ||
+                          word == "listoverridetable" || word == "xmlnstbl" {
+                    if !in_skip_group && !in_htmltag {
+                        in_skip_group = true
+                        skip_depth = depth
+                    }
+                } else if !in_skip_group && (!in_htmlrtf || in_htmltag) {
+                    if word == "par" || word == "line" {
+                        out.push_byte(10u8)
+                    } else if word == "tab" {
+                        out.push_byte(9u8)
+                    } else if word == "u" && has_num {
+                        let cp = if num < 0i64 { num + 65536i64 } else { num }
+                        if cp >= 0i64 && cp <= 0x10FFFFi64 {
+                            let _ = out.push_scalar(cp.to_u32())
+                        }
+                        if pos < rtf.len() && rtf[pos] != 92u8 && rtf[pos] != 123u8 && rtf[pos] != 125u8 {
+                            pos += 1u64
+                        }
+                    }
+                }
+                continue
+            }
+            pos += 1u64
+            continue
+        }
+        if b == 13u8 || b == 10u8 {
+            if in_htmltag {
+                out.push_byte(b)
+            }
+            pos += 1u64
+            continue
+        }
+        if !in_skip_group && (!in_htmlrtf || in_htmltag) {
+            out.push_byte(b)
+        }
+        pos += 1u64
+    }
+    let html = out.into_str_lossy().trim()
+    if html.is_empty() { .None } else { .Some(html) }
+}
+
 priv fn is_skip_destination(word: str) -> bool {
     word == "fonttbl" ||
     word == "colortbl" ||

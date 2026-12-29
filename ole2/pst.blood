@@ -1,0 +1,437 @@
+namespace autopsy.ole2
+
+// Pure-Blood MS-PST reader (!BDN magic).
+// Supports Unicode (wVer >= 23, 64-bit B-tree) and ANSI (wVer <= 15, 32-bit B-tree),
+// Permutative (0x01) and None (0x00) block encoding, NBT & BBT traversal with
+// cycle/depth guards, and LTP Property Context (PC) extraction for message nodes.
+
+@derive(Copy)
+struct PstBbtEntry {
+    bid: u64
+    ib: u64
+    cb: u64
+}
+
+@derive(Copy)
+struct PstNbtEntry {
+    nid: u64
+    bid_data: u64
+    bid_sub: u64
+}
+
+pub fn is_pst_magic(data: [u8]) -> bool {
+    data.len() >= 4u64 &&
+    data[0] == 0x21u8 && data[1] == 0x42u8 && data[2] == 0x44u8 && data[3] == 0x4Eu8 // "!BDN"
+}
+
+pub fn extract_pst(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    if !is_pst_magic(data) || data.len() < 564u64 {
+        fail autopsy.Error.Malformed
+    }
+    let meta = autopsy.Metadata.empty()
+    let warnings: Vec<str> = []
+
+    let w_ver = (read_u16_le(data, 10u64) ?? 0u16).to_u64()
+    let is_unicode = w_ver >= 23u64
+    let b_crypt = if is_unicode { data[513u64] } else { data[461u64] }
+    if b_crypt != 0u8 && b_crypt != 1u8 {
+        fail autopsy.Error.Encrypted
+    }
+
+    let (nbt_ib, bbt_ib): (u64, u64) = if is_unicode {
+        // Unicode ROOT struct: BREFNBT at offset 216 (bid:8, ib:8), BREFBBT at 232 (bid:8, ib:8)
+        let nb = read_u64_le(data, 224u64) ?? 0u64
+        let bb = read_u64_le(data, 240u64) ?? 0u64
+        (nb, bb)
+    } else {
+        // ANSI ROOT struct: BREFNBT at offset 184 (bid:4, ib:4), BREFBBT at 192 (bid:4, ib:4)
+        let nb = (read_u32_le(data, 188u64) ?? 0u32).to_u64()
+        let bb = (read_u32_le(data, 196u64) ?? 0u32).to_u64()
+        (nb, bb)
+    }
+
+    let bbt: Map<u64, PstBbtEntry> = Map.new()
+    let bbt_visited: Set<u64> = Set.new()
+    if bbt_ib > 0u64 && bbt_ib + 512u64 <= data.len() {
+        walk_pst_bbt(data, bbt_ib, is_unicode, 0u64, mut bbt, mut bbt_visited)
+    }
+
+    let nbts: Vec<PstNbtEntry> = []
+    let nbt_visited: Set<u64> = Set.new()
+    if nbt_ib > 0u64 && nbt_ib + 512u64 <= data.len() {
+        walk_pst_nbt(data, nbt_ib, is_unicode, 0u64, mut nbts, mut nbt_visited)
+    }
+
+    let pages: Vec<autopsy.Page> = []
+    let full_parts: Vec<str> = []
+    let max_pages = opts.limits.max_pages
+
+    for nbt in nbts.view_of() {
+        if pages.len() >= max_pages {
+            warnings.push("page limit exceeded; skipping remaining PST messages")
+            break
+        }
+        // Normal message node type is 0x04 (NID_TYPE_NORMAL_MESSAGE).
+        let nid_type = nbt.nid & 0x1Fu64
+        if nid_type != 0x04u64 || nbt.bid_data == 0u64 {
+            continue
+        }
+        if read_pst_data_block(data, nbt.bid_data, bbt, b_crypt, is_unicode, opts.limits.max_output_bytes) is .Some(raw_pc) {
+            let msg_text = extract_pst_pc_message(data, raw_pc.view_of(), nbt.bid_sub, bbt, b_crypt, is_unicode, opts)
+            if !msg_text.is_empty() {
+                let pnum = pages.len() + 1u64
+                pages.push(autopsy.Page {
+                    number: pnum,
+                    content: msg_text.clone(),
+                    needs_ocr: false,
+                    width: .None,
+                    height: .None,
+                })
+                full_parts.push(msg_text)
+            }
+        }
+    }
+
+    meta.page_count = .Some(pages.len())
+    let content = std.text.join(full_parts, "\n\n---\n\n")
+
+    autopsy.ParseOutput {
+        metadata: meta,
+        content: content,
+        pages: pages,
+        images: [],
+        warnings: warnings,
+    }
+}
+
+priv fn walk_pst_bbt(
+    data: [u8],
+    ib: u64,
+    is_unicode: bool,
+    depth: u64,
+    mut bbt: Map<u64, PstBbtEntry>,
+    mut visited: Set<u64>,
+) {
+    if depth > 16u64 || ib + 512u64 > data.len() || visited.contains(ib) {
+        return
+    }
+    let _ = visited.insert(ib)
+    let page = data[ib..(ib + 512u64)]
+    let meta_off: u64 = if is_unicode { 488u64 } else { 496u64 }
+    let c_ent = page[meta_off].to_u64()
+    let cb_ent = page[meta_off + 2u64].to_u64()
+    let c_level = page[meta_off + 3u64].to_u64()
+    let ptype = page[meta_off + (if is_unicode { 8u64 } else { 4u64 })]
+    if ptype != 0x80u8 || cb_ent == 0u64 || c_ent == 0u64 || c_ent * cb_ent > meta_off {
+        return
+    }
+    if c_level == 0u64 {
+        for i in 0..c_ent {
+            let eoff = i * cb_ent
+            if is_unicode && cb_ent >= 24u64 {
+                let bid = (read_u64_le(page, eoff) ?? 0u64) & 0xFFFFFFFFFFFFFFFCu64
+                let eib = read_u64_le(page, eoff + 8u64) ?? 0u64
+                let cb = (read_u16_le(page, eoff + 16u64) ?? 0u16).to_u64()
+                if bid != 0u64 && cb > 0u64 {
+                    bbt.insert(bid, PstBbtEntry { bid: bid, ib: eib, cb: cb })
+                }
+            } else if !is_unicode && cb_ent >= 12u64 {
+                let bid = (read_u32_le(page, eoff) ?? 0u32).to_u64() & 0xFFFFFFFCu64
+                let eib = (read_u32_le(page, eoff + 4u64) ?? 0u32).to_u64()
+                let cb = (read_u16_le(page, eoff + 8u64) ?? 0u16).to_u64()
+                if bid != 0u64 && cb > 0u64 {
+                    bbt.insert(bid, PstBbtEntry { bid: bid, ib: eib, cb: cb })
+                }
+            }
+        }
+    } else {
+        for i in 0..c_ent {
+            let eoff = i * cb_ent
+            let child_ib = if is_unicode && cb_ent >= 24u64 {
+                read_u64_le(page, eoff + 16u64) ?? 0u64
+            } else if !is_unicode && cb_ent >= 12u64 {
+                (read_u32_le(page, eoff + 8u64) ?? 0u32).to_u64()
+            } else {
+                0u64
+            }
+            if child_ib > 0u64 {
+                walk_pst_bbt(data, child_ib, is_unicode, depth + 1u64, mut bbt, mut visited)
+            }
+        }
+    }
+}
+
+priv fn walk_pst_nbt(
+    data: [u8],
+    ib: u64,
+    is_unicode: bool,
+    depth: u64,
+    mut nbts: Vec<PstNbtEntry>,
+    mut visited: Set<u64>,
+) {
+    if depth > 16u64 || ib + 512u64 > data.len() || visited.contains(ib) || nbts.len() >= 100000u64 {
+        return
+    }
+    let _ = visited.insert(ib)
+    let page = data[ib..(ib + 512u64)]
+    let meta_off: u64 = if is_unicode { 488u64 } else { 496u64 }
+    let c_ent = page[meta_off].to_u64()
+    let cb_ent = page[meta_off + 2u64].to_u64()
+    let c_level = page[meta_off + 3u64].to_u64()
+    let ptype = page[meta_off + (if is_unicode { 8u64 } else { 4u64 })]
+    if ptype != 0x81u8 || cb_ent == 0u64 || c_ent == 0u64 || c_ent * cb_ent > meta_off {
+        return
+    }
+    if c_level == 0u64 {
+        for i in 0..c_ent {
+            let eoff = i * cb_ent
+            if is_unicode && cb_ent >= 32u64 {
+                let nid = read_u64_le(page, eoff) ?? 0u64
+                let bid_data = (read_u64_le(page, eoff + 8u64) ?? 0u64) & 0xFFFFFFFFFFFFFFFCu64
+                let bid_sub = (read_u64_le(page, eoff + 16u64) ?? 0u64) & 0xFFFFFFFFFFFFFFFCu64
+                nbts.push(PstNbtEntry { nid: nid, bid_data: bid_data, bid_sub: bid_sub })
+            } else if !is_unicode && cb_ent >= 16u64 {
+                let nid = (read_u32_le(page, eoff) ?? 0u32).to_u64()
+                let bid_data = (read_u32_le(page, eoff + 4u32.to_u64()) ?? 0u32).to_u64() & 0xFFFFFFFCu64
+                let bid_sub = (read_u32_le(page, eoff + 8u64) ?? 0u32).to_u64() & 0xFFFFFFFCu64
+                nbts.push(PstNbtEntry { nid: nid, bid_data: bid_data, bid_sub: bid_sub })
+            }
+        }
+    } else {
+        for i in 0..c_ent {
+            let eoff = i * cb_ent
+            let child_ib = if is_unicode && cb_ent >= 24u64 {
+                read_u64_le(page, eoff + 16u64) ?? 0u64
+            } else if !is_unicode && cb_ent >= 12u64 {
+                (read_u32_le(page, eoff + 8u64) ?? 0u32).to_u64()
+            } else {
+                0u64
+            }
+            if child_ib > 0u64 {
+                walk_pst_nbt(data, child_ib, is_unicode, depth + 1u64, mut nbts, mut visited)
+            }
+        }
+    }
+}
+
+priv fn read_pst_data_block(
+    data: [u8],
+    bid: u64,
+    bbt: Map<u64, PstBbtEntry>,
+    b_crypt: u8,
+    is_unicode: bool,
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
+    let key = bid & 0xFFFFFFFFFFFFFFFCu64
+    let .Some(ent) = bbt.lookup(key) else {
+        return .None
+    }
+    if ent.ib >= data.len() || ent.cb == 0u64 || ent.cb > data.len() - ent.ib || ent.cb > max_bytes {
+        return .None
+    }
+    let is_internal = (bid & 0x02u64) != 0u64
+    let raw = data[ent.ib..(ent.ib + ent.cb)]
+    if !is_internal {
+        let out = raw.to_vec()
+        if b_crypt == 1u8 {
+            pst_permute_decode(mut out)
+        }
+        return .Some(out)
+    }
+    // XBLOCK (cLevel == 1): concatenate child data blocks.
+    if raw.len() >= 8u64 && raw[0] == 0x01u8 && raw[1] == 0x01u8 {
+        let c_ent = (read_u16_le(raw, 2u64) ?? 0u16).to_u64()
+        let out = std.bytes.Bytes.new()
+        let stride: u64 = if is_unicode { 8u64 } else { 4u64 }
+        for i in 0..c_ent {
+            if out.len() >= max_bytes {
+                break
+            }
+            let off = 8u64 + i * stride
+            if off + stride > raw.len() {
+                break
+            }
+            let cbid = if is_unicode {
+                read_u64_le(raw, off) ?? 0u64
+            } else {
+                (read_u32_le(raw, off) ?? 0u32).to_u64()
+            }
+            if cbid != 0u64 && (cbid & 0x02u64) == 0u64 {
+                if read_pst_data_block(data, cbid, bbt, b_crypt, is_unicode, max_bytes) is .Some(chunk) {
+                    out.push_bytes(chunk.view_of())
+                }
+            }
+        }
+        return .Some(out.into_vec())
+    }
+    .None
+}
+
+/// MS-PST 5.1 Permutative Decoding inverse substitution table (`mpbbI`).
+pub fn pst_permute_decode(mut buf: Vec<u8>) {
+    let mpbb_i: Vec<u8> = [
+        71u8, 241u8, 180u8, 230u8, 11u8, 106u8, 114u8, 72u8, 133u8, 78u8, 158u8, 235u8, 226u8, 248u8, 148u8, 83u8,
+        224u8, 187u8, 160u8, 2u8, 232u8, 90u8, 9u8, 171u8, 219u8, 227u8, 186u8, 198u8, 124u8, 195u8, 16u8, 221u8,
+        57u8, 5u8, 150u8, 48u8, 245u8, 55u8, 96u8, 130u8, 140u8, 201u8, 19u8, 74u8, 107u8, 29u8, 243u8, 251u8,
+        143u8, 38u8, 151u8, 202u8, 145u8, 23u8, 1u8, 196u8, 50u8, 45u8, 110u8, 49u8, 149u8, 255u8, 217u8, 35u8,
+        209u8, 0u8, 94u8, 121u8, 220u8, 68u8, 59u8, 26u8, 40u8, 197u8, 97u8, 87u8, 32u8, 144u8, 61u8, 131u8,
+        185u8, 67u8, 190u8, 103u8, 210u8, 70u8, 66u8, 118u8, 192u8, 109u8, 91u8, 126u8, 178u8, 15u8, 22u8, 41u8,
+        60u8, 169u8, 3u8, 84u8, 13u8, 218u8, 93u8, 223u8, 246u8, 183u8, 199u8, 98u8, 205u8, 141u8, 6u8, 211u8,
+        105u8, 92u8, 134u8, 214u8, 20u8, 247u8, 165u8, 102u8, 117u8, 172u8, 177u8, 233u8, 69u8, 33u8, 112u8, 12u8,
+        135u8, 159u8, 116u8, 164u8, 34u8, 76u8, 111u8, 191u8, 31u8, 86u8, 170u8, 46u8, 179u8, 120u8, 51u8, 80u8,
+        176u8, 163u8, 146u8, 188u8, 207u8, 25u8, 28u8, 167u8, 99u8, 203u8, 30u8, 77u8, 62u8, 75u8, 27u8, 155u8,
+        79u8, 231u8, 240u8, 238u8, 173u8, 58u8, 181u8, 89u8, 4u8, 234u8, 64u8, 85u8, 37u8, 81u8, 229u8, 122u8,
+        137u8, 56u8, 104u8, 82u8, 123u8, 252u8, 39u8, 174u8, 215u8, 189u8, 250u8, 7u8, 244u8, 204u8, 142u8, 95u8,
+        239u8, 53u8, 156u8, 132u8, 43u8, 21u8, 213u8, 119u8, 52u8, 73u8, 182u8, 18u8, 10u8, 127u8, 113u8, 136u8,
+        253u8, 157u8, 24u8, 65u8, 125u8, 147u8, 216u8, 88u8, 44u8, 206u8, 254u8, 36u8, 175u8, 222u8, 184u8, 54u8,
+        200u8, 161u8, 128u8, 166u8, 153u8, 152u8, 168u8, 47u8, 14u8, 129u8, 101u8, 115u8, 228u8, 194u8, 162u8, 138u8,
+        212u8, 225u8, 17u8, 208u8, 8u8, 139u8, 42u8, 242u8, 237u8, 154u8, 100u8, 63u8, 193u8, 108u8, 249u8, 236u8,
+    ]
+    for i in 0..buf.len() {
+        buf[i] = mpbb_i[buf[i].to_u64()]
+    }
+}
+
+priv fn extract_pst_pc_message(
+    data: [u8],
+    hn_block: [u8],
+    bid_sub: u64,
+    bbt: Map<u64, PstBbtEntry>,
+    b_crypt: u8,
+    is_unicode: bool,
+    opts: autopsy.Options,
+) -> str {
+    let _ = data
+    let _ = bid_sub
+    let _ = bbt
+    let _ = b_crypt
+    let _ = is_unicode
+
+    // HN header: ibHnpm(0:2), bSig(2:1=0xEC), bClientSig(3:1=0xBC for PC), hidUserRoot(4:4)
+    if hn_block.len() < 12u64 || hn_block[2] != 0xECu8 || hn_block[3] != 0xBCu8 {
+        return ""
+    }
+    let ib_hnpm = (read_u16_le(hn_block, 0u64) ?? 0u16).to_u64()
+    if ib_hnpm + 4u64 > hn_block.len() {
+        return ""
+    }
+    let c_alloc = (read_u16_le(hn_block, ib_hnpm) ?? 0u16).to_u64()
+    let hid_user_root = read_u32_le(hn_block, 4u64) ?? 0u32
+    let .Some(bth_header) = hn_get_alloc(hn_block, ib_hnpm, c_alloc, hid_user_root) else {
+        return ""
+    }
+    if bth_header.len() < 8u64 || bth_header[0] != 0xB5u8 {
+        return ""
+    }
+    let cb_key = bth_header[1].to_u64()
+    let cb_ent = bth_header[2].to_u64()
+    let hid_root = read_u32_le(bth_header, 4u64) ?? 0u32
+    if cb_key != 2u64 || cb_ent != 6u64 || hid_root == 0u32 {
+        return ""
+    }
+    let .Some(bth_data) = hn_get_alloc(hn_block, ib_hnpm, c_alloc, hid_root) else {
+        return ""
+    }
+
+    let subject: str = ""
+    let sender: str = ""
+    let body_plain: str = ""
+    let body_html: str = ""
+    let body_rtf: str = ""
+
+    let rec_size = cb_key + cb_ent
+    let pos: u64 = 0u64
+    while pos + rec_size <= bth_data.len() {
+        let prop_id = read_u16_le(bth_data, pos) ?? 0u16
+        let prop_type = read_u16_le(bth_data, pos + 2u64) ?? 0u16
+        let dw_val = read_u32_le(bth_data, pos + 4u64) ?? 0u32
+        if prop_id == 0x0037u16 || prop_id == 0x0C1Au16 || prop_id == 0x1000u16 || prop_id == 0x1013u16 || prop_id == 0x1009u16 {
+            if hn_get_alloc(hn_block, ib_hnpm, c_alloc, dw_val) is .Some(val_bytes) {
+                if prop_id == 0x0037u16 {
+                    subject = pst_decode_prop_str(val_bytes, prop_type)
+                } else if prop_id == 0x0C1Au16 {
+                    sender = pst_decode_prop_str(val_bytes, prop_type)
+                } else if prop_id == 0x1000u16 {
+                    body_plain = pst_decode_prop_str(val_bytes, prop_type)
+                } else if prop_id == 0x1013u16 {
+                    let html = if prop_type == 0x0102u16 {
+                        std.text.from_utf8_lossy(val_bytes).trim()
+                    } else {
+                        pst_decode_prop_str(val_bytes, prop_type)
+                    }
+                    body_html = strip_html_tags(html)
+                } else if prop_id == 0x1009u16 {
+                    let decomp = try { decompress_rtf(val_bytes, opts.limits.max_output_bytes)? } catch {
+                        autopsy.Error.EmptyInput
+                        | autopsy.Error.TooLarge
+                        | autopsy.Error.UnsupportedFormat
+                        | autopsy.Error.Malformed
+                        | autopsy.Error.Encrypted
+                        | autopsy.Error.LimitExceeded
+                        | autopsy.Error.Internal => [],
+                    }
+                    if !decomp.is_empty() {
+                        if extract_html_from_rtf(decomp.view_of()) is .Some(eh) {
+                            body_rtf = strip_html_tags(eh)
+                        } else {
+                            body_rtf = extract_rtf_text(decomp.view_of())
+                        }
+                    }
+                }
+            }
+        }
+        pos += rec_size
+    }
+
+    let body = if !body_plain.is_empty() {
+        body_plain
+    } else if !body_html.is_empty() {
+        body_html
+    } else {
+        body_rtf
+    }
+
+    let lines: Vec<str> = []
+    if !subject.is_empty() {
+        lines.push("Subject: $subject")
+    }
+    if !sender.is_empty() {
+        lines.push("From: $sender")
+    }
+    if !lines.is_empty() && !body.is_empty() {
+        lines.push("")
+    }
+    if !body.is_empty() {
+        lines.push(body)
+    }
+    std.text.join(lines, "\n").trim()
+}
+
+priv fn pst_decode_prop_str(val: [u8], prop_type: u16) -> str {
+    if prop_type == 0x001Fu16 {
+        trim_nulls_and_space(decode_utf16le(val))
+    } else {
+        trim_nulls_and_space(decode_cp1252(val))
+    }
+}
+
+priv fn hn_get_alloc(hn_block: [u8], ib_hnpm: u64, c_alloc: u64, hid: u32) -> Option<[u8]> {
+    let hid_type = hid & 0x1Fu32
+    if hid_type != 0u32 || hid == 0u32 {
+        return .None
+    }
+    let idx = ((hid >> 5u32) & 0x7FFu32).to_u64()
+    if idx == 0u64 || idx > c_alloc {
+        return .None
+    }
+    let map_off = ib_hnpm + 4u64 + (idx - 1u64) * 2u64
+    if map_off + 4u64 > hn_block.len() {
+        return .None
+    }
+    let start = (read_u16_le(hn_block, map_off) ?? 0u16).to_u64()
+    let end = (read_u16_le(hn_block, map_off + 2u64) ?? 0u16).to_u64()
+    if end <= start || end > hn_block.len() {
+        return .None
+    }
+    .Some(hn_block[start..end])
+}

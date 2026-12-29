@@ -8,12 +8,22 @@ pub fn extract(data: [u8], mime: str, opts: autopsy.Options) -> autopsy.ParseOut
         fail autopsy.Error.TooLarge
     }
 
+    // Non-CFB binary Microsoft formats must dispatch before cfb_open().
+    if mime == "application/onenote" || is_onenote_magic(data) {
+        return extract_onenote(data, opts)?
+    }
+    if mime == "application/vnd.ms-outlook-pst" || is_pst_magic(data) {
+        return extract_pst(data, opts)?
+    }
+
     let cfb = cfb_open(data, opts.limits.max_input_bytes)?
     let out = match mime {
         "application/msword" => extract_doc(cfb, opts)?,
         "application/vnd.ms-excel" => extract_xls(cfb, opts)?,
         "application/vnd.ms-powerpoint" => extract_ppt(cfb, opts)?,
         "application/vnd.ms-outlook" => extract_msg(cfb, opts),
+        "application/x-mspublisher" => extract_pub(cfb, opts),
+        "application/vnd.visio" => extract_vsd(cfb, opts)?,
         "application/x-ole-storage" => extract_generic_ole2(cfb, opts)?,
         _ => extract_generic_ole2(cfb, opts)?,
     }
@@ -29,6 +39,12 @@ priv fn extract_generic_ole2(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOu
     }
     if cfb_has_root_stream(cfb, "PowerPoint Document") {
         return extract_ppt(cfb, opts)?
+    }
+    if cfb_find_child(cfb, 0i64, "Quill") is .Some(_) {
+        return extract_pub(cfb, opts)
+    }
+    if cfb_has_root_stream(cfb, "VisioDocument") {
+        return extract_vsd(cfb, opts)?
     }
     if has_msg_streams(cfb) {
         return extract_msg(cfb, opts)
