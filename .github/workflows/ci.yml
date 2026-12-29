@@ -56,12 +56,14 @@ jobs:
         run: blood --version
 
       - name: Build CLI
-        working-directory: tools/cli
-        run: blood build main.blood --release --opt 3 -o ../../dist/autopsy-cli
+        run: |
+          mkdir -p dist
+          blood build autopsy_cli.main --release --opt 3 -o dist/autopsy-cli
 
       - name: Build server
-        working-directory: tools/server
-        run: blood build main.blood --release --opt 3 -o ../../dist/autopsy-server
+        run: |
+          mkdir -p dist
+          blood build autopsy_server.main --release --opt 3 -o dist/autopsy-server
 
       - name: Package tarball and checksum
         env:

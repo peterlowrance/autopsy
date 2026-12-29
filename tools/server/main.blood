@@ -1,6 +1,6 @@
 namespace autopsy_server
 
-pub const VERSION: str = "0.4.0"
+pub const VERSION: str = "0.5.0"
 pub const DEFAULT_HOST: str = "127.0.0.1"
 pub const DEFAULT_PORT: u16 = 9998u16
 pub const DEFAULT_MAX_BYTES: u64 = 67108864u64 // 64 MiB
