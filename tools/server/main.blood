@@ -1,0 +1,417 @@
+namespace autopsy_server
+
+pub const VERSION: str = "0.3.0"
+pub const DEFAULT_HOST: str = "127.0.0.1"
+pub const DEFAULT_PORT: u16 = 9998u16
+pub const DEFAULT_MAX_BYTES: u64 = 67108864u64 // 64 MiB
+
+@derive(Eq, Show)
+pub struct ServerConfig {
+    pub host: str
+    pub addr: u32
+    pub port: u16
+    pub max_bytes: u64
+    pub show_help: bool
+    pub show_version: bool
+}
+
+pub fn ServerConfig.default() -> ServerConfig {
+    ServerConfig {
+        host: DEFAULT_HOST,
+        addr: http.LOOPBACK,
+        port: DEFAULT_PORT,
+        max_bytes: DEFAULT_MAX_BYTES,
+        show_help: false,
+        show_version: false,
+    }
+}
+
+pub enum ParseError {
+    MissingValue(str)
+    InvalidHost(str)
+    InvalidPort(str)
+    InvalidNumber(str)
+    UnknownFlag(str)
+}
+
+pub fn format_parse_error(err: ParseError) -> str {
+    match err {
+        .MissingValue(flag) => "missing value for $flag",
+        .InvalidHost(val) => "invalid IPv4 host '$val'",
+        .InvalidPort(val) => "invalid port '$val'",
+        .InvalidNumber(val) => "invalid byte limit '$val'",
+        .UnknownFlag(flag) => "unknown option '$flag'",
+    }
+}
+
+pub fn parse_ipv4(host: str) -> u32 fails { ParseError } {
+    if host == "localhost" {
+        return http.LOOPBACK
+    }
+    let parts = host.split(".")
+    if parts.len() != 4u64 {
+        fail ParseError.InvalidHost(host.clone())
+    }
+    let result: u32 = 0u32
+    for part in parts.view_of() {
+        let octet = try {
+            std.num.parse_u64(part)?
+        } catch {
+            std.Malformed => fail ParseError.InvalidHost(host.clone()),
+            std.Overflow => fail ParseError.InvalidHost(host.clone()),
+        }
+        if octet > 255u64 {
+            fail ParseError.InvalidHost(host.clone())
+        }
+        result = (result << 8) | octet.to_u32()
+    }
+    result
+}
+
+pub fn parse_server_args(args: [str]) -> ServerConfig fails { ParseError } {
+    let cfg = ServerConfig.default()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            cfg.show_help = true
+            i += 1u64
+        } else if a == "--version" || a == "-V" {
+            cfg.show_version = true
+            i += 1u64
+        } else if a == "--host" {
+            if i + 1u64 >= args.len() { fail ParseError.MissingValue("--host") }
+            let h = args[i + 1u64]
+            cfg.addr = parse_ipv4(h)?
+            cfg.host = h.clone()
+            i += 2u64
+        } else if a == "--port" {
+            if i + 1u64 >= args.len() { fail ParseError.MissingValue("--port") }
+            let raw = args[i + 1u64]
+            let p = try {
+                std.num.parse_u64(raw)?
+            } catch {
+                std.Malformed => fail ParseError.InvalidPort(raw.clone()),
+                std.Overflow => fail ParseError.InvalidPort(raw.clone()),
+            }
+            if p == 0u64 || p > 65535u64 {
+                fail ParseError.InvalidPort(raw.clone())
+            }
+            cfg.port = p.to_u16()
+            i += 2u64
+        } else if a == "--max-bytes" {
+            if i + 1u64 >= args.len() { fail ParseError.MissingValue("--max-bytes") }
+            let raw = args[i + 1u64]
+            let n = try {
+                std.num.parse_u64(raw)?
+            } catch {
+                std.Malformed => fail ParseError.InvalidNumber(raw.clone()),
+                std.Overflow => fail ParseError.InvalidNumber(raw.clone()),
+            }
+            if n == 0u64 {
+                fail ParseError.InvalidNumber(raw.clone())
+            }
+            cfg.max_bytes = n
+            i += 2u64
+        } else {
+            fail ParseError.UnknownFlag(a.clone())
+        }
+    }
+    cfg
+}
+
+pub fn help_text() -> str {
+    let s = "autopsy-server $VERSION - HTTP REST API for document detection and extraction\n\n"
+    s.push("Usage:\n")
+    s.push("  autopsy-server [OPTIONS]\n\n")
+    s.push("Options:\n")
+    s.push("  --host <IP>             Bind IPv4 address (default: 127.0.0.1)\n")
+    s.push("  --port <PORT>           Bind TCP port (default: 9998)\n")
+    s.push("  --max-bytes <N>         Maximum request body size in bytes (default: 67108864)\n")
+    s.push("  -h, --help              Show this help message\n")
+    s.push("  --version               Show version\n\n")
+    s.push("Endpoints:\n")
+    s.push("  GET  /health            Service health check\n")
+    s.push("  POST /detect            Detect format of request body (optional X-Filename)\n")
+    s.push("  POST /extract           Extract content and metadata from request body\n")
+    s
+}
+
+pub service ServerCfg {
+    fn max_bytes() -> u64
+}
+
+pub layer ServerCfg.Default: ServerCfg {
+    fn max_bytes() -> u64 { DEFAULT_MAX_BYTES }
+}
+
+pub layer ServerCfg.Fixed(limit: u64): ServerCfg {
+    fn max_bytes() -> u64 { limit }
+}
+
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    Json
+    Markdown
+    Text
+}
+
+fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let raw: [u8] = s
+    for c in raw {
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() catch { std.Malformed => s.clone() }
+}
+
+fn strip_media_params(ct: str) -> str {
+    let base = try {
+        let idx = ct.find(";")?
+        ct[0..idx].trim()
+    } catch {
+        NotFound => ct.trim(),
+    }
+    ascii_lower(base)
+}
+
+fn parse_query_format(query_bytes: [u8]) -> Option<OutputFormat> {
+    if query_bytes.is_empty() {
+        return .None
+    }
+    let qs = std.text.from_utf8_slice(query_bytes) catch { std.Malformed => return .None }
+    for pair in qs.split("&").view_of() {
+        if pair.starts_with("format=") {
+            let val = ascii_lower(pair[7..pair.len()].trim())
+            if val == "markdown" || val == "md" { return .Some(.Markdown) }
+            if val == "text" || val == "txt" { return .Some(.Text) }
+            if val == "json" { return .Some(.Json) }
+        }
+    }
+    .None
+}
+
+fn select_output_format(req: http.Request) -> OutputFormat {
+    if parse_query_format(req.query()) is .Some(fmt) {
+        return fmt
+    }
+    if req.header("accept") is .Some(accept) {
+        let low = ascii_lower(accept)
+        if low.contains("text/markdown") {
+            return .Markdown
+        }
+        if low.contains("text/plain") {
+            return .Text
+        }
+    }
+    .Json
+}
+
+fn parse_bool_header(val: str) -> Option<bool> {
+    let low = ascii_lower(val.trim())
+    if low == "true" || low == "1" || low == "yes" {
+        .Some(true)
+    } else if low == "false" || low == "0" || low == "no" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+@derive(std.Json)
+priv struct ErrBody {
+    pub error: str
+}
+
+@derive(std.Json)
+priv struct HealthBody {
+    pub status: str
+    pub version: str
+}
+
+fn json_error_response(status: u16, msg: str) -> http.Response {
+    http.Response.json(status, ErrBody { error: msg.clone() })
+}
+
+pub fn error_to_response(err: autopsy.Error) -> http.Response {
+    match err {
+        .EmptyInput => json_error_response(400u16, "empty input"),
+        .TooLarge => json_error_response(413u16, "input exceeds maximum allowed size"),
+        .LimitExceeded => json_error_response(413u16, "extraction limit exceeded"),
+        .UnsupportedFormat => json_error_response(415u16, "unsupported format"),
+        .Encrypted => json_error_response(422u16, "document is encrypted"),
+        .Malformed => json_error_response(422u16, "malformed document"),
+        .Internal => json_error_response(500u16, "internal extraction error"),
+    }
+}
+
+fn format_markdown(doc: autopsy.Document) -> str {
+    let out = ""
+    if doc.metadata.title is .Some(t) {
+        let trimmed = t.trim()
+        if !trimmed.is_empty() {
+            out.push("# $trimmed\n\n")
+        }
+    }
+    if doc.pages.len() > 1u64 {
+        for page in doc.pages.view_of() {
+            if !out.is_empty() && !out.ends_with("\n\n") {
+                out.push("\n\n")
+            }
+            out.push("## Page ${page.number}\n\n")
+            out.push(page.content.trim())
+            out.push("\n")
+        }
+        return out
+    }
+    out.push(doc.content)
+    if !out.is_empty() && !out.ends_with("\n") {
+        out.push("\n")
+    }
+    out
+}
+
+fn handle_health() -> http.Response {
+    http.Response.json(200u16, HealthBody { status: "ok", version: VERSION })
+}
+
+fn handle_detect(req: http.Request, max_bytes: u64) -> http.Response {
+    let body = req.body_bytes()
+    if body.is_empty() {
+        return json_error_response(400u16, "empty input")
+    }
+    if body.len() > max_bytes {
+        return json_error_response(413u16, "input exceeds maximum allowed size")
+    }
+    let filename_hint = req.header("x-filename")
+    let det = autopsy.detect(body, filename_hint)
+    http.Response.text(200u16, std.json.encode(det)).with_content_type("application/json")
+}
+
+fn handle_extract(req: http.Request, max_bytes: u64) -> http.Response {
+    let body = req.body_bytes()
+    if body.is_empty() {
+        return json_error_response(400u16, "empty input")
+    }
+    if body.len() > max_bytes {
+        return json_error_response(413u16, "input exceeds maximum allowed size")
+    }
+
+    let opts = autopsy.Options.default()
+    let lim = opts.limits
+    opts.limits = autopsy.Limits {
+        max_input_bytes: max_bytes,
+        max_output_bytes: lim.max_output_bytes,
+        max_images: lim.max_images,
+        max_image_bytes: lim.max_image_bytes,
+        max_pages: lim.max_pages,
+        max_zip_entries: lim.max_zip_entries,
+    }
+    opts.filename_hint = req.header("x-filename")
+    opts.password = req.header("x-password")
+
+    if req.header("content-type") is .Some(ct) {
+        let base = strip_media_params(ct)
+        if !base.is_empty()
+            && base != "application/octet-stream"
+            && base != "application/x-www-form-urlencoded"
+            && !base.starts_with("multipart/")
+        {
+            opts.mime_hint = .Some(base)
+        }
+    }
+    if req.header("x-extract-images") is .Some(v) {
+        if parse_bool_header(v) is .Some(b) {
+            opts.extract_images = b
+        }
+    }
+    if req.header("x-readability") is .Some(v) {
+        if parse_bool_header(v) is .Some(b) {
+            opts.readability = b
+        }
+    }
+
+    let doc = try {
+        autopsy.extract_with(body, opts)?
+    } catch {
+        err => return error_to_response(err),
+    }
+
+    let fmt = select_output_format(req)
+    match fmt {
+        .Json => http.Response.text(200u16, autopsy.to_json(doc)).with_content_type("application/json"),
+        .Markdown => http.Response.text(200u16, format_markdown(doc)).with_content_type("text/markdown; charset=utf-8"),
+        .Text => http.Response.text(200u16, doc.content.clone()).with_content_type("text/plain; charset=utf-8"),
+    }
+}
+
+pub layer AutopsyApp: http.App needs { ServerCfg } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 0)?
+        b.add(.Post, "/detect", 1)?
+        b.add(.Post, "/extract", 2)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) {
+            return answer
+        }
+        let max_bytes = ServerCfg.max_bytes()
+        match req.route_id {
+            0 => handle_health(),
+            1 => handle_detect(req, max_bytes),
+            2 => handle_extract(req, max_bytes),
+            _ => json_error_response(404u16, "not found"),
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let raw_args = std.os.args()
+    let cfg = try {
+        parse_server_args(raw_args.view_of())?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("autopsy-server: ${format_parse_error(e)}")
+            return 2u8
+        },
+    }
+
+    if cfg.show_help {
+        std.sys.Stdio.write_out(help_text()) catch { std.sys.IoError => return 1u8 }
+        return 0u8
+    }
+    if cfg.show_version {
+        std.sys.Stdio.write_out("autopsy-server $VERSION\n") catch { std.sys.IoError => return 1u8 }
+        return 0u8
+    }
+
+    let serve_opts = http.ServeOptions {
+        addr: cfg.addr,
+        config: http.Config {
+            max_body: cfg.max_bytes,
+        },
+    }
+
+    provide { std.sys.Host, ServerCfg.Fixed(cfg.max_bytes), AutopsyApp } {
+        std.sys.Stdio.eprintln("autopsy-server $VERSION listening on http://${cfg.host}:${cfg.port}")
+        let res = try {
+            http.serve_with(cfg.port, serve_opts, { _ => http.TickAction.Continue })?
+        } catch {
+            std.sys.IoError => {
+                std.sys.Stdio.eprintln("autopsy-server: I/O error starting server")
+                return 1u8
+            },
+            _ => {
+                std.sys.Stdio.eprintln("autopsy-server: route conflict")
+                return 1u8
+            },
+        }
+        let _ = res
+    }
+    0u8
+}

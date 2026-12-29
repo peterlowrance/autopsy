@@ -1,0 +1,8 @@
+Package {
+    name: "autopsy_cli"
+    version: "0.3.0"
+    caps: [.Fs, .Stdio, .Env]
+    deps: [
+        Dep { name: "autopsy" }
+    ]
+}

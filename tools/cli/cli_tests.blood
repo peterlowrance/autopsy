@@ -1,0 +1,120 @@
+namespace autopsy_cli
+
+test "parse_args defaults and basic file" {
+    let args = parse_args(["report.pdf"])?
+    assert args.input == .Some("report.pdf")
+    assert !args.detect_only
+    assert args.format == .Json
+    assert args.extract_images
+    assert !args.readability
+    assert args.images_dir == .None
+    assert args.password == .None
+    assert args.mime_hint == .None
+    assert args.max_bytes == .None
+    assert !args.show_help
+    assert !args.show_version
+}
+
+test "parse_args all flags and stdin" {
+    let args = parse_args([
+        "--detect",
+        "--format", "markdown",
+        "--images-dir", "/tmp/imgs",
+        "--no-images",
+        "--readability",
+        "--password", "secret",
+        "--mime", "application/pdf",
+        "--max-bytes", "1048576",
+        "-",
+    ])?
+    assert args.input == .Some("-")
+    assert args.detect_only
+    assert args.format == .Markdown
+    assert args.images_dir == .Some("/tmp/imgs")
+    assert !args.extract_images
+    assert args.readability
+    assert args.password == .Some("secret")
+    assert args.mime_hint == .Some("application/pdf")
+    assert args.max_bytes == .Some(1048576u64)
+}
+
+test "parse_args help and version" {
+    assert (parse_args(["-h"])?).show_help
+    assert (parse_args(["--help"])?).show_help
+    assert (parse_args(["--version"])?).show_version
+}
+
+test "parse_args errors" {
+    assert (try parse_args(["--format"])) is .Err(ParseError.MissingValue(_))
+    assert (try parse_args(["--format", "xml"])) is .Err(ParseError.InvalidFormat(_))
+    assert (try parse_args(["--max-bytes", "abc"])) is .Err(ParseError.InvalidNumber(_))
+    assert (try parse_args(["--max-bytes", "0"])) is .Err(ParseError.InvalidNumber(_))
+    assert (try parse_args(["--bogus"])) is .Err(ParseError.UnknownFlag(_))
+    assert (try parse_args(["a.pdf", "b.pdf"])) is .Err(ParseError.UnexpectedArg(_))
+}
+
+test "build_options applies overrides" {
+    let cli = parse_args([
+        "--no-images",
+        "--readability",
+        "--password", "pw",
+        "--mime", "text/html",
+        "--max-bytes", "4096",
+        "index.html",
+    ])?
+    let opts = build_options(cli)
+    assert opts.limits.max_input_bytes == 4096u64
+    assert !opts.extract_images
+    assert opts.readability
+    assert opts.password == .Some("pw")
+    assert opts.mime_hint == .Some("text/html")
+    assert opts.filename_hint == .Some("index.html")
+}
+
+test "format_document json markdown text" {
+    let meta = autopsy.Metadata.empty()
+    let doc = autopsy.Document {
+        mime_type: "application/pdf",
+        detection_confidence: 1.0,
+        metadata: autopsy.Metadata {
+            title: .Some("Sample Doc"),
+            author: meta.author,
+            subject: meta.subject,
+            creator: meta.creator,
+            producer: meta.producer,
+            created: meta.created,
+            modified: meta.modified,
+            language: meta.language,
+            page_count: .Some(2u64),
+            extra: meta.extra,
+        },
+        content: "Page one text.\nPage two text.",
+        pages: [
+            autopsy.Page { number: 1u64, content: "Page one text.", needs_ocr: false, width: .None, height: .None },
+            autopsy.Page { number: 2u64, content: "Page two text.", needs_ocr: false, width: .None, height: .None },
+        ],
+        images: [],
+        warnings: [],
+    }
+    let j = format_document(doc, .Json)
+    assert j.contains("Sample Doc")
+    assert j.ends_with("\n")
+
+    let md = format_document(doc, .Markdown)
+    assert md.contains("# Sample Doc")
+    assert md.contains("## Page 1")
+    assert md.contains("## Page 2")
+
+    let txt = format_document(doc, .Text)
+    assert txt == "Page one text.\nPage two text.\n"
+}
+
+test "error_exit_code nonzero" {
+    assert error_exit_code(.EmptyInput) != 0u8
+    assert error_exit_code(.TooLarge) != 0u8
+    assert error_exit_code(.UnsupportedFormat) != 0u8
+    assert error_exit_code(.Malformed) != 0u8
+    assert error_exit_code(.Encrypted) != 0u8
+    assert error_exit_code(.LimitExceeded) != 0u8
+    assert error_exit_code(.Internal) != 0u8
+}
