@@ -374,7 +374,11 @@ pub fn extract_page_annotations(
         let aid = match try pdf.resolve_obj(data, mut doc, aref) { .Ok(v) => v, .Err(_) => continue }
         if !(pdf.arena_get(doc.arena, aid) is .Dict { .. }) { continue }
         let subtype = dict_name_str(data, mut doc, aid, "Subtype") ?? ""
-        if subtype == "Text" || subtype == "FreeText" || subtype == "Popup" || subtype == "Stamp" {
+        if subtype == "Text" || subtype == "FreeText" || subtype == "Popup" || subtype == "Stamp"
+            || subtype == "Highlight" || subtype == "Underline" || subtype == "Squiggly"
+            || subtype == "StrikeOut" || subtype == "Caret" || subtype == "Ink"
+            || subtype == "Line" || subtype == "Square" || subtype == "Circle"
+            || subtype == "Polygon" || subtype == "PolyLine" {
             let contents = (dict_str_or_name(data, mut doc, aid, "Contents") ?? "").trim()
             if !contents.is_empty() {
                 let author = (dict_str_or_name(data, mut doc, aid, "T") ?? "").trim()
@@ -602,3 +606,81 @@ priv fn detect_attachment_image_format(fname: str, mime_sub: str, bytes: [u8]) -
     if low.ends_with(".svg") || mlow.contains("image/svg") { return .Some("svg") }
     .None
 }
+
+const MAX_OUTLINE_ITEMS: u64 = 512u64
+
+/// Extract PDF `/Catalog /Outlines` bookmark titles into a Markdown section.
+pub fn extract_outlines(data: [u8], mut doc: pdf.Doc, max_output_bytes: u64) -> str {
+    let .Some((root_num, _)) = doc.root_ref else { return "" }
+    let root_id = match try pdf.get_obj(data, mut doc, root_num) { .Ok(v) => v, .Err(_) => return "" }
+    let os = doc.objstm_pool.view_of()
+    let .Some(outlines_ref) = pdf.dict_get(data, doc.arena, os, root_id, "Outlines") else { return "" }
+    let outlines_id = match try pdf.resolve_obj(data, mut doc, outlines_ref) { .Ok(v) => v, .Err(_) => return "" }
+    if !(pdf.arena_get(doc.arena, outlines_id) is .Dict { .. }) { return "" }
+    let os2 = doc.objstm_pool.view_of()
+    let .Some(first_ref) = pdf.dict_get(data, doc.arena, os2, outlines_id, "First") else { return "" }
+
+    let visited: Set<u32> = Set.new()
+    let lines: Vec<str> = []
+    let cap = std.num.min<u64>(max_output_bytes, 65_536u64)
+    let bytes_used: u64 = 0u64
+    walk_outline_node(data, mut doc, first_ref, 0u64, mut visited, mut lines, mut bytes_used, cap)
+    if lines.is_empty() { return "" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("## Outlines\n\n")
+    for line in lines.view_of() {
+        out.push_str(line)
+        out.push_byte('\n')
+    }
+    ((try out.to_str()).ok() ?? "").trim()
+}
+
+priv fn walk_outline_node(
+    data: [u8],
+    mut doc: pdf.Doc,
+    start_ref: pdf.ObjId,
+    depth: u64,
+    mut visited: Set<u32>,
+    mut lines: Vec<str>,
+    mut bytes_used: u64,
+    max_bytes: u64,
+) {
+    if depth > MAX_FORM_DEPTH { return }
+    let cur_opt: Option<pdf.ObjId> = .Some(start_ref)
+    loop {
+        if lines.len() >= MAX_OUTLINE_ITEMS || bytes_used >= max_bytes { break }
+        let .Some(cref) = cur_opt else { break }
+        if pdf.arena_get(doc.arena, cref) is .Ref { num, .. } {
+            if visited.contains(num) { break }
+            let _ = visited.insert(num)
+        }
+        let cid = match try pdf.resolve_obj(data, mut doc, cref) { .Ok(v) => v, .Err(_) => break }
+        if !(pdf.arena_get(doc.arena, cid) is .Dict { .. }) { break }
+
+        if dict_str_or_name(data, mut doc, cid, "Title") is .Some(raw_title) {
+            let title = raw_title.trim()
+            if !title.is_empty() {
+                let lb = std.bytes.Bytes.new()
+                for _ in 0u64..depth {
+                    lb.push_str("  ")
+                }
+                lb.push_str("- ")
+                lb.push_str(title)
+                let line = (try lb.to_str()).ok() ?? ""
+                if !line.is_empty() && bytes_used + line.len() <= max_bytes {
+                    bytes_used += line.len()
+                    lines.push(line)
+                }
+            }
+        }
+
+        let os = doc.objstm_pool.view_of()
+        if pdf.dict_get(data, doc.arena, os, cid, "First") is .Some(child_ref) {
+            walk_outline_node(data, mut doc, child_ref, depth + 1u64, mut visited, mut lines, mut bytes_used, max_bytes)
+        }
+
+        let os2 = doc.objstm_pool.view_of()
+        cur_opt = pdf.dict_get(data, doc.arena, os2, cid, "Next")
+    }
+}
+

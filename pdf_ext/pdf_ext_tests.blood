@@ -123,6 +123,7 @@ endcmap
     let fi = FontInfo {
         is_cid: false,
         is_identity: false,
+        is_jis_hv: false,
         to_unicode: .Some(cm),
         encoding: .None,
         widths: Map.new(),
@@ -824,5 +825,50 @@ test "pdf_ext real encrypted_objstm.pdf unpacks ObjStm cleanly" {
         assert out.pages.len() >= 1u64
     }
 }
+
+test "pdf_ext regression: outlines, wrong Length streams, PDF 2.0 UTF-8 highlight, and 175.pdf" {
+    provide { std.sys.Host } {
+        // 1. testPDF_Version.9.x.pdf: empty page stream + /Outlines bookmark "Blank Page"
+        let v9 = std.sys.Fs.read("/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-pdf-module/src/test/resources/test-documents/testPDF_Version.9.x.pdf")?
+        let v9_out = extract(v9.view_of(), "application/pdf", autopsy.Options.default())?
+        assert v9_out.pages.len() == 1u64
+        assert v9_out.content.contains("Blank Page")
+
+        // 2. simple1.pdf: missing xref + wrong declared /Length (86 vs 273)
+        let s1 = std.sys.Fs.read("/home/antigravity/corpora/pdfminer-six/samples/simple1.pdf")?
+        let s1_out = extract(s1.view_of(), "application/pdf", autopsy.Options.default())?
+        assert s1_out.pages.len() == 1u64
+        assert s1_out.content.contains("Hello World")
+
+        // 3. simple3.pdf: missing xref + wrong declared /Length + JIS /Encoding /V hiragana
+        let s3 = std.sys.Fs.read("/home/antigravity/corpora/pdfminer-six/samples/simple3.pdf")?
+        let s3_out = extract(s3.view_of(), "application/pdf", autopsy.Options.default())?
+        assert s3_out.pages.len() == 1u64
+        assert s3_out.content.contains("Hello")
+        assert s3_out.content.contains("\u{3042}\u{3044}\u{3046}\u{3048}\u{304A}")
+        assert s3_out.content.contains("World")
+
+        // 4. sample.pdf: wrong declared /Length (44 vs 42)
+        let sp = std.sys.Fs.read("/home/antigravity/omniparse/test_data/document/sample.pdf")?
+        let sp_out = extract(sp.view_of(), "application/pdf", autopsy.Options.default())?
+        assert sp_out.pages.len() == 1u64
+        assert sp_out.content.contains("Hello PDF")
+
+        // 5. PDF 2.0 UTF-8 string and annotation.pdf: /Subtype /Highlight with UTF-8 BOM /Contents
+        let p20 = std.sys.Fs.read("/home/antigravity/corpora/pdf20examples/PDF 2.0 UTF-8 string and annotation.pdf")?
+        let p20_out = extract(p20.view_of(), "application/pdf", autopsy.Options.default())?
+        assert p20_out.pages.len() == 1u64
+        assert p20_out.content.contains("\u{0E44}\u{0E2E}\u{0E44}\u{0E25}\u{0E15}\u{0E4C}\u{0E02}\u{0E49}\u{0E2D}\u{0E04}\u{0E27}\u{0E32}\u{0E21}")
+
+        // 6. 175.pdf: off-by-one xref (1 10) + bare CR after stream keyword
+        let p175 = std.sys.Fs.read("/home/antigravity/corpora/pdfminer-six/samples/nonfree/175.pdf")?
+        let p175_out = extract(p175.view_of(), "application/pdf", autopsy.Options.default())?
+        assert p175_out.pages.len() == 2u64
+        assert p175_out.images.len() == 2u64
+        assert p175_out.pages[0].needs_ocr
+        assert p175_out.pages[1].needs_ocr
+    }
+}
+
 
 

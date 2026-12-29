@@ -5,7 +5,17 @@ namespace autopsy.pdf_ext
 /// from a PDF document.
 pub fn extract(data: [u8], _mime: str, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
     match try pdf.parse_doc(data) {
-        .Ok(doc) => return extract_core(data, mut doc, opts)?,
+        .Ok(doc) => match try extract_core(data, mut doc, opts) {
+            .Ok(out) => return out,
+            .Err(e) => {
+                if e == autopsy.Error.Malformed {
+                    if try_extract_repaired(data, opts) is .Some(rout) {
+                        return rout
+                    }
+                }
+                fail e
+            },
+        },
         .Err(e) => {
             let mapped = map_pdf_err(e)
             if mapped == autopsy.Error.Encrypted || looks_encrypted_pdf(data) {
@@ -13,19 +23,42 @@ pub fn extract(data: [u8], _mime: str, opts: autopsy.Options) -> autopsy.ParseOu
                 let dec_doc = pdf.parse_doc(decrypted.view_of()) catch { de => fail map_pdf_err(de) }
                 return extract_core(decrypted.view_of(), mut dec_doc, opts)?
             }
-            if fix_xref_gen_65536(data) is .Some(fixed) {
-                if (try pdf.parse_doc(fixed.view_of())) is .Ok(fdoc) {
-                    return extract_core(fixed.view_of(), mut fdoc, opts)?
-                }
-            }
-            if rebuild_missing_xref(data) is .Some(rebuilt) {
-                if (try pdf.parse_doc(rebuilt.view_of())) is .Ok(rdoc) {
-                    return extract_core(rebuilt.view_of(), mut rdoc, opts)?
-                }
+            if try_extract_repaired(data, opts) is .Some(rout) {
+                return rout
             }
             fail mapped
         },
     }
+}
+
+priv fn try_extract_repaired(data: [u8], opts: autopsy.Options) -> Option<autopsy.ParseOutput> {
+    if fix_xref_gen_65536(data) is .Some(fixed) {
+        if (try pdf.parse_doc(fixed.view_of())) is .Ok(fdoc) {
+            if (try extract_core(fixed.view_of(), mut fdoc, opts)) is .Ok(out) {
+                return .Some(out)
+            }
+        }
+    }
+    if rebuild_missing_xref(data) is .Some(rebuilt) {
+        let norm = normalize_bare_cr_streams(rebuilt.view_of())
+        let cand = match norm {
+            .Some(nb) => nb,
+            .None => rebuilt,
+        }
+        if (try pdf.parse_doc(cand.view_of())) is .Ok(rdoc) {
+            if (try extract_core(cand.view_of(), mut rdoc, opts)) is .Ok(out) {
+                return .Some(out)
+            }
+        }
+    }
+    if normalize_bare_cr_streams(data) is .Some(norm) {
+        if (try pdf.parse_doc(norm.view_of())) is .Ok(ndoc) {
+            if (try extract_core(norm.view_of(), mut ndoc, opts)) is .Ok(out) {
+                return .Some(out)
+            }
+        }
+    }
+    .None
 }
 
 /// Replace invalid `65536 f` free-entry generation numbers emitted by some PDF
@@ -57,6 +90,49 @@ priv fn fix_xref_gen_65536(data: [u8]) -> Option<Vec<u8>> {
         }
     }
     .Some(out)
+}
+
+/// Replace bare `\r` (not followed by `\n`) immediately following a `stream` keyword
+/// with `\n` so strict `advance_stream_eol` accepts legacy Mac-CR PDFs (e.g. `175.pdf`).
+/// Length-preserving (1 byte -> 1 byte) so all xref byte offsets remain unchanged,
+/// and skips past each stream body to `endstream` to avoid touching binary payloads.
+priv fn normalize_bare_cr_streams(data: [u8]) -> Option<Vec<u8>> {
+    let n = data.len()
+    if n < 16u64 { return .None }
+    let buf: Vec<u8> = []
+    let modified = false
+    let pos: u64 = 0u64
+    while pos + 7u64 <= n {
+        if data[pos] == 's' && std.bytes.eq(data[pos..pos + 6u64], "stream") {
+            let prev_ok = pos == 0u64 || pdf_is_ws(data[pos - 1u64]) || data[pos - 1u64] == '>'
+            let after = pos + 6u64
+            if prev_ok && after < n {
+                if data[after] == '\r' && (after + 1u64 >= n || data[after + 1u64] != '\n') {
+                    // Only touch if preceded closely by a stream dict closer `>>`.
+                    let look_start = if pos > 4096u64 { pos - 4096u64 } else { 0u64 }
+                    if pdf_find_bytes_rev(data[look_start..pos], ">>") is .Some(_) {
+                        if !modified {
+                            buf = Vec.with_capacity(n)
+                            buf.push_bytes(data)
+                            modified = true
+                        }
+                        buf[after] = '\n'
+                        if pdf_find_bytes_from(data, "endstream", after + 1u64) is .Some(es) {
+                            pos = es + 9u64
+                            continue
+                        }
+                    }
+                } else if data[after] == '\n' || (data[after] == '\r' && after + 1u64 < n && data[after + 1u64] == '\n') {
+                    if pdf_find_bytes_from(data, "endstream", after + 1u64) is .Some(es) {
+                        pos = es + 9u64
+                        continue
+                    }
+                }
+            }
+        }
+        pos += 1u64
+    }
+    if modified { .Some(buf) } else { .None }
 }
 
 priv fn pdf_find_bytes_rev(hay: [u8], needle: str) -> Option<u64> {
@@ -418,6 +494,10 @@ priv fn extract_core(data: [u8], mut doc: pdf.Doc, opts: autopsy.Options) -> aut
     let (acro_fields, xfa_fields) = extract_acroform_and_xfa(data, mut doc, mut meta, opts.limits.max_output_bytes)
     let form_md = format_form_fields_md(acro_fields.view_of(), xfa_fields.view_of())
     append_section(mut full_text, form_md, opts.limits.max_output_bytes, mut warnings)
+
+    // Extract PDF /Catalog /Outlines bookmarks.
+    let outlines_md = extract_outlines(data, mut doc, opts.limits.max_output_bytes)
+    append_section(mut full_text, outlines_md, opts.limits.max_output_bytes, mut warnings)
 
     // Extract /Catalog /Names /EmbeddedFiles metadata and image attachments.
     extract_embedded_files(data, mut doc, opts, mut meta, mut images, mut att_count)
