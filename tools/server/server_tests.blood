@@ -1,0 +1,115 @@
+namespace autopsy_server
+
+fn resp_body_str(resp: http.Response) -> str fails { std.Malformed } {
+    std.text.from_utf8_slice(resp.body.as_bytes())?
+}
+
+test "parse_server_args defaults and overrides" {
+    let def = parse_server_args([])?
+    assert def.host == "127.0.0.1"
+    assert def.addr == http.LOOPBACK
+    assert def.port == 9998u16
+    assert def.max_bytes == 67108864u64
+
+    let cfg = parse_server_args(["--host", "0.0.0.0", "--port", "8080", "--max-bytes", "1048576"])?
+    assert cfg.host == "0.0.0.0"
+    assert cfg.addr == http.ANY_ADDR
+    assert cfg.port == 8080u16
+    assert cfg.max_bytes == 1048576u64
+}
+
+test "parse_server_args errors" {
+    assert (try parse_server_args(["--port", "0"])) is .Err(ParseError.InvalidPort(_))
+    assert (try parse_server_args(["--port", "99999"])) is .Err(ParseError.InvalidPort(_))
+    assert (try parse_server_args(["--host", "999.0.0.1"])) is .Err(ParseError.InvalidHost(_))
+    assert (try parse_server_args(["--max-bytes", "0"])) is .Err(ParseError.InvalidNumber(_))
+    assert (try parse_server_args(["--unknown"])) is .Err(ParseError.UnknownFlag(_))
+}
+
+test "error_to_response status mapping" {
+    assert error_to_response(.EmptyInput).status == 400u16
+    assert error_to_response(.TooLarge).status == 413u16
+    assert error_to_response(.LimitExceeded).status == 413u16
+    assert error_to_response(.UnsupportedFormat).status == 415u16
+    assert error_to_response(.Encrypted).status == 422u16
+    assert error_to_response(.Malformed).status == 422u16
+    assert error_to_response(.Internal).status == 500u16
+}
+
+test "health endpoint" {
+    provide { ServerCfg.Default, AutopsyApp } {
+        let resp = http.call(.Get, "/health")
+        assert resp.status == 200u16
+        let body = resp_body_str(resp)?
+        assert body.contains("\"status\":\"ok\"")
+        assert body.contains("0.3.0")
+    }
+}
+
+test "detect endpoint" {
+    provide { ServerCfg.Default, AutopsyApp } {
+        let empty = http.call(.Post, "/detect")
+        assert empty.status == 400u16
+
+        let resp = http.call(.Post, "/detect", "X-Filename: notes.md\r\n", "# Hello\n\nworld\n")
+        assert resp.status == 200u16
+        let body = resp_body_str(resp)?
+        assert body.contains("mime_type")
+    }
+}
+
+test "extract endpoint json markdown text and headers" {
+    provide { ServerCfg.Default, AutopsyApp } {
+        let empty = http.call(.Post, "/extract")
+        assert empty.status == 400u16
+
+        let sample = "Hello from autopsy server"
+        let r_json = http.call(
+            .Post,
+            "/extract",
+            "Content-Type: text/plain\r\nX-Extract-Images: false\r\n",
+            sample,
+        )
+        assert r_json.status == 200u16
+        assert r_json.content_type.contains("application/json")
+        assert resp_body_str(r_json)?.contains(sample)
+
+        let r_text = http.call(
+            .Post,
+            "/extract",
+            "Content-Type: text/plain\r\nAccept: text/plain\r\n",
+            sample,
+        )
+        assert r_text.status == 200u16
+        assert r_text.content_type.contains("text/plain")
+        assert resp_body_str(r_text)?.contains(sample)
+
+        let r_md = http.call(
+            .Post,
+            "/extract?format=markdown",
+            "Content-Type: text/plain\r\n",
+            sample,
+        )
+        assert r_md.status == 200u16
+        assert r_md.content_type.contains("text/markdown")
+        assert resp_body_str(r_md)?.contains(sample)
+
+        let html = "<html><head><title>Test Page</title></head><body><nav>Menu</nav><article><p>Main article body text for readability testing.</p></article></body></html>"
+        let r_read = http.call(
+            .Post,
+            "/extract",
+            "Content-Type: text/html\r\nX-Readability: true\r\nAccept: text/plain\r\n",
+            html,
+        )
+        assert r_read.status == 200u16
+        assert resp_body_str(r_read)?.contains("Main article body text")
+    }
+}
+
+test "extract endpoint respects max bytes" {
+    provide { ServerCfg.Fixed(4u64), AutopsyApp } {
+        let resp = http.call(.Post, "/extract", "Content-Type: text/plain\r\n", "hello world")
+        assert resp.status == 413u16
+        assert resp_body_str(resp)?.contains("error")
+    }
+}

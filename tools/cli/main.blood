@@ -1,0 +1,368 @@
+namespace autopsy_cli
+
+pub const VERSION: str = "0.3.0"
+
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    Json
+    Markdown
+    Text
+}
+
+@derive(Eq, Show)
+pub struct CliArgs {
+    pub input: Option<str>
+    pub detect_only: bool
+    pub format: OutputFormat
+    pub images_dir: Option<str>
+    pub extract_images: bool
+    pub readability: bool
+    pub password: Option<str>
+    pub mime_hint: Option<str>
+    pub max_bytes: Option<u64>
+    pub show_help: bool
+    pub show_version: bool
+}
+
+pub fn CliArgs.default() -> CliArgs {
+    CliArgs {
+        input: .None,
+        detect_only: false,
+        format: .Json,
+        images_dir: .None,
+        extract_images: true,
+        readability: false,
+        password: .None,
+        mime_hint: .None,
+        max_bytes: .None,
+        show_help: false,
+        show_version: false,
+    }
+}
+
+pub enum ParseError {
+    MissingValue(str)
+    InvalidFormat(str)
+    InvalidNumber(str)
+    UnknownFlag(str)
+    UnexpectedArg(str)
+}
+
+pub fn format_parse_error(err: ParseError) -> str {
+    match err {
+        .MissingValue(flag) => "missing value for $flag",
+        .InvalidFormat(val) => "invalid format '$val' (expected json, markdown, or text)",
+        .InvalidNumber(val) => "invalid byte limit '$val'",
+        .UnknownFlag(flag) => "unknown option '$flag'",
+        .UnexpectedArg(arg) => "unexpected argument '$arg'",
+    }
+}
+
+pub fn parse_format(s: str) -> OutputFormat fails { ParseError } {
+    match s {
+        "json" => .Json,
+        "markdown" | "md" => .Markdown,
+        "text" | "txt" => .Text,
+        _ => fail ParseError.InvalidFormat(s.clone()),
+    }
+}
+
+pub fn parse_args(args: [str]) -> CliArgs fails { ParseError } {
+    let parsed = CliArgs.default()
+    let i: u64 = 0u64
+    let after_double_dash = false
+    while i < args.len() {
+        let a = args[i]
+        if after_double_dash {
+            if parsed.input is .Some(_) {
+                fail ParseError.UnexpectedArg(a.clone())
+            }
+            parsed.input = .Some(a.clone())
+            i += 1u64
+        } else if a == "--" {
+            after_double_dash = true
+            i += 1u64
+        } else if a == "-h" || a == "--help" {
+            parsed.show_help = true
+            i += 1u64
+        } else if a == "--version" || a == "-V" {
+            parsed.show_version = true
+            i += 1u64
+        } else if a == "--detect" {
+            parsed.detect_only = true
+            i += 1u64
+        } else if a == "--no-images" {
+            parsed.extract_images = false
+            i += 1u64
+        } else if a == "--readability" {
+            parsed.readability = true
+            i += 1u64
+        } else if a == "--format" {
+            if i + 1u64 >= args.len() { fail ParseError.MissingValue("--format") }
+            parsed.format = parse_format(args[i + 1u64])?
+            i += 2u64
+        } else if a == "--images-dir" {
+            if i + 1u64 >= args.len() { fail ParseError.MissingValue("--images-dir") }
+            parsed.images_dir = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--password" {
+            if i + 1u64 >= args.len() { fail ParseError.MissingValue("--password") }
+            parsed.password = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--mime" {
+            if i + 1u64 >= args.len() { fail ParseError.MissingValue("--mime") }
+            parsed.mime_hint = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--max-bytes" {
+            if i + 1u64 >= args.len() { fail ParseError.MissingValue("--max-bytes") }
+            let raw = args[i + 1u64]
+            let n = try {
+                std.num.parse_u64(raw)?
+            } catch {
+                std.Malformed => fail ParseError.InvalidNumber(raw.clone()),
+                std.Overflow => fail ParseError.InvalidNumber(raw.clone()),
+            }
+            if n == 0u64 {
+                fail ParseError.InvalidNumber(raw.clone())
+            }
+            parsed.max_bytes = .Some(n)
+            i += 2u64
+        } else if a.starts_with("-") && a != "-" {
+            fail ParseError.UnknownFlag(a.clone())
+        } else {
+            if parsed.input is .Some(_) {
+                fail ParseError.UnexpectedArg(a.clone())
+            }
+            parsed.input = .Some(a.clone())
+            i += 1u64
+        }
+    }
+    parsed
+}
+
+pub fn help_text() -> str {
+    let s = "autopsy $VERSION - document format detection and content extraction\n\n"
+    s.push("Usage:\n")
+    s.push("  autopsy [OPTIONS] <file|->\n\n")
+    s.push("Options:\n")
+    s.push("  --detect                Print format detection JSON only\n")
+    s.push("  --format <FMT>          Output format: json, markdown, text (default: json)\n")
+    s.push("  --images-dir <DIR>      Save extracted images as <DIR>/image_<index>.<format>\n")
+    s.push("  --no-images             Disable image extraction\n")
+    s.push("  --readability           Enable readability extraction for HTML\n")
+    s.push("  --password <PW>         Password for encrypted documents\n")
+    s.push("  --mime <MIME>           Override detected MIME type\n")
+    s.push("  --max-bytes <N>         Override maximum input size in bytes\n")
+    s.push("  -h, --help              Show this help message\n")
+    s.push("  --version               Show version\n")
+    s
+}
+
+pub fn build_options(cli: CliArgs) -> autopsy.Options {
+    let lim = autopsy.Limits.default()
+    if cli.max_bytes is .Some(n) {
+        lim = autopsy.Limits {
+            max_input_bytes: n,
+            max_output_bytes: lim.max_output_bytes,
+            max_images: lim.max_images,
+            max_image_bytes: lim.max_image_bytes,
+            max_pages: lim.max_pages,
+            max_zip_entries: lim.max_zip_entries,
+        }
+    }
+    let filename_hint: Option<str> = match cli.input {
+        .Some(p) => if p == "-" { .None } else { .Some(p.clone()) },
+        .None => .None,
+    }
+    autopsy.Options {
+        limits: lim,
+        extract_images: cli.extract_images,
+        filename_hint,
+        mime_hint: cli.mime_hint.clone(),
+        password: cli.password.clone(),
+        readability: cli.readability,
+    }
+}
+
+pub fn format_markdown(doc: autopsy.Document) -> str {
+    let out = ""
+    if doc.metadata.title is .Some(t) {
+        let trimmed = t.trim()
+        if !trimmed.is_empty() {
+            out.push("# $trimmed\n\n")
+        }
+    }
+    if doc.pages.len() > 1u64 {
+        for page in doc.pages.view_of() {
+            if !out.is_empty() && !out.ends_with("\n\n") {
+                out.push("\n\n")
+            }
+            out.push("## Page ${page.number}\n\n")
+            out.push(page.content.trim())
+            out.push("\n")
+        }
+        return out
+    }
+    out.push(doc.content)
+    if !out.is_empty() && !out.ends_with("\n") {
+        out.push("\n")
+    }
+    out
+}
+
+pub fn format_text(doc: autopsy.Document) -> str {
+    let out = doc.content.clone()
+    if !out.is_empty() && !out.ends_with("\n") {
+        out.push("\n")
+    }
+    out
+}
+
+pub fn format_document(doc: autopsy.Document, fmt: OutputFormat) -> str {
+    match fmt {
+        .Json => {
+            let s = autopsy.to_json(doc)
+            s.push("\n")
+            s
+        },
+        .Markdown => format_markdown(doc),
+        .Text => format_text(doc),
+    }
+}
+
+pub fn error_message(err: autopsy.Error) -> str {
+    match err {
+        .EmptyInput => "empty input",
+        .TooLarge => "input exceeds maximum allowed size",
+        .UnsupportedFormat => "unsupported format",
+        .Malformed => "malformed document",
+        .Encrypted => "document is encrypted (supply --password)",
+        .LimitExceeded => "extraction limit exceeded",
+        .Internal => "internal extraction error",
+    }
+}
+
+pub fn error_exit_code(err: autopsy.Error) -> u8 {
+    match err {
+        .EmptyInput => 2u8,
+        .TooLarge => 3u8,
+        .UnsupportedFormat => 4u8,
+        .Malformed => 5u8,
+        .Encrypted => 6u8,
+        .LimitExceeded => 7u8,
+        .Internal => 1u8,
+    }
+}
+
+fn read_stdin(max_bytes: u64) -> Vec<u8> needs { std.sys.Stdio } fails { std.sys.IoError, autopsy.Error } {
+    let buf = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    loop {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk)?
+        if n == 0u64 {
+            break
+        }
+        if buf.len() + n > max_bytes {
+            fail autopsy.Error.TooLarge
+        }
+        buf.push_bytes(chunk.view_of())
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+fn save_images(doc: autopsy.Document, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if doc.images.is_empty() {
+        return
+    }
+    std.sys.Fs.make_dir_all(dir)?
+    for img in doc.images.view_of() {
+        let ext = if img.format.is_empty() { "bin" } else { img.format }
+        let path = std.path.join(dir, "image_${img.index}.$ext")
+        std.sys.Fs.write(path, img.data)?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let raw_args = std.os.args()
+    let cli = try {
+        parse_args(raw_args.view_of())?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("autopsy: ${format_parse_error(e)}")
+            return 2u8
+        },
+    }
+
+    if cli.show_help {
+        std.sys.Stdio.write_out(help_text()) catch { std.sys.IoError => return 1u8 }
+        return 0u8
+    }
+    if cli.show_version {
+        std.sys.Stdio.write_out("autopsy $VERSION\n") catch { std.sys.IoError => return 1u8 }
+        return 0u8
+    }
+
+    let input_path = match cli.input {
+        .Some(p) => p,
+        .None => {
+            std.sys.Stdio.eprintln("autopsy: missing input file (use '-' for stdin, or --help)")
+            return 2u8
+        },
+    }
+
+    let opts = build_options(cli)
+    let data: Vec<u8> = if input_path == "-" {
+        try {
+            read_stdin(opts.limits.max_input_bytes)?
+        } catch {
+            std.sys.IoError => {
+                std.sys.Stdio.eprintln("autopsy: failed to read stdin")
+                return 1u8
+            },
+            err => {
+                std.sys.Stdio.eprintln("autopsy: ${error_message(err)}")
+                return error_exit_code(err)
+            },
+        }
+    } else {
+        try {
+            std.sys.Fs.read(input_path)?
+        } catch {
+            std.sys.IoError => {
+                std.sys.Stdio.eprintln("autopsy: failed to read '$input_path'")
+                return 1u8
+            },
+        }
+    }
+
+    if cli.detect_only {
+        let det = autopsy.detect(data.view_of(), opts.filename_hint)
+        let out = std.json.encode(det)
+        out.push("\n")
+        std.sys.Stdio.write_out(out) catch { std.sys.IoError => return 1u8 }
+        return 0u8
+    }
+
+    let doc = try {
+        autopsy.extract_with(data.view_of(), opts)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("autopsy: ${error_message(err)}")
+            return error_exit_code(err)
+        },
+    }
+
+    if cli.images_dir is .Some(dir) {
+        save_images(doc, dir) catch {
+            std.sys.IoError => {
+                std.sys.Stdio.eprintln("autopsy: failed to write images to '$dir'")
+                return 1u8
+            },
+        }
+    }
+
+    let output = format_document(doc, cli.format)
+    std.sys.Stdio.write_out(output) catch { std.sys.IoError => return 1u8 }
+    0u8
+}
