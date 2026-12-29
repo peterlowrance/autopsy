@@ -5,10 +5,24 @@ priv struct BoundSheet {
     pub name: str
 }
 
+/// Compact 16-byte Copy cell value (down from 40B with owned str):
+///   kind == 0: SST index (`payload` = index into `sst`)
+///   kind == 1: IEEE-754 f64 bits (`payload` = `std.f64.to_bits(v)`)
+///   kind == 2: span in `str_pool` (`(start << 24) | len`)
+///   kind == 3: static bool/error constant (`0..=9`)
+///   kind == 4: signed integer (`payload` = `iv.to_u64()`)
+@derive(Copy)
 priv struct CellValue {
-    pub row: u64
-    pub col: u64
-    pub text: str
+    pub row: u32
+    pub col: u16
+    pub kind: u16
+    pub payload: u64
+}
+
+@derive(Copy)
+priv struct ChunkSpan {
+    pub start: u64
+    pub end: u64
 }
 
 pub fn extract_xls(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
@@ -46,9 +60,9 @@ pub fn extract_xls(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails
             if parse_boundsheet(payload, is_biff5) is .Some(bs) {
                 sheets.push(bs)
             }
-        } else if rec_type == 0x00FCu16 { // SST (with CONTINUE splicing)
-            let chunks: Vec<Vec<u8>> = []
-            chunks.push(copy_slice(payload))
+        } else if rec_type == 0x00FCu16 { // SST (with CONTINUE splicing, zero-copy spans)
+            let chunks: Vec<ChunkSpan> = Vec.with_capacity(8u64)
+            chunks.push(ChunkSpan { start: payload_start, end: payload_start + rec_len })
             let next_pos = payload_start + rec_len
             while next_pos + 4u64 <= data.len() {
                 let ntype = read_u16_le(data, next_pos) ?? break
@@ -60,10 +74,10 @@ pub fn extract_xls(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails
                 if cstart > data.len() || nlen > data.len() - cstart {
                     break
                 }
-                chunks.push(copy_slice(data[cstart..cstart + nlen]))
+                chunks.push(ChunkSpan { start: cstart, end: cstart + nlen })
                 next_pos = cstart + nlen
             }
-            sst = parse_sst_chunks(chunks.view_of())
+            sst = parse_sst_chunks(data, chunks.view_of())
             pos = next_pos
             continue
         } else if rec_type == 0x000Au16 { // EOF
@@ -72,14 +86,15 @@ pub fn extract_xls(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails
         pos = payload_start + rec_len
     }
 
-    // Parse each sheet starting at its BOF offset.
+    // Parse each sheet starting at its BOF offset, reusing cell & string pool buffers.
     let pages: Vec<autopsy.Page> = Vec.with_capacity(if sheets.is_empty() { 1u64 } else { sheets.len() })
     let total_content_bytes: u64 = 0u64
+    let cells: Vec<CellValue> = []
+    let str_pool = std.bytes.Bytes.new()
 
     if sheets.is_empty() {
-        // Fallback: parse whole stream as a single sheet if BOUNDSHEETs are absent.
-        let cells = parse_sheet_cells(data, 0u64, data.len(), sst.view_of(), is_biff5)
-        let md = render_sheet_markdown("Sheet1", mut cells)
+        let is_sorted = parse_sheet_cells_into(data, 0u64, data.len(), is_biff5, mut cells, mut str_pool)
+        let md = render_sheet_markdown("Sheet1", mut cells, sst.view_of(), str_pool.view_of(), is_sorted)
         if !md.is_empty() {
             total_content_bytes += md.len()
             pages.push(autopsy.Page {
@@ -96,14 +111,16 @@ pub fn extract_xls(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails
                 warnings.push("Sheet count exceeded max_pages limit")
                 break
             }
-            let bs = sheets[si].clone()
-            let est_end = if si + 1u64 < sheets.len() && sheets[si + 1u64].bof_offset > bs.bof_offset {
+            let bof_off = sheets[si].bof_offset
+            let est_end = if si + 1u64 < sheets.len() && sheets[si + 1u64].bof_offset > bof_off {
                 sheets[si + 1u64].bof_offset
             } else {
                 data.len()
             }
-            let cells = parse_sheet_cells(data, bs.bof_offset, est_end, sst.view_of(), is_biff5)
-            let md = render_sheet_markdown(bs.name, mut cells)
+            cells.clear()
+            str_pool.clear()
+            let is_sorted = parse_sheet_cells_into(data, bof_off, est_end, is_biff5, mut cells, mut str_pool)
+            let md = render_sheet_markdown(sheets[si].name, mut cells, sst.view_of(), str_pool.view_of(), is_sorted)
             total_content_bytes += md.len()
             pages.push(autopsy.Page {
                 number: (si + 1u64),
@@ -132,7 +149,7 @@ pub fn extract_xls(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails
             }
             out.push_str(pages[pi].content)
         }
-        (try out.to_str()).ok() ?? ""
+        std.bytes.Bytes.into_str_lossy(move out)
     }
 
     autopsy.ParseOutput {
@@ -142,12 +159,6 @@ pub fn extract_xls(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails
         images: [],
         warnings: warnings,
     }
-}
-
-priv fn copy_slice(s: [u8]) -> Vec<u8> {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    b.push_bytes(s)
-    b.into_vec()
 }
 
 priv fn parse_boundsheet(payload: [u8], is_biff5: bool) -> Option<BoundSheet> {
@@ -183,11 +194,12 @@ priv struct ChunkCursor {
     pub off: u64
 }
 
-priv fn cursor_read_u8(chunks: [Vec<u8>], mut cur: ChunkCursor) -> Option<u8> {
+priv fn cursor_read_u8(data: [u8], chunks: [ChunkSpan], mut cur: ChunkCursor) -> Option<u8> {
     while cur.chunk_idx < chunks.len() {
-        let c = chunks[cur.chunk_idx].view_of()
-        if cur.off < c.len() {
-            let b = c[cur.off]
+        let sp = chunks[cur.chunk_idx]
+        let clen = sp.end - sp.start
+        if cur.off < clen {
+            let b = data[sp.start + cur.off]
             cur.off += 1u64
             return .Some(b)
         }
@@ -197,23 +209,23 @@ priv fn cursor_read_u8(chunks: [Vec<u8>], mut cur: ChunkCursor) -> Option<u8> {
     .None
 }
 
-priv fn cursor_read_u16_le(chunks: [Vec<u8>], mut cur: ChunkCursor) -> Option<u16> {
-    let lo = cursor_read_u8(chunks, mut cur) ?? return .None
-    let hi = cursor_read_u8(chunks, mut cur) ?? return .None
+priv fn cursor_read_u16_le(data: [u8], chunks: [ChunkSpan], mut cur: ChunkCursor) -> Option<u16> {
+    let lo = cursor_read_u8(data, chunks, mut cur) ?? return .None
+    let hi = cursor_read_u8(data, chunks, mut cur) ?? return .None
     .Some(lo.to_u16() | (hi.to_u16() << 8u16))
 }
 
-priv fn cursor_read_u32_le(chunks: [Vec<u8>], mut cur: ChunkCursor) -> Option<u32> {
-    let lo = cursor_read_u16_le(chunks, mut cur) ?? return .None
-    let hi = cursor_read_u16_le(chunks, mut cur) ?? return .None
+priv fn cursor_read_u32_le(data: [u8], chunks: [ChunkSpan], mut cur: ChunkCursor) -> Option<u32> {
+    let lo = cursor_read_u16_le(data, chunks, mut cur) ?? return .None
+    let hi = cursor_read_u16_le(data, chunks, mut cur) ?? return .None
     .Some(lo.to_u32() | (hi.to_u32() << 16u32))
 }
 
-priv fn cursor_skip(chunks: [Vec<u8>], mut cur: ChunkCursor, count: u64) {
+priv fn cursor_skip(chunks: [ChunkSpan], mut cur: ChunkCursor, count: u64) {
     let rem = count
     while rem > 0u64 && cur.chunk_idx < chunks.len() {
-        let c = chunks[cur.chunk_idx].view_of()
-        let avail = c.len() - cur.off
+        let sp = chunks[cur.chunk_idx]
+        let avail = (sp.end - sp.start) - cur.off
         if rem < avail {
             cur.off += rem
             return
@@ -224,55 +236,57 @@ priv fn cursor_skip(chunks: [Vec<u8>], mut cur: ChunkCursor, count: u64) {
     }
 }
 
-priv fn parse_sst_chunks(chunks: [Vec<u8>]) -> Vec<str> {
-    let result: Vec<str> = []
+priv fn parse_sst_chunks(data: [u8], chunks: [ChunkSpan]) -> Vec<str> {
     if chunks.is_empty() {
-        return result
+        return []
     }
     let cur = ChunkCursor { chunk_idx: 0u64, off: 0u64 }
-    let _cst_total = cursor_read_u32_le(chunks, mut cur) ?? return result
-    let cst_unique = (cursor_read_u32_le(chunks, mut cur) ?? return result).to_u64()
+    let _cst_total = cursor_read_u32_le(data, chunks, mut cur) ?? return []
+    let cst_unique = (cursor_read_u32_le(data, chunks, mut cur) ?? return []).to_u64()
     let max_strings = if cst_unique > 500000u64 { 500000u64 } else { cst_unique }
+    let result: Vec<str> = Vec.with_capacity(if max_strings > 65536u64 { 65536u64 } else { max_strings })
+    let sb = std.bytes.Bytes.with_capacity(64u64)
 
     for _si in 0..max_strings {
-        let cch = (cursor_read_u16_le(chunks, mut cur) ?? break).to_u64()
-        let grbit = cursor_read_u8(chunks, mut cur) ?? break
+        let cch = (cursor_read_u16_le(data, chunks, mut cur) ?? break).to_u64()
+        let grbit = cursor_read_u8(data, chunks, mut cur) ?? break
         let is_utf16 = (grbit & 0x01u8) != 0u8
         let has_ext = (grbit & 0x04u8) != 0u8
         let has_rich = (grbit & 0x08u8) != 0u8
 
         let c_run: u64 = if has_rich {
-            (cursor_read_u16_le(chunks, mut cur) ?? break).to_u64()
+            (cursor_read_u16_le(data, chunks, mut cur) ?? break).to_u64()
         } else {
             0u64
         }
         let cb_ext: u64 = if has_ext {
-            (cursor_read_u32_le(chunks, mut cur) ?? break).to_u64()
+            (cursor_read_u32_le(data, chunks, mut cur) ?? break).to_u64()
         } else {
             0u64
         }
 
-        let sb = std.bytes.Bytes.new()
+        sb.clear()
         let chars_left = cch
         while chars_left > 0u64 && cur.chunk_idx < chunks.len() {
-            let c = chunks[cur.chunk_idx].view_of()
-            if cur.off >= c.len() {
+            let sp = chunks[cur.chunk_idx]
+            let clen = sp.end - sp.start
+            if cur.off >= clen {
                 cur.chunk_idx += 1u64
                 cur.off = 0u64
                 // Crossing a CONTINUE boundary inside a string introduces a new compression flag byte!
                 if cur.chunk_idx < chunks.len() {
-                    let cont_flag = cursor_read_u8(chunks, mut cur) ?? break
+                    let cont_flag = cursor_read_u8(data, chunks, mut cur) ?? break
                     is_utf16 = (cont_flag & 0x01u8) != 0u8
                 }
                 continue
             }
             if is_utf16 {
-                let lo = cursor_read_u8(chunks, mut cur) ?? break
-                let hi = cursor_read_u8(chunks, mut cur) ?? break
+                let lo = cursor_read_u8(data, chunks, mut cur) ?? break
+                let hi = cursor_read_u8(data, chunks, mut cur) ?? break
                 let unit = lo.to_u32() | (hi.to_u32() << 8u32)
                 if unit >= 0xD800u32 && unit <= 0xDBFFu32 && chars_left > 1u64 {
-                    let lo2 = cursor_read_u8(chunks, mut cur) ?? 0u8
-                    let hi2 = cursor_read_u8(chunks, mut cur) ?? 0u8
+                    let lo2 = cursor_read_u8(data, chunks, mut cur) ?? 0u8
+                    let hi2 = cursor_read_u8(data, chunks, mut cur) ?? 0u8
                     let unit2 = lo2.to_u32() | (hi2.to_u32() << 8u32)
                     if unit2 >= 0xDC00u32 && unit2 <= 0xDFFFu32 {
                         let cp = 0x10000u32 + (((unit - 0xD800u32) << 10u32) | (unit2 - 0xDC00u32))
@@ -287,12 +301,33 @@ priv fn parse_sst_chunks(chunks: [Vec<u8>]) -> Vec<str> {
                 let _ = sb.push_scalar(unit)
                 chars_left -= 1u64
             } else {
-                let b = cursor_read_u8(chunks, mut cur) ?? break
-                let _ = sb.push_scalar(b.to_u32())
-                chars_left -= 1u64
+                // Bulk copy compressed Latin-1 chunk within current span
+                let avail = clen - cur.off
+                let take = if chars_left < avail { chars_left } else { avail }
+                let abs_start = sp.start + cur.off
+                let slice = data[abs_start..abs_start + take]
+                let all_ascii = for b in slice {
+                    if b >= 128u8 { break false }
+                } else {
+                    true
+                }
+                if all_ascii {
+                    sb.push_bytes(slice)
+                } else {
+                    for b in slice {
+                        if b < 128u8 {
+                            sb.push_byte(b)
+                        } else {
+                            let _ = sb.push_scalar(b.to_u32())
+                        }
+                    }
+                }
+                cur.off += take
+                chars_left -= take
             }
         }
-        result.push(sb.into_str_lossy())
+        let s = (try std.text.from_utf8_slice(sb.view_of())).ok() ?? ""
+        result.push(move s)
         if c_run > 0u64 {
             cursor_skip(chunks, mut cur, c_run * 4u64)
         }
@@ -317,12 +352,15 @@ pub fn decode_rk(rk: u32) -> f64 {
     if div100 { val / 100.0 } else { val }
 }
 
-priv fn format_number(v: f64) -> str {
-    let iv = v.to_i64()
-    if iv.to_f64() == v && v >= -1e15 && v <= 1e15 {
-        return "$iv"
+priv fn make_rk_cell(row: u32, col: u16, rk: u32) -> CellValue {
+    let div100 = (rk & 0x01u32) != 0u32
+    let is_int = (rk & 0x02u32) != 0u32
+    if is_int && !div100 {
+        let signed = (rk.to_i32() >> 2i32).to_i64()
+        return CellValue { row: row, col: col, kind: 4u16, payload: signed.to_u64() }
     }
-    std.text.show(v)
+    let v = decode_rk(rk)
+    CellValue { row: row, col: col, kind: 1u16, payload: std.f64.to_bits(v) }
 }
 
 priv fn parse_biff_unicode_str(payload: [u8], off: u64, is_biff5: bool) -> str {
@@ -353,17 +391,51 @@ priv fn parse_biff_unicode_str(payload: [u8], off: u64, is_biff5: bool) -> str {
     }
 }
 
-priv fn parse_sheet_cells(data: [u8], start_off: u64, est_end: u64, sst: [str], is_biff5: bool) -> Vec<CellValue> {
+priv fn push_pooled_str_cell(
+    row: u32,
+    col: u16,
+    text: str,
+    mut cells: Vec<CellValue>,
+    mut str_pool: std.bytes.Bytes,
+) {
+    let start = str_pool.len()
+    let tb: [u8] = text
+    let tlen = tb.len()
+    if tlen <= 0x00FF_FFFFu64 && start <= 0x0000_00FF_FFFF_FFFFu64 {
+        str_pool.push_bytes(tb)
+        cells.push(CellValue {
+            row: row,
+            col: col,
+            kind: 2u16,
+            payload: (start << 24u64) | tlen,
+        })
+    }
+}
+
+priv fn parse_sheet_cells_into(
+    data: [u8],
+    start_off: u64,
+    est_end: u64,
+    is_biff5: bool,
+    mut cells: Vec<CellValue>,
+    mut str_pool: std.bytes.Bytes,
+) -> bool {
     let clamped_end = if est_end > data.len() { data.len() } else { est_end }
     let rem = if start_off < clamped_end { clamped_end - start_off } else { 0u64 }
     let est = rem / 10u64
     let init_cap = if est > 131072u64 { 131072u64 } else { est }
-    let cells: Vec<CellValue> = Vec.with_capacity(init_cap)
+    if cells.cap() < init_cap {
+        cells.reserve(init_cap - cells.len())
+    }
     let pos = start_off
-    let last_formula_row: u64 = 0u64
-    let last_formula_col: u64 = 0u64
+    let last_formula_row: u32 = 0u32
+    let last_formula_col: u16 = 0u16
     let expect_string_rec = false
     let started = false
+    let is_sorted = true
+    let has_prev = false
+    let prev_row: u32 = 0u32
+    let prev_col: u16 = 0u16
 
     while pos + 4u64 <= data.len() {
         let rec_type = read_u16_le(data, pos) ?? break
@@ -386,57 +458,89 @@ priv fn parse_sheet_cells(data: [u8], start_off: u64, est_end: u64, sst: [str], 
         } else if rec_type == 0x00FDu16 { // LABELSST
             expect_string_rec = false
             if payload.len() >= 10u64 {
-                let row = (read_u16_le(payload, 0u64) ?? 0u16).to_u64()
-                let col = (read_u16_le(payload, 2u64) ?? 0u16).to_u64()
+                let row = (read_u16_le(payload, 0u64) ?? 0u16).to_u32()
+                let col = read_u16_le(payload, 2u64) ?? 0u16
                 let idx = (read_u32_le(payload, 6u64) ?? 0u32).to_u64()
-                let text = if idx < sst.len() { sst[idx].clone() } else { "" }
-                cells.push(CellValue { row: row, col: col, text: text })
+                if has_prev && (row < prev_row || (row == prev_row && col < prev_col)) {
+                    is_sorted = false
+                }
+                prev_row = row
+                prev_col = col
+                has_prev = true
+                cells.push(CellValue { row: row, col: col, kind: 0u16, payload: idx })
             }
         } else if rec_type == 0x0204u16 || rec_type == 0x00D6u16 { // LABEL / RSTRING
             expect_string_rec = false
             if payload.len() >= 8u64 {
-                let row = (read_u16_le(payload, 0u64) ?? 0u16).to_u64()
-                let col = (read_u16_le(payload, 2u64) ?? 0u16).to_u64()
+                let row = (read_u16_le(payload, 0u64) ?? 0u16).to_u32()
+                let col = read_u16_le(payload, 2u64) ?? 0u16
                 let text = parse_biff_unicode_str(payload, 6u64, is_biff5)
-                cells.push(CellValue { row: row, col: col, text: text })
+                if has_prev && (row < prev_row || (row == prev_row && col < prev_col)) {
+                    is_sorted = false
+                }
+                prev_row = row
+                prev_col = col
+                has_prev = true
+                push_pooled_str_cell(row, col, text, mut cells, mut str_pool)
             }
         } else if rec_type == 0x0203u16 { // NUMBER
             expect_string_rec = false
             if payload.len() >= 14u64 {
-                let row = (read_u16_le(payload, 0u64) ?? 0u16).to_u64()
-                let col = (read_u16_le(payload, 2u64) ?? 0u16).to_u64()
+                let row = (read_u16_le(payload, 0u64) ?? 0u16).to_u32()
+                let col = read_u16_le(payload, 2u64) ?? 0u16
                 if read_f64_le(payload, 6u64) is .Some(v) {
-                    cells.push(CellValue { row: row, col: col, text: format_number(v) })
+                    if has_prev && (row < prev_row || (row == prev_row && col < prev_col)) {
+                        is_sorted = false
+                    }
+                    prev_row = row
+                    prev_col = col
+                    has_prev = true
+                    cells.push(CellValue { row: row, col: col, kind: 1u16, payload: std.f64.to_bits(v) })
                 }
             }
         } else if rec_type == 0x027Eu16 { // RK
             expect_string_rec = false
             if payload.len() >= 10u64 {
-                let row = (read_u16_le(payload, 0u64) ?? 0u16).to_u64()
-                let col = (read_u16_le(payload, 2u64) ?? 0u16).to_u64()
+                let row = (read_u16_le(payload, 0u64) ?? 0u16).to_u32()
+                let col = read_u16_le(payload, 2u64) ?? 0u16
                 let rk = read_u32_le(payload, 6u64) ?? 0u32
-                cells.push(CellValue { row: row, col: col, text: format_number(decode_rk(rk)) })
+                if has_prev && (row < prev_row || (row == prev_row && col < prev_col)) {
+                    is_sorted = false
+                }
+                prev_row = row
+                prev_col = col
+                has_prev = true
+                cells.push(make_rk_cell(row, col, rk))
             }
         } else if rec_type == 0x00BDu16 { // MULRK
             expect_string_rec = false
             if payload.len() >= 10u64 {
-                let row = (read_u16_le(payload, 0u64) ?? 0u16).to_u64()
+                let row = (read_u16_le(payload, 0u64) ?? 0u16).to_u32()
                 let col_first = (read_u16_le(payload, 2u64) ?? 0u16).to_u64()
                 let count = (payload.len() - 6u64) / 6u64
-                cells.reserve(count)
-                for k in 0..count {
-                    let off = 4u64 + k * 6u64
-                    if off + 6u64 <= payload.len() {
-                        let rk = read_u32_le(payload, off + 2u64) ?? 0u32
-                        cells.push(CellValue { row: row, col: col_first + k, text: format_number(decode_rk(rk)) })
+                if count > 0u64 {
+                    if has_prev && (row < prev_row || (row == prev_row && col_first.to_u16() < prev_col)) {
+                        is_sorted = false
+                    }
+                    cells.reserve(count)
+                    for k in 0..count {
+                        let off = 4u64 + k * 6u64
+                        if off + 6u64 <= payload.len() {
+                            let rk = read_u32_le(payload, off + 2u64) ?? 0u32
+                            let col = (col_first + k).to_u16()
+                            cells.push(make_rk_cell(row, col, rk))
+                            prev_row = row
+                            prev_col = col
+                            has_prev = true
+                        }
                     }
                 }
             }
         } else if rec_type == 0x0006u16 { // FORMULA
             expect_string_rec = false
             if payload.len() >= 14u64 {
-                let row = (read_u16_le(payload, 0u64) ?? 0u16).to_u64()
-                let col = (read_u16_le(payload, 2u64) ?? 0u16).to_u64()
+                let row = (read_u16_le(payload, 0u64) ?? 0u16).to_u32()
+                let col = read_u16_le(payload, 2u64) ?? 0u16
                 let marker = read_u16_le(payload, 12u64) ?? 0u16
                 if marker == 0xFFFFu16 {
                     let kind = payload[6]
@@ -445,54 +549,77 @@ priv fn parse_sheet_cells(data: [u8], start_off: u64, est_end: u64, sst: [str], 
                         last_formula_col = col
                         expect_string_rec = true
                     } else if kind == 1u8 && payload.len() > 8u64 {
-                        let bval = if payload[8] != 0u8 { "TRUE" } else { "FALSE" }
-                        cells.push(CellValue { row: row, col: col, text: bval })
+                        let bcode: u64 = if payload[8] != 0u8 { 0u64 } else { 1u64 }
+                        if has_prev && (row < prev_row || (row == prev_row && col < prev_col)) {
+                            is_sorted = false
+                        }
+                        prev_row = row
+                        prev_col = col
+                        has_prev = true
+                        cells.push(CellValue { row: row, col: col, kind: 3u16, payload: bcode })
                     }
                 } else {
                     if read_f64_le(payload, 6u64) is .Some(v) {
-                        cells.push(CellValue { row: row, col: col, text: format_number(v) })
+                        if has_prev && (row < prev_row || (row == prev_row && col < prev_col)) {
+                            is_sorted = false
+                        }
+                        prev_row = row
+                        prev_col = col
+                        has_prev = true
+                        cells.push(CellValue { row: row, col: col, kind: 1u16, payload: std.f64.to_bits(v) })
                     }
                 }
             }
         } else if rec_type == 0x0207u16 && expect_string_rec { // STRING (formula result)
             expect_string_rec = false
             let text = parse_biff_unicode_str(payload, 0u64, is_biff5)
-            cells.push(CellValue { row: last_formula_row, col: last_formula_col, text: text })
+            if has_prev && (last_formula_row < prev_row || (last_formula_row == prev_row && last_formula_col < prev_col)) {
+                is_sorted = false
+            }
+            prev_row = last_formula_row
+            prev_col = last_formula_col
+            has_prev = true
+            push_pooled_str_cell(last_formula_row, last_formula_col, text, mut cells, mut str_pool)
         } else if rec_type == 0x0205u16 { // BOOLERR
             expect_string_rec = false
             if payload.len() >= 8u64 {
-                let row = (read_u16_le(payload, 0u64) ?? 0u16).to_u64()
-                let col = (read_u16_le(payload, 2u64) ?? 0u16).to_u64()
+                let row = (read_u16_le(payload, 0u64) ?? 0u16).to_u32()
+                let col = read_u16_le(payload, 2u64) ?? 0u16
                 let val = payload[6]
                 let is_err = payload[7] != 0u8
-                let text = if is_err {
+                let code: u64 = if is_err {
                     match val {
-                        0x00u8 => "#NULL!",
-                        0x07u8 => "#DIV/0!",
-                        0x0Fu8 => "#VALUE!",
-                        0x17u8 => "#REF!",
-                        0x1Du8 => "#NAME?",
-                        0x24u8 => "#NUM!",
-                        0x2Au8 => "#N/A",
-                        _ => "#ERR",
+                        0x00u8 => 2u64,
+                        0x07u8 => 3u64,
+                        0x0Fu8 => 4u64,
+                        0x17u8 => 5u64,
+                        0x1Du8 => 6u64,
+                        0x24u8 => 7u64,
+                        0x2Au8 => 8u64,
+                        _ => 9u64,
                     }
                 } else if val != 0u8 {
-                    "TRUE"
+                    0u64
                 } else {
-                    "FALSE"
+                    1u64
                 }
-                cells.push(CellValue { row: row, col: col, text: text })
+                if has_prev && (row < prev_row || (row == prev_row && col < prev_col)) {
+                    is_sorted = false
+                }
+                prev_row = row
+                prev_col = col
+                has_prev = true
+                cells.push(CellValue { row: row, col: col, kind: 3u16, payload: code })
             }
         } else {
             expect_string_rec = false
         }
         pos = pstart + rec_len
     }
-    cells
+    is_sorted
 }
 
-priv fn push_escaped_md_cell(mut out: std.bytes.Bytes, s: str) {
-    let b: [u8] = s
+priv fn push_escaped_md_bytes(mut out: std.bytes.Bytes, b: [u8]) {
     let n = b.len()
     let run_start: u64 = 0u64
     for i in 0..n {
@@ -517,29 +644,77 @@ priv fn push_escaped_md_cell(mut out: std.bytes.Bytes, s: str) {
     }
 }
 
-priv fn render_sheet_markdown(name: str, mut cells: Vec<CellValue>) -> str {
+priv fn push_cell_value(mut out: std.bytes.Bytes, c: CellValue, sst: [str], str_pool: [u8]) {
+    if c.kind == 4u16 {
+        out.push_i64(c.payload.to_i64())
+    } else if c.kind == 1u16 {
+        let v = std.f64.from_bits(c.payload)
+        let iv = v.to_i64()
+        if iv.to_f64() == v && v >= -1e15 && v <= 1e15 {
+            out.push_i64(iv)
+        } else {
+            out.push_str(std.text.show(v))
+        }
+    } else if c.kind == 0u16 {
+        if c.payload < sst.len() {
+            let b: [u8] = sst[c.payload]
+            push_escaped_md_bytes(mut out, b)
+        }
+    } else if c.kind == 2u16 {
+        let start = c.payload >> 24u64
+        let len = c.payload & 0x00FF_FFFFu64
+        if start <= str_pool.len() && len <= str_pool.len() - start {
+            push_escaped_md_bytes(mut out, str_pool[start..start + len])
+        }
+    } else {
+        let s = match c.payload {
+            0u64 => "TRUE",
+            1u64 => "FALSE",
+            2u64 => "#NULL!",
+            3u64 => "#DIV/0!",
+            4u64 => "#VALUE!",
+            5u64 => "#REF!",
+            6u64 => "#NAME?",
+            7u64 => "#NUM!",
+            8u64 => "#N/A",
+            _ => "#ERR",
+        }
+        out.push_str(s)
+    }
+}
+
+priv fn render_sheet_markdown(
+    name: str,
+    mut cells: Vec<CellValue>,
+    sst: [str],
+    str_pool: [u8],
+    is_sorted: bool,
+) -> str {
     if cells.is_empty() {
         return "## ${name}".trim()
     }
     let max_col: u64 = 0u64
     for c in cells.view_of() {
-        if c.col > max_col {
-            max_col = c.col
+        let col_u = c.col.to_u64()
+        if col_u > max_col {
+            max_col = col_u
         }
     }
     let cols = if max_col >= 256u64 { 256u64 } else { max_col + 1u64 }
 
-    cells.sort_by { a, b =>
-        if a.row < b.row {
-            Ordering.Less
-        } else if a.row > b.row {
-            Ordering.Greater
-        } else if a.col < b.col {
-            Ordering.Less
-        } else if a.col > b.col {
-            Ordering.Greater
-        } else {
-            Ordering.Equal
+    if !is_sorted {
+        cells.sort_by { a, b =>
+            if a.row < b.row {
+                Ordering.Less
+            } else if a.row > b.row {
+                Ordering.Greater
+            } else if a.col < b.col {
+                Ordering.Less
+            } else if a.col > b.col {
+                Ordering.Greater
+            } else {
+                Ordering.Equal
+            }
         }
     }
 
@@ -565,16 +740,17 @@ priv fn render_sheet_markdown(name: str, mut cells: Vec<CellValue>) -> str {
             if ci > 0u64 {
                 out.push_str(" | ")
             }
-            while p < row_end && cells[p].col < ci {
+            let ci_u16 = ci.to_u16()
+            while p < row_end && cells[p].col < ci_u16 {
                 p += 1u64
             }
-            if p < row_end && cells[p].col == ci {
+            if p < row_end && cells[p].col == ci_u16 {
                 // If duplicate (row, col) records exist, emit the last one.
                 let last_p = p
-                while last_p + 1u64 < row_end && cells[last_p + 1u64].col == ci {
+                while last_p + 1u64 < row_end && cells[last_p + 1u64].col == ci_u16 {
                     last_p += 1u64
                 }
-                push_escaped_md_cell(mut out, cells[last_p].text)
+                push_cell_value(mut out, cells[last_p], sst, str_pool)
                 p = last_p + 1u64
             }
         }
@@ -596,5 +772,5 @@ priv fn render_sheet_markdown(name: str, mut cells: Vec<CellValue>) -> str {
         }
         idx = row_end
     }
-    out.into_str_lossy()
+    std.bytes.Bytes.into_str_lossy(move out)
 }
