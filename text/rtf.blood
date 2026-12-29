@@ -34,50 +34,58 @@ fn rtf_state_clone(s: RtfState) -> RtfState {
     }
 }
 
-fn is_skip_dest(word: str) -> bool {
-    match word {
-        "fonttbl"
-        | "colortbl"
-        | "stylesheet"
-        | "listtable"
-        | "listoverridetable"
-        | "revtbl"
-        | "rsidtbl"
-        | "themedata"
-        | "colorschememapping"
-        | "datastore"
-        | "latentstyles"
-        | "nonshppict"
-        | "xmlnstbl"
-        | "pgdsctbl"
-        | "filetbl"
-        | "operator" => false,
-        _ => false,
+fn rtf_word_eq(w: [u8], pat: [u8]) -> bool {
+    if w.len() != pat.len() {
+        return false
     }
+    for i in 0..w.len() {
+        if w[i] != pat[i] {
+            return false
+        }
+    }
+    true
 }
 
-fn is_rtf_skip_group(word: str) -> bool {
-    match word {
-        "fonttbl"
-        | "colortbl"
-        | "stylesheet"
-        | "listtable"
-        | "listoverridetable"
-        | "revtbl"
-        | "rsidtbl"
-        | "themedata"
-        | "colorschememapping"
-        | "datastore"
-        | "latentstyles"
-        | "nonshppict"
-        | "xmlnstbl"
-        | "pgdsctbl"
-        | "filetbl"
-        | "defchp"
-        | "defpap"
-        | "mmathPr" => true,
-        _ => false,
+fn rtf_is_skip_group_bytes(w: [u8]) -> bool {
+    let n = w.len()
+    if n < 6u64 {
+        return false
     }
+    let c0 = w[0]
+    if c0 == 'f' {
+        return rtf_word_eq(w, "fonttbl") || rtf_word_eq(w, "filetbl")
+    }
+    if c0 == 'c' {
+        return rtf_word_eq(w, "colortbl") || rtf_word_eq(w, "colorschememapping")
+    }
+    if c0 == 's' {
+        return rtf_word_eq(w, "stylesheet")
+    }
+    if c0 == 'l' {
+        return rtf_word_eq(w, "listtable") || rtf_word_eq(w, "listoverridetable") || rtf_word_eq(w, "latentstyles")
+    }
+    if c0 == 'r' {
+        return rtf_word_eq(w, "revtbl") || rtf_word_eq(w, "rsidtbl")
+    }
+    if c0 == 't' {
+        return rtf_word_eq(w, "themedata")
+    }
+    if c0 == 'd' {
+        return rtf_word_eq(w, "datastore") || rtf_word_eq(w, "defchp") || rtf_word_eq(w, "defpap")
+    }
+    if c0 == 'n' {
+        return rtf_word_eq(w, "nonshppict")
+    }
+    if c0 == 'x' {
+        return rtf_word_eq(w, "xmlnstbl")
+    }
+    if c0 == 'p' {
+        return rtf_word_eq(w, "pgdsctbl")
+    }
+    if c0 == 'm' {
+        return rtf_word_eq(w, "mmathPr")
+    }
+    false
 }
 
 fn win1252_to_unicode(b: u8) -> u32 {
@@ -390,7 +398,7 @@ pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
             while i < n && is_ascii_alpha(data[i]) {
                 i += 1u64
             }
-            let word = bytes_to_str_lossy(data[w_start..i])
+            let wb = data[w_start..i]
             // Optional signed numeric parameter
             let has_param = false
             let neg = false
@@ -416,23 +424,38 @@ pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
                 i += 1u64
             }
 
-            if is_rtf_skip_group(word) {
+            if rtf_is_skip_group_bytes(wb) {
                 cur.skip = true
                 continue
             }
-            if word == "info" {
+            if rtf_word_eq(wb, "info") {
                 cur.in_info = true
                 cur.skip = false
                 continue
             }
             if cur.in_info && !cur.skip {
-                if word == "title" || word == "author" || word == "subject" || word == "operator" {
-                    cur.info_field = word
+                if rtf_word_eq(wb, "title") {
+                    cur.info_field = "title"
+                    info_buf.clear()
+                    continue
+                }
+                if rtf_word_eq(wb, "author") {
+                    cur.info_field = "author"
+                    info_buf.clear()
+                    continue
+                }
+                if rtf_word_eq(wb, "subject") {
+                    cur.info_field = "subject"
+                    info_buf.clear()
+                    continue
+                }
+                if rtf_word_eq(wb, "operator") {
+                    cur.info_field = "operator"
                     info_buf.clear()
                     continue
                 }
             }
-            if word == "objdata" {
+            if rtf_word_eq(wb, "objdata") {
                 cur.in_objdata = true
                 cur.skip = false
                 pict_buf.clear()
@@ -442,7 +465,7 @@ pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
             if cur.in_objdata {
                 continue
             }
-            if word == "pict" {
+            if rtf_word_eq(wb, "pict") {
                 cur.in_pict = true
                 cur.pict_fmt = ""
                 cur.skip = false
@@ -451,11 +474,11 @@ pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
                 continue
             }
             if cur.in_pict {
-                if word == "jpegblip" {
+                if rtf_word_eq(wb, "jpegblip") {
                     cur.pict_fmt = "jpeg"
-                } else if word == "pngblip" {
+                } else if rtf_word_eq(wb, "pngblip") {
                     cur.pict_fmt = "png"
-                } else if word == "bin" && has_param && param > 0i64 {
+                } else if rtf_word_eq(wb, "bin") && has_param && param > 0i64 {
                     let count = param.to_u64()
                     let avail = n - i
                     let take = if count < avail { count } else { avail }
@@ -469,13 +492,7 @@ pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
             if cur.skip {
                 continue
             }
-            if word == "uc" && has_param {
-                if param >= 0i64 && param <= 16i64 {
-                    cur.uc = param
-                }
-                continue
-            }
-            if word == "u" && has_param {
+            if wb.len() == 1u64 && wb[0] == 'u' && has_param {
                 let uval = if param < 0i64 { param + 65536i64 } else { param }
                 if uval >= 0i64 && uval <= 65535i64 {
                     let cp = uval.to_u32()
@@ -503,21 +520,27 @@ pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
                 skip_chars = cur.uc
                 continue
             }
-            if word == "par" || word == "line" {
+            if wb.len() == 2u64 && wb[0] == 'u' && wb[1] == 'c' && has_param {
+                if param >= 0i64 && param <= 16i64 {
+                    cur.uc = param
+                }
+                continue
+            }
+            if rtf_word_eq(wb, "par") || rtf_word_eq(wb, "line") {
                 if !cur.in_info {
                     page_buf.push_byte(10u8)
                     all_out.push_byte(10u8)
                 }
                 continue
             }
-            if word == "tab" {
+            if rtf_word_eq(wb, "tab") {
                 if !cur.in_info {
                     page_buf.push_byte(9u8)
                     all_out.push_byte(9u8)
                 }
                 continue
             }
-            if word == "page" {
+            if rtf_word_eq(wb, "page") {
                 if !cur.in_info {
                     let ptext = bytes_to_str_lossy(page_buf.view_of()).trim()
                     pages.push(autopsy.Page {
@@ -533,7 +556,6 @@ pub fn extract_rtf(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
                 }
                 continue
             }
-            let _ = is_skip_dest(word)
             continue
         }
 

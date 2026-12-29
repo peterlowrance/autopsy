@@ -49,8 +49,8 @@ fn find_opf_path(container_xml: [u8]) -> Option<str> {
     .None
 }
 
-fn find_manifest_item(items: Vec<ManifestItem>, id: str) -> Option<ManifestItem> {
-    for it in items.view_of() {
+fn find_manifest_item(items: [ManifestItem], id: str) -> Option<ManifestItem> {
+    for it in items {
         if it.id == id {
             return .Some(it.clone())
         }
@@ -175,23 +175,26 @@ pub fn extract_epub(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fa
         }
     }
 
-    let pages: Vec<autopsy.Page> = []
+    let pages: Vec<autopsy.Page> = Vec.with_capacity(spine.len())
     let page_num: u64 = 1
+    let total_bytes: u64 = 0u64
     for idref in spine.view_of() {
         if pages.len() >= opts.limits.max_pages {
             warnings.push("EPUB chapter extraction truncated: max_pages limit reached")
             break
         }
-        let .Some(item) = find_manifest_item(manifest, idref) else { continue }
+        let .Some(item) = find_manifest_item(manifest.view_of(), idref) else { continue }
         let full_path = resolve_relative(opf_dir, item.href)
         let .Some(ch_bytes) = read_entry_opt(archive, full_path, opts) else { continue }
         let ch_text = match (try autopsy.text.extract(ch_bytes.view_of(), "application/xhtml+xml", opts)) {
             .Ok(out) => out.content,
             .Err(_) => bytes_to_str(ch_bytes.view_of()),
         }
+        let trimmed = ch_text.trim()
+        total_bytes += trimmed.len()
         pages.push(autopsy.Page {
             number: page_num,
-            content: ch_text.trim(),
+            content: trimmed,
             needs_ocr: false,
             width: .None,
             height: .None,
@@ -199,13 +202,14 @@ pub fn extract_epub(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fa
         page_num += 1u64
     }
 
-    let content = ""
+    let content_buf = std.bytes.Bytes.with_capacity(total_bytes + pages.len() * 2u64)
     for p in pages.view_of() {
         if !p.content.is_empty() {
-            if !content.is_empty() { content.push("\n\n") }
-            content.push(p.content)
+            if content_buf.len() > 0u64 { content_buf.push_str("\n\n") }
+            content_buf.push_str(p.content)
         }
     }
+    let content = (try content_buf.to_str()).ok() ?? ""
 
     let images: Vec<autopsy.ExtractedImage> = []
     if opts.extract_images {
