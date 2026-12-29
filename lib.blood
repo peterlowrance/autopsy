@@ -275,7 +275,10 @@ pub fn extract_with(data: [u8], opts: Options) -> Document fails { Error } {
         | "image/avif"
         | "image/jxl"
         | "image/vnd.adobe.photoshop"
-        | "image/x-icon" =>
+        | "image/x-icon"
+        | "image/jp2"
+        | "image/jpx"
+        | "image/x-jbig2" =>
             autopsy.detect.extract_image(data, mime, opts)?,
         "application/x-ipynb+json"
         | "application/mbox"
