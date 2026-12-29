@@ -114,6 +114,16 @@ pub fn bytes_to_str_lossy(data: [u8]) -> str {
     }
 }
 
+pub fn decode_text_with_charset(data: [u8], declared: Option<str>, mut meta: autopsy.Metadata) -> str {
+    let (text, cs_opt) = decode_to_utf8(data, declared)
+    if cs_opt is .Some(cs) {
+        if cs != "utf-8" {
+            meta.add_extra("charset", cs)
+        }
+    }
+    text
+}
+
 pub fn enforce_output_limit(s: str, max_bytes: u64, mut warnings: Vec<str>) -> str {
     if max_bytes == 0u64 || s.len() <= max_bytes {
         return s.clone()

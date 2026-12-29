@@ -2,8 +2,26 @@ namespace autopsy.text
 
 pub fn extract_xml(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
     let warnings: Vec<str> = []
+    let meta = autopsy.Metadata.empty()
+    let declared = sniff_xml_charset(data)
+    let (decoded_str, cs_opt) = decode_to_utf8(data, declared)
+    let is_legacy = match cs_opt {
+        .Some(cs) => {
+            if cs != "utf-8" {
+                meta.add_extra("charset", cs)
+                true
+            } else {
+                false
+            }
+        },
+        .None => false,
+    }
     let scanner = xml.Scanner.new()
-    scanner.push(strip_utf8_bom(data))
+    if is_legacy {
+        scanner.push(std.bytes.of_str(decoded_str).view_of())
+    } else {
+        scanner.push(strip_utf8_bom(data))
+    }
     scanner.finish()
 
     let out = std.bytes.Bytes.new()
@@ -61,7 +79,7 @@ pub fn extract_xml(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
     }
 
     let text = if failed && out.len() == 0u64 {
-        bytes_to_str_with_warning(data, mut warnings, "xml")
+        decoded_str
     } else {
         try {
             out.to_str()?
@@ -70,13 +88,13 @@ pub fn extract_xml(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
         }
     }
     let final_text = enforce_output_limit(text, opts.limits.max_output_bytes, mut warnings)
-    single_page_output(autopsy.Metadata.empty(), final_text, [], move warnings)
+    single_page_output(meta, final_text, [], move warnings)
 }
 
 pub fn extract_markdown(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
     let warnings: Vec<str> = []
-    let raw = bytes_to_str_with_warning(data, mut warnings, "markdown")
     let meta = autopsy.Metadata.empty()
+    let raw = decode_text_with_charset(data, .None, mut meta)
     let body = raw.clone()
 
     if raw.starts_with("---\n") || raw.starts_with("---\r\n") {
@@ -150,7 +168,24 @@ fn strip_yaml_quotes(s: str) -> str {
 
 pub fn extract_csv(data: [u8], is_tsv: bool, opts: autopsy.Options) -> autopsy.ParseOutput {
     let warnings: Vec<str> = []
-    let clean = strip_utf8_bom(data)
+    let meta = autopsy.Metadata.empty()
+    let (decoded_csv, cs_opt) = decode_to_utf8(data, .None)
+    let decoded_buf: Vec<u8> = match cs_opt {
+        .Some(cs) => {
+            if cs != "utf-8" {
+                meta.add_extra("charset", cs)
+                std.bytes.of_str(decoded_csv)
+            } else {
+                []
+            }
+        },
+        .None => [],
+    }
+    let clean = if !decoded_buf.is_empty() {
+        decoded_buf.view_of()
+    } else {
+        strip_utf8_bom(data)
+    }
     let csv_opts = if is_tsv { csv.Options.tsv() } else { csv.Options.rfc4180() }
     let rec = csv.OwnedRecord.new()
     let rows: Vec<Vec<str>> = []
@@ -189,7 +224,6 @@ pub fn extract_csv(data: [u8], is_tsv: bool, opts: autopsy.Options) -> autopsy.P
         }
     }
 
-    let meta = autopsy.Metadata.empty()
     meta.add_extra("rows", std.text.show(rows.len()))
     meta.add_extra("columns", std.text.show(max_cols))
 
@@ -280,7 +314,8 @@ pub fn extract_toml(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
 
 pub fn extract_plain(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
     let warnings: Vec<str> = []
-    let text = bytes_to_str_with_warning(data, mut warnings, "text")
+    let meta = autopsy.Metadata.empty()
+    let text = decode_text_with_charset(data, .None, mut meta)
     let final_text = enforce_output_limit(text, opts.limits.max_output_bytes, mut warnings)
-    single_page_output(autopsy.Metadata.empty(), final_text, [], move warnings)
+    single_page_output(meta, final_text, [], move warnings)
 }

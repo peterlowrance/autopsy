@@ -299,12 +299,28 @@ fn flush_table_row(mut out: std.bytes.Bytes, mut row: Vec<str>, is_header: bool)
 
 pub fn extract_html(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
     let warnings: Vec<str> = []
-    let clean = strip_utf8_bom(data)
-    let src = clean
+    let meta = autopsy.Metadata.empty()
+    let declared_cs = sniff_html_charset(data)
+    let (decoded_html, detected_cs) = decode_to_utf8(data, declared_cs)
+    let decoded_buf: Vec<u8> = match detected_cs {
+        .Some(cs) => {
+            if cs != "utf-8" {
+                meta.add_extra("charset", cs)
+                std.bytes.of_str(decoded_html)
+            } else {
+                []
+            }
+        },
+        .None => [],
+    }
+    let src = if !decoded_buf.is_empty() {
+        decoded_buf.view_of()
+    } else {
+        strip_utf8_bom(data)
+    }
     let n = src.len()
     let max_bytes = opts.limits.max_output_bytes
 
-    let meta = autopsy.Metadata.empty()
     let init_cap = if max_bytes > 0u64 && n / 2u64 > max_bytes { max_bytes } else { n / 2u64 }
     let out = std.bytes.Bytes.with_capacity(init_cap)
     let title_buf = std.bytes.Bytes.new()

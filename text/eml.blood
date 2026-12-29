@@ -198,7 +198,7 @@ fn decode_rfc2047(s: str) -> str {
     bytes_to_str_lossy(out.view_of())
 }
 
-fn parse_content_type(ct_raw: str) -> (str, Option<str>) {
+fn parse_content_type(ct_raw: str) -> (str, Option<str>, Option<str>) {
     let parts = ct_raw.split(";")
     let media = if parts.is_empty() {
         "text/plain"
@@ -206,6 +206,7 @@ fn parse_content_type(ct_raw: str) -> (str, Option<str>) {
         ascii_lower(parts[0].trim())
     }
     let boundary: Option<str> = .None
+    let charset: Option<str> = .None
     for idx in 1..parts.len() {
         let p = parts[idx].trim()
         let pl = ascii_lower(p)
@@ -216,9 +217,16 @@ fn parse_content_type(ct_raw: str) -> (str, Option<str>) {
             } else if !bval.is_empty() {
                 boundary = .Some(bval)
             }
+        } else if pl.starts_with("charset=") {
+            let cval = p[8u64..p.len()].trim()
+            if cval.len() >= 2u64 && cval.byte(0u64) == 34u8 && cval.byte(cval.len() - 1u64) == 34u8 {
+                charset = .Some(cval[1u64..cval.len() - 1u64].clone())
+            } else if !cval.is_empty() {
+                charset = .Some(cval)
+            }
         }
     }
-    (media, boundary)
+    (media, boundary, charset)
 }
 
 fn decode_transfer_body(body: [u8], cte: str) -> Vec<u8> {
@@ -312,7 +320,7 @@ fn collect_eml_part(
     let headers = parse_mime_headers(hdr_raw)
     let ct_raw = find_header(headers.view_of(), "content-type") ?? "text/plain"
     let cte = find_header(headers.view_of(), "content-transfer-encoding") ?? "7bit"
-    let (media, boundary_opt) = parse_content_type(ct_raw)
+    let (media, boundary_opt, charset_opt) = parse_content_type(ct_raw)
 
     if media.starts_with("multipart/") {
         if boundary_opt is .Some(boundary) {
@@ -326,12 +334,14 @@ fn collect_eml_part(
 
     let decoded = decode_transfer_body(body_raw, cte)
     if media == "text/plain" {
-        let s = bytes_to_str_lossy(decoded.view_of()).trim()
+        let (ds, _cs) = decode_to_utf8(decoded.view_of(), charset_opt)
+        let s = ds.trim()
         if !s.is_empty() {
             plain_parts.push(s)
         }
     } else if media == "text/html" || media == "application/xhtml+xml" {
-        let html_out = extract_html(decoded.view_of(), opts)
+        let (ds, _cs) = decode_to_utf8(decoded.view_of(), charset_opt)
+        let html_out = extract_html(std.bytes.of_str(ds).view_of(), opts)
         let s = html_out.content.trim()
         if !s.is_empty() {
             html_parts.push(s)
@@ -401,7 +411,7 @@ pub fn extract_eml(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
 
     let ct_raw = find_header(headers.view_of(), "content-type") ?? "text/plain"
     let cte = find_header(headers.view_of(), "content-transfer-encoding") ?? "7bit"
-    let (media, boundary_opt) = parse_content_type(ct_raw)
+    let (media, boundary_opt, charset_opt) = parse_content_type(ct_raw)
 
     if media.starts_with("multipart/") {
         if boundary_opt is .Some(boundary) {
@@ -413,7 +423,8 @@ pub fn extract_eml(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
     } else {
         let decoded = decode_transfer_body(body_raw, cte)
         if media == "text/html" || media == "application/xhtml+xml" {
-            let html_out = extract_html(decoded.view_of(), opts)
+            let (ds, _cs) = decode_to_utf8(decoded.view_of(), charset_opt)
+            let html_out = extract_html(std.bytes.of_str(ds).view_of(), opts)
             if !html_out.content.trim().is_empty() {
                 html_parts.push(html_out.content.trim())
             }
@@ -421,7 +432,8 @@ pub fn extract_eml(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
             let fmt = image_format_from_mime(media)
             probe_and_push_image(mut images, move decoded, fmt, .Some(1u64), opts, mut warnings)
         } else {
-            let s = bytes_to_str_lossy(decoded.view_of()).trim()
+            let (ds, _cs) = decode_to_utf8(decoded.view_of(), charset_opt)
+            let s = ds.trim()
             if !s.is_empty() {
                 plain_parts.push(s)
             }
