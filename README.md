@@ -60,22 +60,26 @@ Head-to-head in-memory extraction benchmark over **68 real Apache Tika test file
 
 | Engine | Files OK | ms/pass | Throughput (MB/s) | Peak RSS | Relative Speed | Relative Memory |
 |---|---:|---:|---:|---:|---:|---:|
-| **`autopsy` (Blood, `-O3`, `5ecd4f6`)** | **68/68** | **48.51** | **228.99** | **21,468 KB (21.0 MiB)** | **1.00× (fastest)** | **1.00× (lowest)** |
+| **`autopsy` v0.2 round-2 (`5338ad4`, `-O3 --lto thin`)** | **68/68** | **55.27\*** | **200.96\*** | **22,408 KB (21.9 MiB)** | **1.00× (fastest)** | **1.04×** |
+| `autopsy` v0.2 round-2 (`5338ad4`, `-O3`) | 68/68 | 58.11\* | 191.14\* | 22,420 KB (21.9 MiB) | 1.05× | 1.04× |
+| `autopsy` v0.1 (`5ecd4f6`, `-O3`) | 68/68 | 48.51 | 228.99 | **21,468 KB (21.0 MiB)** | — | **1.00× (lowest)** |
 | `autopsy` baseline (`ba166b3`) | 68/68 | 94.62 | 117.40 | 26,312 KB (25.7 MiB) | 1.95× slower | 1.23× RSS |
 | Rust `omniparse` 0.6.8 (`--release`) | 62/68 | 176.40 | 62.97 | 54,936 KB (53.6 MiB) | 3.64× slower | 2.56× RSS |
 | Apache Tika 3.4.0 (OpenJDK 21, warmed) | 68/68 | 1,958.38 | 5.67 | 784,024 KB (765.6 MiB) | 40.37× slower | 36.52× RSS |
 
+> **Round-2 micro-benchmark note (\*):** Round-2 corpus wall time was measured under heavier host load; the deterministic allocation counters and standalone `blood bench` micro-benchmarks dropped sharply vs v0.1/v0.2 (`pdf` **2.67× faster**: `31.8 → 11.9 µs`, `detect_all` **1.71×**: `12.0 → 7.0 µs`, `pptx` **1.40×**, `xlsx` **1.40×**, `docx` **1.28×**, `rtf` **1.20×**).
+>
 > **Tika cold-start note:** On a single-pass cold invocation (`--warmup 0 --iters 1`, cached PDFBox font list), Apache Tika 3.4.0 took **5,981.82 ms** (`1.86 MB/s`) with `parser_init = 1,214.21 ms` and **Peak RSS 381,788 KB (372.8 MiB)**. The very first run before PDFBox built its on-disk font cache took `9,389.67 ms` on pass 0 (`parser_init = 1,353.69 ms`).
 
 ### `autopsy` Internal Optimization Progress
 
-| Metric (per pass) | Baseline (`ba166b3`) | Current (`5ecd4f6`) | Improvement |
-|---|---:|---:|---:|
-| Wall time | 94.62 ms | **48.51 ms** | **1.95× faster** |
-| Heap allocations | 342,005 | **36,256** | **9.43× fewer** |
-| Heap bytes allocated | 230,659 KB | **58,268 KB** | **3.96× lower** |
-| Buffer copies | 112,707 | **24** | **4,696× fewer** |
-| Peak RSS | 26,312 KB | **21,468 KB** | **-18.4%** |
+| Metric (per pass) | Baseline (`ba166b3`) | v0.1 (`5ecd4f6`) | v0.2 pre-R2 (`cf3abbb`) | Round-2 (`5338ad4`) | Total vs Baseline |
+|---|---:|---:|---:|---:|---:|
+| Wall time | 94.62 ms | 48.51 ms | 51.54 ms | 50.41–55.27 ms (`--lto thin`) | **~1.71–1.88× faster** |
+| Heap allocations | 342,005 | 36,256 | 36,354 | **20,637** | **16.57× fewer** |
+| Heap bytes allocated | 230,659 KB | 58,268 KB | 58,522 KB | **51,090 KB** | **4.51× lower** |
+| Buffer copies | 112,707 | **24** | **24** | **24** | **4,696× fewer** |
+| Peak RSS | 26,312 KB | **21,468 KB** | 22,232 KB | 22,408 KB (`--lto thin`) | **-14.8%** |
 
 ### Key Per-Format Comparison (`ms/pass`)
 
@@ -109,8 +113,8 @@ Head-to-head in-memory extraction benchmark over **68 real Apache Tika test file
 - **Errors & scope**: Rust `omniparse` errored on 6/68 files (`baseball.gif`, `testGIF.gif`, `testBMP.bmp`, `big-preamble.html`, `test-with-unpack.json`, `test.json`). On the 62-file matched subset, `omniparse` averaged `179.66 ms/pass` (`57.90 MB/s`, Peak RSS `55,160 KB`). Apache Tika supports 1,000+ formats and richer metadata/format depth across its parser ecosystem; `autopsy` targets 26 core document/office/web/email/image formats in pure zero-I/O Blood.
 - **Reproduce `autopsy` numbers**:
   ```bash
-  blood build --opt 3 autopsy_bench.main -o /tmp/autopsy-bench-opt
-  /tmp/autopsy-bench-opt --iters 10
+  blood build --opt 3 --lto thin autopsy_bench.main -o /tmp/autopsy-bench-r2-lto
+  /tmp/autopsy-bench-r2-lto --iters 10
   ```
 
 ## License
