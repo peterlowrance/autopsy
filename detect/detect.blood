@@ -910,6 +910,18 @@ pub fn detect_format(data: [u8], filename_hint: Option<str>) -> (str, f64, Optio
         || (data.len() >= 2u64 && data[0] == 0xffu8 && data[1] == 0x0au8) {
         return ("image/jxl", 0.98, .Some("jxl"))
     }
+    // JPEG 2000 / JPX container (jP signature box)
+    if starts_with_bytes(data, [0x00u8, 0x00u8, 0x00u8, 0x0cu8, 0x6au8, 0x50u8, 0x20u8, 0x20u8, 0x0du8, 0x0au8, 0x87u8, 0x0au8]) {
+        return sniff_jp2_container(data)
+    }
+    // JPEG 2000 bare codestream (SOC + SIZ)
+    if data.len() >= 4u64 && data[0] == 0xffu8 && data[1] == 0x4fu8 && data[2] == 0xffu8 && data[3] == 0x51u8 {
+        return ("image/jp2", 0.98, .Some("j2k"))
+    }
+    // JBIG2 file header signature
+    if starts_with_bytes(data, [0x97u8, 0x4au8, 0x42u8, 0x32u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]) {
+        return ("image/x-jbig2", 0.99, .Some("jb2"))
+    }
     // Photoshop PSD (8BPS)
     if starts_with_bytes(data, [0x38u8, 0x42u8, 0x50u8, 0x53u8]) && data.len() >= 26u64 {
         return ("image/vnd.adobe.photoshop", 0.99, .Some("psd"))
@@ -1271,6 +1283,18 @@ pub fn detect_format(data: [u8], filename_hint: Option<str>) -> (str, f64, Optio
         if ext == "svg" {
             return ("image/svg+xml", 0.80, .Some("svg"))
         }
+        if ext == "jp2" {
+            return ("image/jp2", 0.80, .Some("jp2"))
+        }
+        if ext == "j2k" {
+            return ("image/jp2", 0.80, .Some("j2k"))
+        }
+        if ext == "jpx" {
+            return ("image/jpx", 0.80, .Some("jpx"))
+        }
+        if ext == "jb2" {
+            return ("image/x-jbig2", 0.80, .Some("jb2"))
+        }
         if ext == "eml" {
             return ("message/rfc822", 0.80, .Some("eml"))
         }
@@ -1607,6 +1631,9 @@ fn format_short_name(mime: str) -> str {
         "image/jxl" => "jxl",
         "image/vnd.adobe.photoshop" => "psd",
         "image/x-icon" => "ico",
+        "image/jp2" => "jp2",
+        "image/jpx" => "jpx",
+        "image/x-jbig2" => "jb2",
         _ => "bin",
     }
 }
@@ -1776,6 +1803,7 @@ pub fn extract_image(data: [u8], mime: str, opts: autopsy.Options) -> autopsy.Pa
     let height_u: Option<u32> = .None
     let colorspace: Option<str> = .None
     let bits: Option<u8> = .None
+    let img_format = format_short_name(mime)
 
     let caps = image.Caps {
         max_pixels: 268435456u64,
@@ -1823,6 +1851,20 @@ pub fn extract_image(data: [u8], mime: str, opts: autopsy.Options) -> autopsy.Pa
         if width_u.is_none() { width_u = iw }
         if height_u.is_none() { height_u = ih }
         if bits.is_none() { bits = ibits }
+    } else if mime == "image/jp2" || mime == "image/jpx" {
+        let (jw, jh, jcs, jbpc, jfmt) = probe_jp2_or_j2k(data, mime, mut meta)
+        if width_u.is_none() { width_u = jw }
+        if height_u.is_none() { height_u = jh }
+        if colorspace.is_none() { colorspace = jcs }
+        if bits.is_none() { bits = jbpc }
+        img_format = jfmt
+    } else if mime == "image/x-jbig2" {
+        let (bw, bh, bcs, bbpc) = probe_jbig2(data, mut meta)
+        if width_u.is_none() { width_u = bw }
+        if height_u.is_none() { height_u = bh }
+        if colorspace.is_none() { colorspace = bcs }
+        if bits.is_none() { bits = bbpc }
+        img_format = "jb2"
     }
 
     let width_f = width_u.map { move w => w.to_f64() }
@@ -1837,7 +1879,7 @@ pub fn extract_image(data: [u8], mime: str, opts: autopsy.Options) -> autopsy.Pa
         images.push(autopsy.ExtractedImage {
             index: 0u64,
             page: .Some(1u64),
-            format: format_short_name(mime),
+            format: img_format,
             width: width_u,
             height: height_u,
             colorspace: colorspace,

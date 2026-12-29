@@ -423,3 +423,170 @@ test "parse xmp and iptc metadata" {
     assert meta2.author == .Some("Bob")
     assert meta2.get_extra("keywords") == .Some("nature")
 }
+
+test "detect and extract jp2 jpx j2k and jbig2" {
+    let opts = autopsy.Options.default()
+
+    // 1. JP2 container with jP signature + ftyp('jp2 ') + jp2h(ihdr 320x240 3comp 8bpc, colr sRGB=16)
+    let jp2 = std.bytes.Bytes.new()
+    // jP signature box (12 bytes)
+    jp2.push_bytes([0u8, 0u8, 0u8, 12u8, 0x6au8, 0x50u8, 0x20u8, 0x20u8, 0x0du8, 0x0au8, 0x87u8, 0x0au8])
+    // ftyp box (20 bytes): len=20, 'ftyp', 'jp2 ', minv=0, 'jp2 '
+    jp2.push_bytes([0u8, 0u8, 0u8, 20u8])
+    jp2.push_str("ftypjp2 ")
+    jp2.push_bytes([0u8, 0u8, 0u8, 0u8])
+    jp2.push_str("jp2 ")
+    // jp2h superbox: ihdr (22 bytes) + colr (15 bytes) = 37 + 8 = 45 bytes
+    jp2.push_bytes([0u8, 0u8, 0u8, 45u8])
+    jp2.push_str("jp2h")
+    // ihdr box (22 bytes): h=240, w=320, nc=3, bpc=7 (8-bit), c=7, unkc=0, ipr=0
+    jp2.push_bytes([0u8, 0u8, 0u8, 22u8])
+    jp2.push_str("ihdr")
+    jp2.push_u32_be(240u32)
+    jp2.push_u32_be(320u32)
+    jp2.push_u16_be(3u16)
+    jp2.push_bytes([7u8, 7u8, 0u8, 0u8])
+    // colr box (15 bytes): meth=1, prec=0, approx=0, enum_cs=16 (sRGB)
+    jp2.push_bytes([0u8, 0u8, 0u8, 15u8])
+    jp2.push_str("colr")
+    jp2.push_bytes([1u8, 0u8, 0u8])
+    jp2.push_u32_be(16u32)
+
+    let (m, conf, ext) = detect_format(jp2.view_of(), .None)
+    assert m == "image/jp2"
+    assert conf > 0.9
+    assert ext == .Some("jp2")
+    let out = extract_image(jp2.view_of(), m, opts)?
+    assert out.pages.len() == 1u64
+    assert out.pages[0].needs_ocr
+    assert out.pages[0].width == .Some(320.0)
+    assert out.pages[0].height == .Some(240.0)
+    assert out.images.len() == 1u64
+    assert out.images[0].format == "jp2"
+    assert out.images[0].width == .Some(320u32)
+    assert out.images[0].height == .Some(240u32)
+    assert out.images[0].colorspace == .Some("sRGB")
+    assert out.images[0].bits_per_component == .Some(8u8)
+    assert out.images[0].data.len() == jp2.len()
+
+    // 2. JPX container with ftyp('jpx ')
+    let jpx = std.bytes.Bytes.new()
+    jpx.push_bytes([0u8, 0u8, 0u8, 12u8, 0x6au8, 0x50u8, 0x20u8, 0x20u8, 0x0du8, 0x0au8, 0x87u8, 0x0au8])
+    jpx.push_bytes([0u8, 0u8, 0u8, 20u8])
+    jpx.push_str("ftypjpx ")
+    jpx.push_bytes([0u8, 0u8, 0u8, 0u8])
+    jpx.push_str("jpx ")
+    let (jm, _, jext) = detect_format(jpx.view_of(), .None)
+    assert jm == "image/jpx"
+    assert jext == .Some("jpx")
+    let jout = extract_image(jpx.view_of(), jm, opts)?
+    assert jout.images.len() == 1u64
+    assert jout.images[0].format == "jpx"
+
+    // 3. J2K bare codestream: Xsiz=110, Ysiz=60, XOsiz=10, YOsiz=20 => 100x40, Csiz=3, Ssiz=7 (8-bit unsigned)
+    let j2k = std.bytes.Bytes.new()
+    j2k.push_bytes([0xffu8, 0x4fu8, 0xffu8, 0x51u8]) // SOC + SIZ
+    j2k.push_u16_be(47u16) // Lsiz
+    j2k.push_u16_be(0u16) // Rsiz
+    j2k.push_u32_be(110u32) // Xsiz
+    j2k.push_u32_be(60u32) // Ysiz
+    j2k.push_u32_be(10u32) // XOsiz
+    j2k.push_u32_be(20u32) // YOsiz
+    j2k.push_u32_be(110u32) // XTsiz
+    j2k.push_u32_be(60u32) // YTsiz
+    j2k.push_u32_be(0u32) // XTOsiz
+    j2k.push_u32_be(0u32) // YTOsiz
+    j2k.push_u16_be(3u16) // Csiz
+    j2k.push_bytes([7u8, 1u8, 1u8, 7u8, 1u8, 1u8, 7u8, 1u8, 1u8])
+    let (km, _, kext) = detect_format(j2k.view_of(), .None)
+    assert km == "image/jp2"
+    assert kext == .Some("j2k")
+    let kout = extract_image(j2k.view_of(), km, opts)?
+    assert kout.images.len() == 1u64
+    assert kout.images[0].format == "j2k"
+    assert kout.images[0].width == .Some(100u32)
+    assert kout.images[0].height == .Some(40u32)
+    assert kout.images[0].colorspace == .Some("rgb")
+    assert kout.images[0].bits_per_component == .Some(8u8)
+
+    // 4. JBIG2 file header + PageInformation segment (type 48 = 0x30): 640x480
+    let jb2 = std.bytes.Bytes.new()
+    jb2.push_bytes([0x97u8, 0x4au8, 0x42u8, 0x32u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8])
+    jb2.push_byte(0x01u8) // sequential, page count known
+    jb2.push_u32_be(1u32) // 1 page
+    // Segment header: seg_num=0, flags=48 (PageInformation, 1-byte page assoc), ref_count=0, pa=1, data_len=19
+    jb2.push_u32_be(0u32)
+    jb2.push_bytes([48u8, 0u8, 1u8])
+    jb2.push_u32_be(19u32)
+    jb2.push_u32_be(640u32) // width
+    jb2.push_u32_be(480u32) // height
+    jb2.push_u32_be(11811u32) // x_res (300 dpi)
+    jb2.push_u32_be(11811u32) // y_res (300 dpi)
+    jb2.push_bytes([0u8, 0u8, 0u8])
+    let (bm, _, bext) = detect_format(jb2.view_of(), .None)
+    assert bm == "image/x-jbig2"
+    assert bext == .Some("jb2")
+    let bout = extract_image(jb2.view_of(), bm, opts)?
+    assert bout.images.len() == 1u64
+    assert bout.images[0].format == "jb2"
+    assert bout.images[0].width == .Some(640u32)
+    assert bout.images[0].height == .Some(480u32)
+    assert bout.images[0].colorspace == .Some("gray")
+    assert bout.images[0].bits_per_component == .Some(1u8)
+    assert bout.metadata.page_count == .Some(1u64)
+
+    // 5. Truncated / malformed inputs must never panic
+    let trunc_jp2 = [0u8, 0u8, 0u8, 12u8, 0x6au8, 0x50u8, 0x20u8, 0x20u8, 0x0du8, 0x0au8, 0x87u8, 0x0au8]
+    let _ = extract_image(trunc_jp2, "image/jp2", opts)?
+    let trunc_j2k = [0xffu8, 0x4fu8, 0xffu8, 0x51u8, 0u8, 10u8]
+    let _ = extract_image(trunc_j2k, "image/jp2", opts)?
+    let trunc_jb2 = [0x97u8, 0x4au8, 0x42u8, 0x32u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8, 0x01u8]
+    let _ = extract_image(trunc_jb2, "image/x-jbig2", opts)?
+
+    // 6. Extension fallback
+    let (em, _, _) = detect_format([1u8, 2u8, 3u8], .Some("scan.jb2"))
+    assert em == "image/x-jbig2"
+    let (em2, _, _) = detect_format([1u8, 2u8, 3u8], .Some("photo.jpx"))
+    assert em2 == "image/jpx"
+    let (em3, _, _) = detect_format([1u8, 2u8, 3u8], .Some("photo.j2k"))
+    assert em3 == "image/jp2"
+    let (em4, _, _) = detect_format([1u8, 2u8, 3u8], .Some("photo.jp2"))
+    assert em4 == "image/jp2"
+}
+
+test "corpus jp2 j2k and jb2 fixtures" {
+    let paths: Vec<str> = [
+        "/home/antigravity/xberg/crates/xberg-native-pdf/tests/fixtures/jpx/gh1850_grey_alpha.jp2",
+        "/home/antigravity/xberg/crates/xberg-native-pdf/tests/fixtures/jpx/gh1850_rgba.jp2",
+        "/home/antigravity/xberg/crates/xberg-native-pdf/tests/fixtures/jpx/gh1885_hival15_lossy.jp2",
+        "/home/antigravity/xberg/crates/xberg-native-pdf/tests/fixtures/jpx/gh1885_indices_16bit.jp2",
+        "/home/antigravity/xberg/crates/xberg-native-pdf/tests/fixtures/jpx/gh1885_indices_grey.jp2",
+        "/home/antigravity/xberg/crates/xberg-native-pdf/tests/fixtures/jpx/gh1885_palette_alpha.jp2",
+        "/home/antigravity/xberg/crates/xberg-native-pdf/tests/fixtures/jpx/gh1885_palette_cmyk.jp2",
+        "/home/antigravity/xberg/crates/xberg-native-pdf/tests/fixtures/jpx/gh1885_palette_partial_alpha.jp2",
+        "/home/antigravity/xberg/crates/xberg-native-pdf/tests/fixtures/jpx/gh1902_rgba_premultiplied.jp2",
+        "/home/antigravity/xberg/crates/xberg-native-pdf/tests/fixtures/jpx/sample_gray.jp2",
+        "/home/antigravity/xberg/crates/xberg-native-pdf/tests/fixtures/jpx/gh1850_rgba.j2k",
+        "/home/antigravity/xberg/crates/xberg-native-pdf/tests/fixtures/jpx/gh1855_cmyk_quadrants.j2k",
+        "/home/antigravity/xberg/crates/xberg-native-pdf/tests/fixtures/jpx/gh1902_subsampled_grey_alpha.j2k",
+        "/home/antigravity/xberg/crates/xberg-native-pdf/tests/fixtures/jpx/gh3975_one_ink.j2k",
+        "/home/antigravity/xberg/crates/xberg-native-pdf/tests/fixtures/jpx/gh3975_three_inks.j2k",
+        "/home/antigravity/corpora/pdfminer-six/samples/contrib/XIPLAYER0.jb2",
+    ]
+    let opts = autopsy.Options.default()
+    provide { std.sys.Host } {
+        for p in paths.view_of() {
+            let bytes = std.sys.Fs.read(p)?
+            let (mime, conf, _) = detect_format(bytes.view_of(), .Some(p.clone()))
+            assert mime == "image/jp2" || mime == "image/jpx" || mime == "image/x-jbig2"
+            assert conf > 0.9
+            let out = extract_image(bytes.view_of(), mime, opts)?
+            assert out.pages.len() == 1u64
+            assert out.pages[0].needs_ocr
+            assert out.images.len() == 1u64
+            assert out.images[0].data.len() == bytes.len()
+            assert out.images[0].width.is_some()
+            assert out.images[0].height.is_some()
+        }
+    }
+}
