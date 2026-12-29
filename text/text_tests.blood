@@ -160,11 +160,11 @@ test "json yaml toml and plain fallback" {
     assert t.content.contains("title")
     assert t.warnings.is_empty()
 
-    // Invalid UTF-8 triggers lossy Latin-1 fallback warning
+    // Non-UTF-8 bytes auto-detect as windows-1252 and record metadata charset
     let bad_utf8: Vec<u8> = [72u8, 105u8, 32u8, 255u8, 33u8]
     let p = extract(bad_utf8.view_of(), "text/plain", autopsy.Options.default())?
     assert p.content.starts_with("Hi ")
-    assert !p.warnings.is_empty()
+    assert p.metadata.get_extra("charset") == .Some("windows-1252")
 }
 
 @overflow(wrap)
@@ -182,6 +182,8 @@ test "property fuzz html eml rtf never panic" (seed: u64, mut random: std.Tape) 
         buf.push(((st >> 33u64) & 255u64).to_u8())
     }
     let opts = autopsy.Options.default()
+    let (decoded, _cs) = decode_to_utf8(buf.view_of(), .None)
+    assert decoded.len() >= 0u64
     let h = extract(buf.view_of(), "text/html", opts)?
     let e = extract(buf.view_of(), "message/rfc822", opts)?
     let r = extract(buf.view_of(), "application/rtf", opts)?
@@ -283,4 +285,127 @@ test "rtf objdata extracts embedded image and class name" {
     assert out.images.len() == 1u64
     assert out.images[0].format == "png"
     assert out.metadata.get_extra("ole_object_class") == .Some("Paint")
+}
+
+test "charset utf8 fast path and utf16 bom and bomless" {
+    let utf8_s = "Hello, world! 日本語"
+    let (u8_out, u8_cs) = decode_to_utf8(std.bytes.of_str(utf8_s).view_of(), .None)
+    assert u8_out == utf8_s
+    assert u8_cs.is_none()
+
+    let utf16le_bom: Vec<u8> = [255u8, 254u8, 72u8, 0u8, 101u8, 0u8, 108u8, 0u8, 108u8, 0u8, 111u8, 0u8, 32u8, 0u8, 229u8, 101u8, 44u8, 103u8, 158u8, 138u8]
+    let (le_out, le_cs) = decode_to_utf8(utf16le_bom.view_of(), .None)
+    assert le_out == "Hello 日本語"
+    assert le_cs == .Some("utf-16le")
+
+    let utf16be_bom: Vec<u8> = [254u8, 255u8, 0u8, 72u8, 0u8, 101u8, 0u8, 108u8, 0u8, 108u8, 0u8, 111u8, 0u8, 32u8, 101u8, 229u8, 103u8, 44u8, 138u8, 158u8]
+    let (be_out, be_cs) = decode_to_utf8(utf16be_bom.view_of(), .None)
+    assert be_out == "Hello 日本語"
+    assert be_cs == .Some("utf-16be")
+
+    let utf16le_nobom: Vec<u8> = [72u8, 0u8, 101u8, 0u8, 108u8, 0u8, 108u8, 0u8, 111u8, 0u8, 32u8, 0u8, 87u8, 0u8, 111u8, 0u8, 114u8, 0u8, 108u8, 0u8, 100u8, 0u8, 33u8, 0u8]
+    let (lenb_out, lenb_cs) = decode_to_utf8(utf16le_nobom.view_of(), .None)
+    assert lenb_out == "Hello World!"
+    assert lenb_cs == .Some("utf-16le")
+
+    let utf16be_nobom: Vec<u8> = [0u8, 72u8, 0u8, 101u8, 0u8, 108u8, 0u8, 108u8, 0u8, 111u8, 0u8, 32u8, 0u8, 87u8, 0u8, 111u8, 0u8, 114u8, 0u8, 108u8, 0u8, 100u8, 0u8, 33u8]
+    let (benb_out, benb_cs) = decode_to_utf8(utf16be_nobom.view_of(), .None)
+    assert benb_out == "Hello World!"
+    assert benb_cs == .Some("utf-16be")
+}
+
+test "charset cjk auto detection and decoding" {
+    let sjis: Vec<u8> = [130u8, 177u8, 130u8, 241u8, 130u8, 201u8, 130u8, 191u8, 130u8, 205u8, 144u8, 162u8, 138u8, 69u8]
+    let (sj_out, sj_cs) = decode_to_utf8(sjis.view_of(), .None)
+    assert sj_cs == .Some("shift_jis")
+    assert sj_out == "こんにちは世界"
+
+    let eucjp: Vec<u8> = [164u8, 179u8, 164u8, 243u8, 164u8, 203u8, 164u8, 193u8, 164u8, 207u8, 192u8, 164u8, 179u8, 166u8]
+    let (ej_out, ej_cs) = decode_to_utf8(eucjp.view_of(), .None)
+    assert ej_cs == .Some("euc-jp")
+    assert ej_out == "こんにちは世界"
+
+    let gbk: Vec<u8> = [196u8, 227u8, 186u8, 195u8, 202u8, 192u8, 189u8, 231u8, 214u8, 208u8, 206u8, 196u8, 178u8, 226u8, 202u8, 212u8]
+    let (gb_out, gb_cs) = decode_to_utf8(gbk.view_of(), .None)
+    assert gb_cs == .Some("gbk")
+    assert gb_out == "你好世界中文测试"
+
+    let big5: Vec<u8> = [193u8, 99u8, 197u8, 233u8, 164u8, 164u8, 164u8, 229u8, 180u8, 250u8, 184u8, 213u8, 173u8, 187u8, 180u8, 228u8]
+    let (b5_out, b5_cs) = decode_to_utf8(big5.view_of(), .None)
+    assert b5_cs == .Some("big5")
+    assert b5_out == "繁體中文測試香港"
+
+    let euckr: Vec<u8> = [190u8, 200u8, 179u8, 231u8, 199u8, 207u8, 188u8, 188u8, 191u8, 228u8, 188u8, 188u8, 176u8, 232u8]
+    let (kr_out, kr_cs) = decode_to_utf8(euckr.view_of(), .None)
+    assert kr_cs == .Some("euc-kr")
+    assert kr_out == "안녕하세요세계"
+}
+
+test "charset cyrillic and european detection and decoding" {
+    let win1251: Vec<u8> = [207u8, 240u8, 232u8, 226u8, 229u8, 242u8, 32u8, 236u8, 232u8, 240u8, 32u8, 253u8, 242u8, 238u8, 32u8, 240u8, 243u8, 241u8, 241u8, 234u8, 232u8, 233u8, 32u8, 242u8, 229u8, 234u8, 241u8, 242u8]
+    let (w_out, w_cs) = decode_to_utf8(win1251.view_of(), .None)
+    assert w_cs == .Some("windows-1251")
+    assert w_out == "Привет мир это русский текст"
+
+    let koi8r: Vec<u8> = [240u8, 210u8, 201u8, 215u8, 197u8, 212u8, 32u8, 205u8, 201u8, 210u8, 32u8, 220u8, 212u8, 207u8, 32u8, 210u8, 213u8, 211u8, 211u8, 203u8, 201u8, 202u8, 32u8, 212u8, 197u8, 203u8, 211u8, 212u8]
+    let (k_out, k_cs) = decode_to_utf8(koi8r.view_of(), .None)
+    assert k_cs == .Some("koi8-r")
+    assert k_out == "Привет мир это русский текст"
+
+    let win1252: Vec<u8> = [67u8, 97u8, 102u8, 233u8, 32u8, 151u8, 32u8, 128u8, 49u8, 48u8, 48u8, 32u8, 147u8, 113u8, 117u8, 111u8, 116u8, 101u8, 100u8, 148u8]
+    let (w52_out, w52_cs) = decode_to_utf8(win1252.view_of(), .None)
+    assert w52_cs == .Some("windows-1252")
+    assert w52_out == "Café — €100 “quoted”"
+
+    let iso15: Vec<u8> = [80u8, 114u8, 105u8, 120u8, 58u8, 32u8, 49u8, 48u8, 48u8, 164u8, 32u8, 45u8, 32u8, 114u8, 233u8, 115u8, 117u8, 109u8, 233u8]
+    let (i15_out, i15_cs) = decode_to_utf8(iso15.view_of(), .Some("iso-8859-15"))
+    assert i15_cs == .Some("iso-8859-15")
+    assert i15_out == "Prix: 100€ - résumé"
+}
+
+test "charset html eml xml declared encodings" {
+    let opts = autopsy.Options.default()
+
+    let html_sjis: Vec<u8> = [60u8, 104u8, 116u8, 109u8, 108u8, 62u8, 60u8, 104u8, 101u8, 97u8, 100u8, 62u8, 60u8, 109u8, 101u8, 116u8, 97u8, 32u8, 99u8, 104u8, 97u8, 114u8, 115u8, 101u8, 116u8, 61u8, 34u8, 115u8, 104u8, 105u8, 102u8, 116u8, 95u8, 106u8, 105u8, 115u8, 34u8, 62u8, 60u8, 47u8, 104u8, 101u8, 97u8, 100u8, 62u8, 60u8, 98u8, 111u8, 100u8, 121u8, 62u8, 60u8, 112u8, 62u8, 130u8, 177u8, 130u8, 241u8, 130u8, 201u8, 130u8, 191u8, 130u8, 205u8, 144u8, 162u8, 138u8, 69u8, 60u8, 47u8, 112u8, 62u8, 60u8, 47u8, 98u8, 111u8, 100u8, 121u8, 62u8, 60u8, 47u8, 104u8, 116u8, 109u8, 108u8, 62u8]
+    let hs = extract(html_sjis.view_of(), "text/html", opts)?
+    assert hs.metadata.get_extra("charset") == .Some("shift_jis")
+    assert hs.content.contains("こんにちは世界")
+
+    let html_w1251: Vec<u8> = [60u8, 104u8, 116u8, 109u8, 108u8, 62u8, 60u8, 104u8, 101u8, 97u8, 100u8, 62u8, 60u8, 109u8, 101u8, 116u8, 97u8, 32u8, 104u8, 116u8, 116u8, 112u8, 45u8, 101u8, 113u8, 117u8, 105u8, 118u8, 61u8, 34u8, 67u8, 111u8, 110u8, 116u8, 101u8, 110u8, 116u8, 45u8, 84u8, 121u8, 112u8, 101u8, 34u8, 32u8, 99u8, 111u8, 110u8, 116u8, 101u8, 110u8, 116u8, 61u8, 34u8, 116u8, 101u8, 120u8, 116u8, 47u8, 104u8, 116u8, 109u8, 108u8, 59u8, 32u8, 99u8, 104u8, 97u8, 114u8, 115u8, 101u8, 116u8, 61u8, 119u8, 105u8, 110u8, 100u8, 111u8, 119u8, 115u8, 45u8, 49u8, 50u8, 53u8, 49u8, 34u8, 62u8, 60u8, 47u8, 104u8, 101u8, 97u8, 100u8, 62u8, 60u8, 98u8, 111u8, 100u8, 121u8, 62u8, 60u8, 104u8, 49u8, 62u8, 207u8, 240u8, 232u8, 226u8, 229u8, 242u8, 32u8, 236u8, 232u8, 240u8, 60u8, 47u8, 104u8, 49u8, 62u8, 60u8, 47u8, 98u8, 111u8, 100u8, 121u8, 62u8, 60u8, 47u8, 104u8, 116u8, 109u8, 108u8, 62u8]
+    let hw = extract(html_w1251.view_of(), "text/html", opts)?
+    assert hw.metadata.get_extra("charset") == .Some("windows-1251")
+    assert hw.content.contains("Привет мир")
+
+    let eml_gbk: Vec<u8> = [83u8, 117u8, 98u8, 106u8, 101u8, 99u8, 116u8, 58u8, 32u8, 84u8, 101u8, 115u8, 116u8, 13u8, 10u8, 67u8, 111u8, 110u8, 116u8, 101u8, 110u8, 116u8, 45u8, 84u8, 121u8, 112u8, 101u8, 58u8, 32u8, 116u8, 101u8, 120u8, 116u8, 47u8, 112u8, 108u8, 97u8, 105u8, 110u8, 59u8, 32u8, 99u8, 104u8, 97u8, 114u8, 115u8, 101u8, 116u8, 61u8, 34u8, 103u8, 98u8, 107u8, 34u8, 13u8, 10u8, 13u8, 10u8, 196u8, 227u8, 186u8, 195u8, 202u8, 192u8, 189u8, 231u8]
+    let eg = extract(eml_gbk.view_of(), "message/rfc822", opts)?
+    assert eg.content.contains("你好世界")
+
+    let eml_w1251: Vec<u8> = [83u8, 117u8, 98u8, 106u8, 101u8, 99u8, 116u8, 58u8, 32u8, 84u8, 101u8, 115u8, 116u8, 13u8, 10u8, 67u8, 111u8, 110u8, 116u8, 101u8, 110u8, 116u8, 45u8, 84u8, 121u8, 112u8, 101u8, 58u8, 32u8, 116u8, 101u8, 120u8, 116u8, 47u8, 112u8, 108u8, 97u8, 105u8, 110u8, 59u8, 32u8, 99u8, 104u8, 97u8, 114u8, 115u8, 101u8, 116u8, 61u8, 119u8, 105u8, 110u8, 100u8, 111u8, 119u8, 115u8, 45u8, 49u8, 50u8, 53u8, 49u8, 13u8, 10u8, 13u8, 10u8, 207u8, 240u8, 232u8, 226u8, 229u8, 242u8, 32u8, 236u8, 232u8, 240u8]
+    let ew = extract(eml_w1251.view_of(), "message/rfc822", opts)?
+    assert ew.content.contains("Привет мир")
+
+    let xml_latin1: Vec<u8> = [60u8, 63u8, 120u8, 109u8, 108u8, 32u8, 118u8, 101u8, 114u8, 115u8, 105u8, 111u8, 110u8, 61u8, 34u8, 49u8, 46u8, 48u8, 34u8, 32u8, 101u8, 110u8, 99u8, 111u8, 100u8, 105u8, 110u8, 103u8, 61u8, 34u8, 105u8, 115u8, 111u8, 45u8, 56u8, 56u8, 53u8, 57u8, 45u8, 49u8, 34u8, 63u8, 62u8, 60u8, 114u8, 111u8, 111u8, 116u8, 62u8, 60u8, 105u8, 116u8, 101u8, 109u8, 62u8, 67u8, 97u8, 102u8, 233u8, 60u8, 47u8, 105u8, 116u8, 101u8, 109u8, 62u8, 60u8, 47u8, 114u8, 111u8, 111u8, 116u8, 62u8]
+    let xl = extract(xml_latin1.view_of(), "application/xml", opts)?
+    assert xl.metadata.get_extra("charset") == .Some("iso-8859-1")
+    assert xl.content.contains("Café")
+}
+
+test "charset markitdown test_mskanji csv real fixture" {
+    let checked: u64 = 0u64
+    provide { std.sys.Host } {
+        let p = "/home/antigravity/corpora/markitdown/packages/markitdown/tests/test_files/test_mskanji.csv"
+        if read_tika_or_skip(p) is .Some(bytes) {
+            let out = extract(bytes.view_of(), "text/csv", autopsy.Options.default())?
+            assert out.metadata.get_extra("charset") == .Some("shift_jis")
+            assert out.content.contains("名前")
+            assert out.content.contains("年齢")
+            assert out.content.contains("住所")
+            assert out.content.contains("佐藤太郎")
+            assert out.content.contains("東京")
+            assert out.content.contains("髙橋淳")
+            assert out.content.contains("名古屋")
+            checked += 1u64
+        }
+    }
+    assert checked == 1u64
 }
