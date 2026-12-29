@@ -1,6 +1,10 @@
 namespace autopsy.ole2
 
 pub fn extract_doc(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails { autopsy.Error } {
+    extract_doc_depth(cfb, opts, 0u64)?
+}
+
+pub fn extract_doc_depth(cfb: Cfb, opts: autopsy.Options, embed_depth: u64) -> autopsy.ParseOutput fails { autopsy.Error } {
     let warnings: Vec<str> = []
     let meta = read_ole_metadata(cfb, opts.limits.max_output_bytes)
     let word_opt = cfb_read_root_stream(cfb, "WordDocument", opts.limits.max_input_bytes)
@@ -52,6 +56,37 @@ pub fn extract_doc(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails
         }
         std.text.join(parts, "\n\n---\n\n")
     }
+
+    // Extract embedded documents under ObjectPool (bounded recursion depth <= 2).
+    if embed_depth < OLE_MAX_EMBED_DEPTH {
+        if cfb_find_child(cfb, 0i64, "ObjectPool") is .Some(pool_entry) {
+            let children = cfb_children(cfb, pool_entry.id.to_i64())
+            let max_out = if opts.limits.max_output_bytes > 0u64 {
+                opts.limits.max_output_bytes
+            } else {
+                16u64 * 1024u64 * 1024u64
+            }
+            for child in children.view_of() {
+                if content.len() >= max_out {
+                    break
+                }
+                if child.obj_type != 1u8 {
+                    continue
+                }
+                let rem = max_out - content.len()
+                let emb_text = extract_embedded_doc_storage(cfb, child.id.to_i64(), opts, rem)
+                if !emb_text.is_empty() {
+                    if !content.is_empty() {
+                        content.push("\n\n")
+                    }
+                    content.push(child.name)
+                    content.push("\n")
+                    content.push(emb_text)
+                }
+            }
+        }
+    }
+
     if meta.page_count is .None && !pages.is_empty() {
         meta.page_count = .Some(pages.len())
     }
@@ -73,6 +108,44 @@ pub fn extract_doc(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails
         images: images,
         warnings: warnings,
     }
+}
+
+priv fn extract_embedded_doc_storage(
+    cfb: Cfb,
+    parent_id: i64,
+    opts: autopsy.Options,
+    max_out: u64,
+) -> str {
+    let .Some(word_vec) = cfb_read_child_stream(cfb, parent_id, "WordDocument", opts.limits.max_input_bytes) else {
+        return ""
+    }
+    let word = word_vec.view_of()
+    if word.len() < 32u64 {
+        return ""
+    }
+    let flags = read_u16_le(word, 10u64) ?? 0u16
+    if (flags & 0x0100u16) != 0u16 {
+        return ""
+    }
+    let n_fib = read_u16_le(word, 2u64) ?? 0u16
+    let table_name = if (flags & 0x0200u16) != 0u16 { "1Table" } else { "0Table" }
+    if n_fib >= 0x00C1u16 {
+        if parse_fib_clx(word) is .Some((fc_clx, lcb_clx, ccp_text)) {
+            if cfb_read_child_stream(cfb, parent_id, table_name, opts.limits.max_input_bytes) is .Some(tbl_vec) {
+                let tbl = tbl_vec.view_of()
+                if fc_clx <= tbl.len() && lcb_clx <= tbl.len() - fc_clx {
+                    let clx = tbl[fc_clx..fc_clx + lcb_clx]
+                    if decode_doc_pieces(word, clx, ccp_text, max_out) is .Some(t) {
+                        let cl = clean_word_text(t).trim()
+                        if !cl.is_empty() {
+                            return cl
+                        }
+                    }
+                }
+            }
+        }
+    }
+    clean_word_text(extract_doc_fallback(word, max_out)).trim()
 }
 
 priv fn parse_fib_clx(word: [u8]) -> Option<(u64, u64, u64)> {
@@ -221,6 +294,7 @@ pub fn clean_word_text(raw: str) -> str {
     let out = std.bytes.Bytes.new()
     let field_depth: u64 = 0u64
     let field_in_result: Vec<bool> = []
+    let instr_buf = std.bytes.Bytes.new()
     let prev_cell = false
 
     for i in 0..raw.len() {
@@ -228,18 +302,32 @@ pub fn clean_word_text(raw: str) -> str {
         if b == 0x13u8 { // Field begin
             field_depth += 1u64
             field_in_result.push(false)
+            if field_depth == 1u64 {
+                instr_buf.clear()
+            }
             continue
         }
         if b == 0x14u8 { // Field separator (result follows)
             if !field_in_result.is_empty() {
                 field_in_result[field_in_result.len() - 1u64] = true
             }
+            if field_depth == 1u64 {
+                instr_buf.clear()
+            }
             continue
         }
         if b == 0x15u8 { // Field end
             if field_depth > 0u64 {
+                let had_result = field_in_result.pop() ?? true
                 field_depth -= 1u64
-                let _ = field_in_result.pop() ?? false
+                if !had_result && field_depth == 0u64 && !instr_buf.is_empty() {
+                    let ins = (try instr_buf.to_str()).unwrap_or("")
+                    let tr = ins.trim()
+                    if tr.starts_with("EQ ") || tr.starts_with("eq ") || tr.starts_with("EMBED") {
+                        out.push_str(tr)
+                    }
+                    instr_buf.clear()
+                }
             }
             continue
         }
@@ -253,6 +341,9 @@ pub fn clean_word_text(raw: str) -> str {
                 true
             }
             if !show {
+                if field_depth == 1u64 && instr_buf.len() < 4096u64 {
+                    instr_buf.push_byte(b)
+                }
                 continue
             }
         }

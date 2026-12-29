@@ -1728,20 +1728,38 @@ fn extract_svg(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fails {
         }
     }
 
-    if !title_buf.is_empty() {
-        let t = ((try title_buf.to_str()).unwrap_or("")).trim()
-        if !t.is_empty() {
-            meta.title = .Some(t)
-        }
+    let title_str = if !title_buf.is_empty() {
+        ((try title_buf.to_str()).unwrap_or("")).trim()
+    } else {
+        ""
     }
-    if !desc_buf.is_empty() {
-        let d = ((try desc_buf.to_str()).unwrap_or("")).trim()
-        if !d.is_empty() {
-            meta.subject = .Some(d)
-        }
+    if !title_str.is_empty() {
+        meta.title = .Some(title_str.clone())
+    }
+    let desc_str = if !desc_buf.is_empty() {
+        ((try desc_buf.to_str()).unwrap_or("")).trim()
+    } else {
+        ""
+    }
+    if !desc_str.is_empty() {
+        meta.subject = .Some(desc_str.clone())
     }
 
-    let content = ((try text_buf.to_str()).unwrap_or("")).trim()
+    let content_buf = std.bytes.Bytes.new()
+    if !title_str.is_empty() {
+        content_buf.push_str(title_str)
+    }
+    if !desc_str.is_empty() {
+        if !content_buf.is_empty() { content_buf.push_byte(10u8) }
+        content_buf.push_str(desc_str)
+    }
+    let text_str = ((try text_buf.to_str()).unwrap_or("")).trim()
+    if !text_str.is_empty() {
+        if !content_buf.is_empty() { content_buf.push_byte(10u8) }
+        content_buf.push_str(text_str)
+    }
+
+    let content = ((try content_buf.to_str()).unwrap_or("")).trim()
     if content.len() > opts.limits.max_output_bytes {
         fail autopsy.Error.LimitExceeded
     }

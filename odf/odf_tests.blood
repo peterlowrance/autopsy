@@ -293,3 +293,30 @@ test "real Tika EPUB corpus files" {
         assert o2.pages.len() >= 1u64
     }
 }
+
+test "recall fixes: ODT nested annotation and ODF styles.xml headers/footers" {
+    let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-miscoffice-module/src/test/resources/test-documents"
+    let opts = autopsy.Options.default()
+    provide { std.sys.Host } {
+        let odt_d = std.sys.Fs.read("$base/testODTStyles3.odt")?
+        let odt_o = extract(odt_d.view_of(), "application/vnd.oasis.opendocument.text", opts)?
+        assert odt_o.content.contains("WOUTERS")
+        assert odt_o.content.contains("advocaat")
+        assert odt_o.content.contains("Hofstraat 16")
+
+        let odp_d = std.sys.Fs.read("$base/testMasterFooter.odp")?
+        let odp_o = extract(odp_d.view_of(), "application/vnd.oasis.opendocument.presentation", opts)?
+        assert odp_o.content.contains("Master footer is here")
+
+        let ods_d = std.sys.Fs.read("$base/testFooter.ods")?
+        let ods_o = extract(ods_d.view_of(), "application/vnd.oasis.opendocument.spreadsheet", opts)?
+        assert ods_o.content.contains("Here is a footer in the center area")
+        assert ods_o.content.contains("10/26/2011")
+        assert ods_o.content.contains("Page")
+
+        let macro_d = std.sys.Fs.read("$base/testODSMacro.ods")?
+        let macro_o = extract(macro_d.view_of(), "application/vnd.oasis.opendocument.spreadsheet", opts)?
+        assert macro_o.content.contains("00/00/0000")
+        assert macro_o.content.contains("Page")
+    }
+}

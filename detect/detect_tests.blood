@@ -590,3 +590,23 @@ test "corpus jp2 j2k and jb2 fixtures" {
         }
     }
 }
+
+test "recall fixes: SVG desc text in content and Page.content" {
+    let base = "/home/antigravity/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-pkg-module/src/test/resources/test-documents"
+    let opts = autopsy.Options.default()
+    provide { std.sys.Host } {
+        let d1 = std.sys.Fs.read("$base/testSVG.svg")?
+        let o1 = extract_image(d1.view_of(), "image/svg+xml", opts)?
+        assert o1.content.contains("Test SVG image")
+        assert o1.pages.len() == 1u64
+        assert o1.pages[0].content.contains("Test SVG image")
+        assert !o1.pages[0].needs_ocr
+
+        let d2 = std.sys.Fs.read("$base/testSVG_no_xml_header.svg")?
+        let o2 = extract_image(d2.view_of(), "image/svg+xml", opts)?
+        assert o2.content.contains("Test SVG image")
+        assert o2.pages.len() == 1u64
+        assert o2.pages[0].content.contains("Test SVG image")
+        assert !o2.pages[0].needs_ocr
+    }
+}

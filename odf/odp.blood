@@ -163,6 +163,13 @@ pub fn extract_odp(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
     }
 
     let content = join_pages_content(pages.view_of())
+    if read_entry_opt(archive, "styles.xml", opts) is .Some(sb) {
+        let hf = parse_styles_header_footer(sb.view_of())
+        if !hf.is_empty() {
+            if !content.is_empty() { content.push("\n\n") }
+            content.push(hf)
+        }
+    }
     let images = extract_pictures(archive, opts, image_pages, mut warnings)
     metadata.page_count = .Some(pages.len())
 

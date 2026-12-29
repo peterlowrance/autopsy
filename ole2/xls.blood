@@ -38,9 +38,11 @@ pub fn extract_xls(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails
     }
     let data = stream_vec.view_of()
 
-    // First pass over Workbook globals: detect FILEPASS, collect BOUNDSHEETs and SST.
+    // First pass over Workbook globals: detect FILEPASS, collect BOUNDSHEETs, SST, FORMATs, and XFs.
     let sheets: Vec<BoundSheet> = []
     let sst: Vec<str> = []
+    let custom_fmts: Map<u16, str> = Map.new()
+    let xf_num_fmts: Vec<u16> = []
     let pos: u64 = 0u64
     let seen_eof = false
 
@@ -59,6 +61,19 @@ pub fn extract_xls(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails
         if rec_type == 0x0085u16 { // BOUNDSHEET
             if parse_boundsheet(payload, is_biff5) is .Some(bs) {
                 sheets.push(bs)
+            }
+        } else if rec_type == 0x041Eu16 { // FORMAT
+            if payload.len() >= 5u64 {
+                let ifmt = read_u16_le(payload, 0u64) ?? 0u16
+                let fmt_str = parse_biff_unicode_str(payload, 2u64, is_biff5)
+                if !fmt_str.is_empty() {
+                    custom_fmts.insert(ifmt, fmt_str)
+                }
+            }
+        } else if rec_type == 0x00E0u16 { // XF
+            if payload.len() >= 4u64 {
+                let ifmt = read_u16_le(payload, 2u64) ?? 0u16
+                xf_num_fmts.push(ifmt)
             }
         } else if rec_type == 0x00FCu16 { // SST (with CONTINUE splicing, zero-copy spans)
             let chunks: Vec<ChunkSpan> = Vec.with_capacity(8u64)
@@ -86,15 +101,26 @@ pub fn extract_xls(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails
         pos = payload_start + rec_len
     }
 
+    // Build compact per-XF date flag lookup.
+    let xf_is_date: Vec<bool> = Vec.with_capacity(xf_num_fmts.len())
+    for ifmt in xf_num_fmts.view_of() {
+        xf_is_date.push(is_excel_date_fmt(ifmt, custom_fmts))
+    }
+
     // Parse each sheet starting at its BOF offset, reusing cell & string pool buffers.
     let pages: Vec<autopsy.Page> = Vec.with_capacity(if sheets.is_empty() { 1u64 } else { sheets.len() })
     let total_content_bytes: u64 = 0u64
     let cells: Vec<CellValue> = []
     let str_pool = std.bytes.Bytes.new()
+    let textboxes: Vec<str> = []
 
     if sheets.is_empty() {
-        let is_sorted = parse_sheet_cells_into(data, 0u64, data.len(), is_biff5, mut cells, mut str_pool)
+        let is_sorted = parse_sheet_cells_into(data, 0u64, data.len(), is_biff5, xf_is_date.view_of(), mut cells, mut str_pool, mut textboxes)
         let md = render_sheet_markdown("Sheet1", mut cells, sst.view_of(), str_pool.view_of(), is_sorted)
+        if !textboxes.is_empty() {
+            if !md.is_empty() { md.push("\n\n") }
+            md.push(std.text.join(textboxes, "\n\n"))
+        }
         if !md.is_empty() {
             total_content_bytes += md.len()
             pages.push(autopsy.Page {
@@ -119,8 +145,13 @@ pub fn extract_xls(cfb: Cfb, opts: autopsy.Options) -> autopsy.ParseOutput fails
             }
             cells.clear()
             str_pool.clear()
-            let is_sorted = parse_sheet_cells_into(data, bof_off, est_end, is_biff5, mut cells, mut str_pool)
+            textboxes.clear()
+            let is_sorted = parse_sheet_cells_into(data, bof_off, est_end, is_biff5, xf_is_date.view_of(), mut cells, mut str_pool, mut textboxes)
             let md = render_sheet_markdown(sheets[si].name, mut cells, sst.view_of(), str_pool.view_of(), is_sorted)
+            if !textboxes.is_empty() {
+                if !md.is_empty() { md.push("\n\n") }
+                md.push(std.text.join(textboxes, "\n\n"))
+            }
             total_content_bytes += md.len()
             pages.push(autopsy.Page {
                 number: (si + 1u64),
@@ -412,13 +443,80 @@ priv fn push_pooled_str_cell(
     }
 }
 
+priv fn is_excel_date_fmt(ifmt: u16, custom_fmts: Map<u16, str>) -> bool {
+    if (ifmt >= 14u16 && ifmt <= 22u16) || (ifmt >= 27u16 && ifmt <= 36u16) || (ifmt >= 45u16 && ifmt <= 47u16) || (ifmt >= 50u16 && ifmt <= 58u16) {
+        return true
+    }
+    if ifmt < 164u16 {
+        return false
+    }
+    let .Some(fmt) = custom_fmts.lookup(ifmt) else {
+        return false
+    }
+    let in_bracket = false
+    let in_quote = false
+    let has_d = false
+    let has_m = false
+    let has_y = false
+    let has_num = false
+    for i in 0..fmt.len() {
+        let ch = fmt.byte(i)
+        if in_quote {
+            if ch == 34u8 { in_quote = false }
+            continue
+        }
+        if in_bracket {
+            if ch == 93u8 { in_bracket = false }
+            continue
+        }
+        if ch == 34u8 {
+            in_quote = true
+        } else if ch == 91u8 {
+            in_bracket = true
+        } else if ch == 100u8 || ch == 68u8 {
+            has_d = true
+        } else if ch == 109u8 || ch == 77u8 {
+            has_m = true
+        } else if ch == 121u8 || ch == 89u8 {
+            has_y = true
+        } else if ch == 35u8 || ch == 48u8 {
+            has_num = true
+        }
+    }
+    (has_y || (has_m && has_d)) && !has_num
+}
+
+/// Convert Excel 1900 serial date to "M/D/YYYY" using Howard Hinnant's civil_from_days.
+priv fn format_excel_date(serial: f64) -> Option<str> {
+    if serial < 1.0 || serial >= 2958466.0 {
+        return .None
+    }
+    let days = serial.to_i64()
+    // Excel 1900 leap-year bug: serial 60 is the nonexistent 1900-02-29.
+    let adjusted = if days > 59i64 { days - 1i64 } else { days }
+    // Days since 1970-01-01 (Excel serial 1 is 1900-01-01 -> -25568).
+    let z = adjusted - 25568i64 + 719468i64
+    let era = if z >= 0i64 { z } else { z - 146096i64 } / 146097i64
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year = if m <= 2i64 { y + 1i64 } else { y }
+    .Some("$m/$d/$year")
+}
+
 priv fn parse_sheet_cells_into(
     data: [u8],
     start_off: u64,
     est_end: u64,
     is_biff5: bool,
+    xf_is_date: [bool],
     mut cells: Vec<CellValue>,
     mut str_pool: std.bytes.Bytes,
+    mut textboxes: Vec<str>,
 ) -> bool {
     let clamped_end = if est_end > data.len() { data.len() } else { est_end }
     let rem = if start_off < clamped_end { clamped_end - start_off } else { 0u64 }
@@ -455,6 +553,29 @@ priv fn parse_sheet_cells_into(
             break
         } else if rec_type == 0x002Fu16 { // FILEPASS
             break
+        } else if rec_type == 0x01B6u16 { // TXO (drawing textbox)
+            expect_string_rec = false
+            if payload.len() >= 12u64 {
+                let cch_text = (read_u16_le(payload, 10u64) ?? 0u16).to_u64()
+                let next_pos = pstart + rec_len
+                if cch_text > 0u64 && next_pos + 4u64 <= data.len() {
+                    let ntype = read_u16_le(data, next_pos) ?? 0u16
+                    let nlen = (read_u16_le(data, next_pos + 2u64) ?? 0u16).to_u64()
+                    let cstart = next_pos + 4u64
+                    if ntype == 0x003Cu16 && nlen > 1u64 && cstart <= data.len() && nlen <= data.len() - cstart {
+                        let flag = data[cstart]
+                        let is_utf16 = (flag & 0x01u8) != 0u8
+                        let avail = nlen - 1u64
+                        let want = if is_utf16 { cch_text * 2u64 } else { cch_text }
+                        let take = if want <= avail { want } else { avail }
+                        let slice = data[cstart + 1u64..cstart + 1u64 + take]
+                        let txt = (if is_utf16 { decode_utf16le(slice) } else { decode_cp1252(slice) }).trim()
+                        if !txt.is_empty() {
+                            textboxes.push(txt)
+                        }
+                    }
+                }
+            }
         } else if rec_type == 0x00FDu16 { // LABELSST
             expect_string_rec = false
             if payload.len() >= 10u64 {
@@ -488,6 +609,7 @@ priv fn parse_sheet_cells_into(
             if payload.len() >= 14u64 {
                 let row = (read_u16_le(payload, 0u64) ?? 0u16).to_u32()
                 let col = read_u16_le(payload, 2u64) ?? 0u16
+                let xf = (read_u16_le(payload, 4u64) ?? 0u16).to_u64()
                 if read_f64_le(payload, 6u64) is .Some(v) {
                     if has_prev && (row < prev_row || (row == prev_row && col < prev_col)) {
                         is_sorted = false
@@ -495,7 +617,15 @@ priv fn parse_sheet_cells_into(
                     prev_row = row
                     prev_col = col
                     has_prev = true
-                    cells.push(CellValue { row: row, col: col, kind: 1u16, payload: std.f64.to_bits(v) })
+                    if xf < xf_is_date.len() && xf_is_date[xf] {
+                        if format_excel_date(v) is .Some(ds) {
+                            push_pooled_str_cell(row, col, ds, mut cells, mut str_pool)
+                        } else {
+                            cells.push(CellValue { row: row, col: col, kind: 1u16, payload: std.f64.to_bits(v) })
+                        }
+                    } else {
+                        cells.push(CellValue { row: row, col: col, kind: 1u16, payload: std.f64.to_bits(v) })
+                    }
                 }
             }
         } else if rec_type == 0x027Eu16 { // RK
@@ -503,6 +633,7 @@ priv fn parse_sheet_cells_into(
             if payload.len() >= 10u64 {
                 let row = (read_u16_le(payload, 0u64) ?? 0u16).to_u32()
                 let col = read_u16_le(payload, 2u64) ?? 0u16
+                let xf = (read_u16_le(payload, 4u64) ?? 0u16).to_u64()
                 let rk = read_u32_le(payload, 6u64) ?? 0u32
                 if has_prev && (row < prev_row || (row == prev_row && col < prev_col)) {
                     is_sorted = false
@@ -510,7 +641,15 @@ priv fn parse_sheet_cells_into(
                 prev_row = row
                 prev_col = col
                 has_prev = true
-                cells.push(make_rk_cell(row, col, rk))
+                if xf < xf_is_date.len() && xf_is_date[xf] {
+                    if format_excel_date(decode_rk(rk)) is .Some(ds) {
+                        push_pooled_str_cell(row, col, ds, mut cells, mut str_pool)
+                    } else {
+                        cells.push(make_rk_cell(row, col, rk))
+                    }
+                } else {
+                    cells.push(make_rk_cell(row, col, rk))
+                }
             }
         } else if rec_type == 0x00BDu16 { // MULRK
             expect_string_rec = false

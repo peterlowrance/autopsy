@@ -786,3 +786,72 @@ pub fn truncate_output(s: str, max_bytes: u64, mut warnings: Vec<str>) -> str {
     let cut = s.floor_char_boundary(max_bytes)
     s[0..cut].clone()
 }
+
+pub fn extract_diagrams_in_prefix(
+    archive: zip.Archive,
+    prefix: str,
+    zopts: zip.Options,
+    mut full_parts: Vec<str>,
+) {
+    let entries = archive.entries()
+    for ei in 0..entries.len() {
+        let entry = entries[ei]
+        if !entry.path.starts_with(prefix) || !entry.path.ends_with(".xml") {
+            continue
+        }
+        let base_start = prefix.len()
+        if entry.path.len() <= base_start {
+            continue
+        }
+        let rest = entry.path[base_start..entry.path.len()]
+        if !rest.starts_with("data") {
+            continue
+        }
+        let .Some(db) = (try archive.bytes_at(ei, zopts)).ok() else {
+            continue
+        }
+        let sc = xml.Scanner.with_options(xml_opts())
+        sc.push(db.view_of())
+        sc.finish()
+        let out = std.bytes.Bytes.new()
+        let cur = std.bytes.Bytes.new()
+        let in_t = false
+        loop {
+            let step = sc.next() catch { xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => break }
+            match step {
+                .Token { token } => {
+                    let buf = sc.buffer()
+                    let tag = tok_local(token, buf)
+                    match token.kind {
+                        .StartTag => {
+                            if tag == "t" { in_t = true }
+                            else if tag == "p" { cur.clear() }
+                        }
+                        .Text | .Cdata => {
+                            if in_t {
+                                xml.decode_into(token.content(buf), mut cur)
+                            }
+                        }
+                        .EndTag => {
+                            if tag == "t" { in_t = false }
+                            else if tag == "p" {
+                                let t = (try cur.to_str()).unwrap_or("").trim()
+                                if !t.is_empty() {
+                                    if !out.is_empty() { out.push_byte(10u8) }
+                                    out.push_str(t)
+                                }
+                                cur.clear()
+                            }
+                        }
+                        _ => (),
+                    }
+                }
+                .NeedMore | .Eof => break,
+            }
+        }
+        let dtext = (try out.to_str()).unwrap_or("").trim()
+        if !dtext.is_empty() {
+            full_parts.push(dtext)
+        }
+    }
+}
