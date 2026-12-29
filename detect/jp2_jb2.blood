@@ -1,0 +1,360 @@
+namespace autopsy.detect
+
+fn read_u64_be(data: [u8], off: u64) -> Option<u64> {
+    if off > data.len() || data.len() - off < 8u64 {
+        return .None
+    }
+    let hi = (read_u32_be(data, off) ?? return .None).to_u64()
+    let lo = (read_u32_be(data, off + 4u64) ?? return .None).to_u64()
+    .Some((hi << 32u64) | lo)
+}
+
+fn jp2_box_eq(data: [u8], off: u64, b0: u8, b1: u8, b2: u8, b3: u8) -> bool {
+    if off > data.len() || data.len() - off < 4u64 {
+        return false
+    }
+    data[off] == b0
+        && data[off + 1u64] == b1
+        && data[off + 2u64] == b2
+        && data[off + 3u64] == b3
+}
+
+/// Returns `(payload_start, box_end)` for a JP2/ISOBMFF box at `pos`, or `.None` if malformed.
+fn read_jp2_box(data: [u8], pos: u64, end: u64) -> Option<(u64, u64)> {
+    if pos > end || end - pos < 8u64 {
+        return .None
+    }
+    let lbox = (read_u32_be(data, pos) ?? return .None).to_u64()
+    if lbox == 0u64 {
+        return .Some((pos + 8u64, end))
+    }
+    if lbox == 1u64 {
+        if end - pos < 16u64 {
+            return .None
+        }
+        let xlbox = read_u64_be(data, pos + 8u64) ?? return .None
+        if xlbox < 16u64 || xlbox > end - pos {
+            return .None
+        }
+        return .Some((pos + 16u64, pos + xlbox))
+    }
+    if lbox < 8u64 || lbox > end - pos {
+        return .None
+    }
+    .Some((pos + 8u64, pos + lbox))
+}
+
+/// Sniff `ftyp` box brand of a JP2/JPX container.
+/// Returns `("image/jpx", 0.99, .Some("jpx"))` if `jpx ` brand/compat is present, else JP2.
+fn sniff_jp2_container(data: [u8]) -> (str, f64, Option<str>) {
+    let pos: u64 = 12u64 // after 12-byte jP signature box
+    let steps: u64 = 0u64
+    while pos < data.len() && steps < 4u64 {
+        let .Some((pstart, bend)) = read_jp2_box(data, pos, data.len()) else {
+            break
+        }
+        if jp2_box_eq(data, pos + 4u64, 0x66u8, 0x74u8, 0x79u8, 0x70u8) { // 'ftyp'
+            if pstart <= bend && bend - pstart >= 4u64 {
+                if jp2_box_eq(data, pstart, 0x6au8, 0x70u8, 0x78u8, 0x20u8) { // 'jpx '
+                    return ("image/jpx", 0.99, .Some("jpx"))
+                }
+                // Check compatibility list entries (skip 4-byte BR + 4-byte MinV)
+                let cpos = pstart + 8u64
+                while cpos <= bend && bend - cpos >= 4u64 {
+                    if jp2_box_eq(data, cpos, 0x6au8, 0x70u8, 0x78u8, 0x20u8) {
+                        return ("image/jpx", 0.99, .Some("jpx"))
+                    }
+                    cpos += 4u64
+                }
+            }
+            break
+        }
+        if bend <= pos {
+            break
+        }
+        pos = bend
+        steps += 1u64
+    }
+    ("image/jp2", 0.99, .Some("jp2"))
+}
+
+fn parse_jp2_res_box(data: [u8], start: u64, end: u64, mut meta: autopsy.Metadata) {
+    let pos = start
+    let steps: u64 = 0u64
+    while pos < end && steps < 16u64 {
+        let .Some((pstart, bend)) = read_jp2_box(data, pos, end) else {
+            break
+        }
+        let is_resc = jp2_box_eq(data, pos + 4u64, 0x72u8, 0x65u8, 0x73u8, 0x63u8)
+        let is_resd = jp2_box_eq(data, pos + 4u64, 0x72u8, 0x65u8, 0x73u8, 0x64u8)
+        if (is_resc || is_resd) && pstart <= bend && bend - pstart >= 10u64 {
+            let vr_n = read_u16_be(data, pstart) ?? 0u16
+            let vr_d = read_u16_be(data, pstart + 2u64) ?? 0u16
+            let hr_n = read_u16_be(data, pstart + 4u64) ?? 0u16
+            let hr_d = read_u16_be(data, pstart + 6u64) ?? 0u16
+            if vr_d > 0u16 && hr_d > 0u16 {
+                let prefix = if is_resc { "capture" } else { "display" }
+                meta.add_extra("${prefix}_res_y", "${vr_n}/${vr_d}")
+                meta.add_extra("${prefix}_res_x", "${hr_n}/${hr_d}")
+            }
+        }
+        if bend <= pos {
+            break
+        }
+        pos = bend
+        steps += 1u64
+    }
+}
+
+fn parse_jp2h_superbox(
+    data: [u8],
+    start: u64,
+    end: u64,
+    mut meta: autopsy.Metadata,
+    mut out_w: Option<u32>,
+    mut out_h: Option<u32>,
+    mut out_cs: Option<str>,
+    mut out_bpc: Option<u8>,
+) {
+    let pos = start
+    let steps: u64 = 0u64
+    let num_comp: u16 = 0u16
+    while pos < end && steps < 64u64 {
+        let .Some((pstart, bend)) = read_jp2_box(data, pos, end) else {
+            break
+        }
+        if jp2_box_eq(data, pos + 4u64, 0x69u8, 0x68u8, 0x64u8, 0x72u8) { // 'ihdr'
+            if pstart <= bend && bend - pstart >= 11u64 {
+                out_h = read_u32_be(data, pstart)
+                out_w = read_u32_be(data, pstart + 4u64)
+                num_comp = read_u16_be(data, pstart + 8u64) ?? 0u16
+                let bpc_raw = data[pstart + 10u64]
+                if bpc_raw != 0xffu8 {
+                    out_bpc = .Some((bpc_raw & 0x7fu8) + 1u8)
+                }
+            }
+        } else if jp2_box_eq(data, pos + 4u64, 0x63u8, 0x6fu8, 0x6cu8, 0x72u8) { // 'colr'
+            if pstart <= bend && bend - pstart >= 7u64 && data[pstart] == 1u8 {
+                if read_u32_be(data, pstart + 3u64) is .Some(enum_cs) {
+                    if enum_cs == 16u32 {
+                        out_cs = .Some("sRGB")
+                    } else if enum_cs == 17u32 {
+                        out_cs = .Some("greyscale")
+                    } else if enum_cs == 18u32 {
+                        out_cs = .Some("sYCC")
+                    }
+                }
+            }
+        } else if jp2_box_eq(data, pos + 4u64, 0x72u8, 0x65u8, 0x73u8, 0x20u8) { // 'res '
+            parse_jp2_res_box(data, pstart, bend, mut meta)
+        }
+        if bend <= pos {
+            break
+        }
+        pos = bend
+        steps += 1u64
+    }
+    if out_cs.is_none() {
+        if num_comp == 1u16 {
+            out_cs = .Some("gray")
+        } else if num_comp == 3u16 {
+            out_cs = .Some("rgb")
+        } else if num_comp == 4u16 {
+            out_cs = .Some("rgba")
+        }
+    }
+}
+
+/// Probe a J2K bare codestream starting with SOC (`FF 4F`) + SIZ (`FF 51`).
+fn probe_j2k_codestream(
+    data: [u8],
+    mut meta: autopsy.Metadata,
+) -> (Option<u32>, Option<u32>, Option<str>, Option<u8>) {
+    // Minimal SIZ header: SOC(2) + SIZ(2) + Lsiz(2) + Rsiz(2) + Xsiz(4) + Ysiz(4) + XOsiz(4) + YOsiz(4) + XTsiz(4) + YTsiz(4) + XTOsiz(4) + YTOsiz(4) + Csiz(2) + Ssiz(1)
+    if data.len() < 43u64 {
+        return (.None, .None, .None, .None)
+    }
+    if data[0] != 0xffu8 || data[1] != 0x4fu8 || data[2] != 0xffu8 || data[3] != 0x51u8 {
+        return (.None, .None, .None, .None)
+    }
+    let lsiz = (read_u16_be(data, 4u64) ?? 0u16).to_u64()
+    if lsiz < 38u64 {
+        return (.None, .None, .None, .None)
+    }
+    let xsiz = read_u32_be(data, 8u64) ?? 0u32
+    let ysiz = read_u32_be(data, 12u64) ?? 0u32
+    let xosiz = read_u32_be(data, 16u64) ?? 0u32
+    let yosiz = read_u32_be(data, 20u64) ?? 0u32
+    let w: Option<u32> = if xsiz >= xosiz && xsiz - xosiz > 0u32 { .Some(xsiz - xosiz) } else { .None }
+    let h: Option<u32> = if ysiz >= yosiz && ysiz - yosiz > 0u32 { .Some(ysiz - yosiz) } else { .None }
+    let csiz = read_u16_be(data, 40u64) ?? 0u16
+    let ssiz = data[42]
+    let bpc = (ssiz & 0x7fu8) + 1u8
+    if (ssiz & 0x80u8) != 0u8 {
+        meta.add_extra("signed_components", "true")
+    }
+    let cs: Option<str> = if csiz == 1u16 {
+        .Some("gray")
+    } else if csiz == 3u16 {
+        .Some("rgb")
+    } else if csiz == 4u16 {
+        .Some("rgba")
+    } else {
+        .None
+    }
+    (w, h, cs, .Some(bpc))
+}
+
+/// Probe a JP2/JPX container or J2K bare codestream.
+/// Returns `(width, height, colorspace, bits_per_component, short_format)`.
+fn probe_jp2_or_j2k(
+    data: [u8],
+    mime: str,
+    mut meta: autopsy.Metadata,
+) -> (Option<u32>, Option<u32>, Option<str>, Option<u8>, str) {
+    if data.len() >= 4u64 && data[0] == 0xffu8 && data[1] == 0x4fu8 && data[2] == 0xffu8 && data[3] == 0x51u8 {
+        let (w, h, cs, bpc) = probe_j2k_codestream(data, mut meta)
+        return (w, h, cs, bpc, "j2k")
+    }
+    let w: Option<u32> = .None
+    let h: Option<u32> = .None
+    let cs: Option<str> = .None
+    let bpc: Option<u8> = .None
+    let pos: u64 = 0u64
+    let steps: u64 = 0u64
+    while pos < data.len() && steps < 64u64 {
+        let .Some((pstart, bend)) = read_jp2_box(data, pos, data.len()) else {
+            break
+        }
+        if jp2_box_eq(data, pos + 4u64, 0x6au8, 0x70u8, 0x32u8, 0x68u8) { // 'jp2h'
+            parse_jp2h_superbox(data, pstart, bend, mut meta, mut w, mut h, mut cs, mut bpc)
+        } else if jp2_box_eq(data, pos + 4u64, 0x78u8, 0x6du8, 0x6cu8, 0x20u8) { // 'xml '
+            if pstart < bend && bend - pstart <= 262144u64 {
+                parse_xmp_xml(data[pstart..bend], mut meta)
+            }
+        }
+        if bend <= pos {
+            break
+        }
+        pos = bend
+        steps += 1u64
+    }
+    let fmt = if mime == "image/jpx" { "jpx" } else { "jp2" }
+    (w, h, cs, bpc, fmt)
+}
+
+/// Probe a JBIG2 file header and initial segment header(s) for PageInformation (type 48 / 0x30).
+fn probe_jbig2(
+    data: [u8],
+    mut meta: autopsy.Metadata,
+) -> (Option<u32>, Option<u32>, Option<str>, Option<u8>) {
+    if data.len() < 9u64 {
+        return (.None, .None, .Some("gray"), .Some(1u8))
+    }
+    let flags = data[8]
+    let num_pages_unknown = (flags & 0x02u8) != 0u8
+    let pos: u64 = 9u64
+    if !num_pages_unknown {
+        if data.len() < 13u64 {
+            return (.None, .None, .Some("gray"), .Some(1u8))
+        }
+        if read_u32_be(data, 9u64) is .Some(np) {
+            if np > 0u32 {
+                meta.page_count = .Some(np.to_u64())
+            }
+        }
+        pos = 13u64
+    }
+
+    let w: Option<u32> = .None
+    let h: Option<u32> = .None
+    let segs: u64 = 0u64
+    while pos < data.len() && segs < 32u64 {
+        if data.len() - pos < 6u64 {
+            break
+        }
+        let seg_num = read_u32_be(data, pos) ?? break
+        let seg_flags = data[pos + 4u64]
+        let seg_type = seg_flags & 0x3fu8
+        let page_assoc_4 = (seg_flags & 0x40u8) != 0u8
+        let cur = pos + 5u64
+
+        // Referred-to segment count and retention flags
+        let ref_byte = data[cur]
+        let ref_count = (ref_byte >> 5u8).to_u64()
+        cur += 1u64
+        if ref_count == 7u64 {
+            if data.len() - cur < 3u64 {
+                break
+            }
+            let b0 = ref_byte.to_u64() & 0x1fu64
+            let b1 = data[cur].to_u64()
+            let b2 = data[cur + 1u64].to_u64()
+            let b3 = data[cur + 2u64].to_u64()
+            ref_count = (b0 << 24u64) | (b1 << 16u64) | (b2 << 8u64) | b3
+            cur += 3u64
+            let retain_bytes = (ref_count + 1u64 + 7u64) / 8u64
+            if retain_bytes > data.len() - cur {
+                break
+            }
+            cur += retain_bytes
+        }
+        let ref_sz: u64 = if seg_num <= 256u32 {
+            1u64
+        } else if seg_num <= 65536u32 {
+            2u64
+        } else {
+            4u64
+        }
+        if ref_count > 1024u64 {
+            break
+        }
+        let refs_bytes = ref_count * ref_sz
+        if refs_bytes > data.len() - cur {
+            break
+        }
+        cur += refs_bytes
+
+        // Page association
+        let pa_sz: u64 = if page_assoc_4 { 4u64 } else { 1u64 }
+        if pa_sz > data.len() - cur {
+            break
+        }
+        cur += pa_sz
+
+        // Segment data length
+        if data.len() - cur < 4u64 {
+            break
+        }
+        let data_len_u32 = read_u32_be(data, cur) ?? break
+        cur += 4u64
+
+        if seg_type == 48u8 { // PageInformation (0x30)
+            if data.len() - cur >= 16u64 && data_len_u32 >= 16u32 {
+                w = read_u32_be(data, cur)
+                h = read_u32_be(data, cur + 4u64)
+                let x_res = read_u32_be(data, cur + 8u64) ?? 0u32
+                let y_res = read_u32_be(data, cur + 12u64) ?? 0u32
+                if x_res > 0u32 {
+                    meta.add_extra("x_res", std.text.show(x_res))
+                }
+                if y_res > 0u32 {
+                    meta.add_extra("y_res", std.text.show(y_res))
+                }
+            }
+            break
+        }
+
+        if data_len_u32 == 0xffffffffu32 {
+            break
+        }
+        let data_len = data_len_u32.to_u64()
+        if data_len > data.len() - cur {
+            break
+        }
+        pos = cur + data_len
+        segs += 1u64
+    }
+
+    (w, h, .Some("gray"), .Some(1u8))
+}
