@@ -16,19 +16,19 @@ pub fn extract_odt(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
 
     if read_entry_opt(archive, "content.xml", opts) is .Some(cb) {
         let sc = new_scanner(cb.view_of())
-        let current_page_text = ""
-        let current_block = ""
-        let block_kind = ""
+        let page_buf = std.bytes.Bytes.with_capacity(1024u64)
+        let block_buf = std.bytes.Bytes.new()
+        let block_kind: u8 = 0u8 // 0=none, 1=h, 2=p, 3=li
         let heading_level: u64 = 1
         let list_depth: u64 = 0
         let in_table = false
         let table_rows: Vec<Vec<str>> = []
         let current_row: Vec<str> = []
-        let cell_text = ""
+        let cell_buf = std.bytes.Bytes.new()
         let cell_repeat: u64 = 1
         let in_cell = false
         let link_href: Option<str> = .None
-        let link_text = ""
+        let link_buf = std.bytes.Bytes.new()
         let page_num: u64 = 1
         let in_note = false
 
@@ -37,10 +37,10 @@ pub fn extract_odt(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
             let buf = sc.buffer()
             match tok.kind {
                 xml.TokenKind.StartTag => {
-                    let name = bytes_to_str(tok.qualified(buf))
-                    if name == "text:h" {
-                        block_kind = "h"
-                        current_block = ""
+                    let q = tok.qualified(buf)
+                    if std.bytes.eq(q, "text:h") {
+                        block_kind = 1u8
+                        block_buf.clear()
                         if attr_str(tok, buf, "text:outline-level") is .Some(lv_s) {
                             if parse_u64_opt(lv_s) is .Some(lv) {
                                 heading_level = if lv >= 1u64 && lv <= 6u64 { lv } else { 6u64 }
@@ -50,36 +50,36 @@ pub fn extract_odt(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
                         } else {
                             heading_level = 1u64
                         }
-                    } else if name == "text:p" {
+                    } else if std.bytes.eq(q, "text:p") {
                         if !in_cell {
-                            block_kind = "p"
-                            current_block = ""
+                            block_kind = 2u8
+                            block_buf.clear()
                         }
-                    } else if name == "text:list" {
+                    } else if std.bytes.eq(q, "text:list") {
                         list_depth += 1u64
-                    } else if name == "text:list-item" {
-                        block_kind = "li"
-                        current_block = ""
-                    } else if name == "text:a" {
+                    } else if std.bytes.eq(q, "text:list-item") {
+                        block_kind = 3u8
+                        block_buf.clear()
+                    } else if std.bytes.eq(q, "text:a") {
                         link_href = attr_str(tok, buf, "xlink:href")
-                        link_text = ""
-                    } else if name == "text:note-body" || name == "office:annotation" {
+                        link_buf.clear()
+                    } else if std.bytes.eq(q, "text:note-body") || std.bytes.eq(q, "office:annotation") {
                         in_note = true
-                    } else if name == "table:table" {
+                    } else if std.bytes.eq(q, "table:table") {
                         in_table = true
                         table_rows.clear()
-                    } else if name == "table:table-row" && in_table {
+                    } else if std.bytes.eq(q, "table:table-row") && in_table {
                         current_row.clear()
-                    } else if (name == "table:table-cell" || name == "table:covered-table-cell") && in_table {
+                    } else if (std.bytes.eq(q, "table:table-cell") || std.bytes.eq(q, "table:covered-table-cell")) && in_table {
                         in_cell = true
-                        cell_text = ""
+                        cell_buf.clear()
                         cell_repeat = 1u64
                         if attr_str(tok, buf, "table:number-columns-repeated") is .Some(rep_s) {
                             if parse_u64_opt(rep_s) is .Some(rep) {
                                 cell_repeat = if rep > 100u64 { 100u64 } else { rep }
                             }
                         }
-                    } else if name == "draw:image" {
+                    } else if std.bytes.eq(q, "draw:image") {
                         if attr_str(tok, buf, "xlink:href") is .Some(href) {
                             let ps = std.text.show(page_num)
                             image_pages.push(autopsy.MetaEntry { key: href, value: ps })
@@ -87,8 +87,8 @@ pub fn extract_odt(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
                     }
                 },
                 xml.TokenKind.EmptyTag => {
-                    let name = bytes_to_str(tok.qualified(buf))
-                    if name == "text:s" {
+                    let q = tok.qualified(buf)
+                    if std.bytes.eq(q, "text:s") {
                         let count: u64 = 1
                         if attr_str(tok, buf, "text:c") is .Some(cs) {
                             if parse_u64_opt(cs) is .Some(c) {
@@ -96,25 +96,26 @@ pub fn extract_odt(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
                             }
                         }
                         for _ in 0..count {
-                            if in_cell { cell_text.push(" ") } else if link_href.is_some() { link_text.push(" ") } else { current_block.push(" ") }
+                            if in_cell { cell_buf.push_byte(32u8) } else if link_href.is_some() { link_buf.push_byte(32u8) } else { block_buf.push_byte(32u8) }
                         }
-                    } else if name == "text:tab" {
-                        if in_cell { cell_text.push("\t") } else { current_block.push("\t") }
-                    } else if name == "text:line-break" {
-                        if in_cell { cell_text.push(" ") } else { current_block.push("\n") }
-                    } else if name == "text:soft-page-break" {
-                        if !current_page_text.trim().is_empty() && pages.len() < opts.limits.max_pages {
+                    } else if std.bytes.eq(q, "text:tab") {
+                        if in_cell { cell_buf.push_byte(9u8) } else { block_buf.push_byte(9u8) }
+                    } else if std.bytes.eq(q, "text:line-break") {
+                        if in_cell { cell_buf.push_byte(32u8) } else { block_buf.push_byte(10u8) }
+                    } else if std.bytes.eq(q, "text:soft-page-break") {
+                        let pt = trim_odf_bytes(page_buf.view_of())
+                        if !pt.is_empty() && pages.len() < opts.limits.max_pages {
                             pages.push(autopsy.Page {
                                 number: page_num,
-                                content: current_page_text.trim(),
+                                content: bytes_to_str(pt),
                                 needs_ocr: false,
                                 width: .None,
                                 height: .None,
                             })
-                            current_page_text = ""
+                            page_buf.clear()
                             page_num += 1u64
                         }
-                    } else if name == "table:table-cell" && in_table {
+                    } else if std.bytes.eq(q, "table:table-cell") && in_table {
                         let rep: u64 = 1
                         if attr_str(tok, buf, "table:number-columns-repeated") is .Some(rep_s) {
                             if parse_u64_opt(rep_s) is .Some(r) {
@@ -124,7 +125,7 @@ pub fn extract_odt(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
                         for _ in 0..rep {
                             current_row.push("")
                         }
-                    } else if name == "draw:image" {
+                    } else if std.bytes.eq(q, "draw:image") {
                         if attr_str(tok, buf, "xlink:href") is .Some(href) {
                             let ps = std.text.show(page_num)
                             image_pages.push(autopsy.MetaEntry { key: href, value: ps })
@@ -132,89 +133,105 @@ pub fn extract_odt(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
                     }
                 },
                 xml.TokenKind.Text | xml.TokenKind.Cdata => {
-                    let txt = decode_text(tok, buf)
                     if in_cell {
-                        cell_text.push(txt)
+                        decode_text_into(tok, buf, mut cell_buf)
                     } else if link_href.is_some() {
-                        link_text.push(txt)
-                    } else if !block_kind.is_empty() || in_note {
-                        current_block.push(txt)
+                        decode_text_into(tok, buf, mut link_buf)
+                    } else if block_kind != 0u8 || in_note {
+                        decode_text_into(tok, buf, mut block_buf)
                     }
                 },
                 xml.TokenKind.EndTag => {
-                    let name = bytes_to_str(tok.qualified(buf))
-                    if name == "text:a" {
+                    let q = tok.qualified(buf)
+                    if std.bytes.eq(q, "text:a") {
                         if link_href is .Some(href) {
-                            let lt = link_text.trim()
+                            let lt = trim_odf_bytes(link_buf.view_of())
                             if !lt.is_empty() {
-                                current_block.push("[$lt]($href)")
+                                block_buf.push_byte(91u8)
+                                block_buf.push_bytes(lt)
+                                block_buf.push_str("](")
+                                block_buf.push_str(href)
+                                block_buf.push_byte(41u8)
                             } else {
-                                current_block.push(href)
+                                block_buf.push_str(href)
                             }
                         }
                         link_href = .None
-                        link_text = ""
-                    } else if name == "text:h" {
-                        let t = current_block.trim()
+                        link_buf.clear()
+                    } else if std.bytes.eq(q, "text:h") {
+                        let t = trim_odf_bytes(block_buf.view_of())
                         if !t.is_empty() {
-                            let hashes = ""
-                            for _ in 0..heading_level { hashes.push("#") }
-                            current_page_text.push("$hashes $t\n\n")
+                            for _ in 0..heading_level { page_buf.push_byte(35u8) }
+                            page_buf.push_byte(32u8)
+                            page_buf.push_bytes(t)
+                            page_buf.push_str("\n\n")
                         }
-                        block_kind = ""
-                        current_block = ""
-                    } else if name == "text:p" {
+                        block_kind = 0u8
+                        block_buf.clear()
+                    } else if std.bytes.eq(q, "text:p") {
                         if in_cell {
-                            if !cell_text.is_empty() {
-                                cell_text.push(" ")
+                            if !cell_buf.is_empty() {
+                                cell_buf.push_byte(32u8)
                             }
                         } else {
-                            let t = current_block.trim()
+                            let t = trim_odf_bytes(block_buf.view_of())
                             if !t.is_empty() {
                                 if list_depth > 0u64 {
-                                    let indent = ""
                                     if list_depth > 1u64 {
-                                        for _ in 0..(list_depth - 1u64) { indent.push("  ") }
+                                        for _ in 0..(list_depth - 1u64) { page_buf.push_str("  ") }
                                     }
-                                    current_page_text.push("$indent- $t\n")
+                                    page_buf.push_str("- ")
+                                    page_buf.push_bytes(t)
+                                    page_buf.push_byte(10u8)
                                 } else if in_note {
-                                    current_page_text.push("> $t\n\n")
+                                    page_buf.push_str("> ")
+                                    page_buf.push_bytes(t)
+                                    page_buf.push_str("\n\n")
                                 } else {
-                                    current_page_text.push("$t\n\n")
+                                    page_buf.push_bytes(t)
+                                    page_buf.push_str("\n\n")
                                 }
                             }
-                            block_kind = ""
-                            current_block = ""
+                            block_kind = 0u8
+                            block_buf.clear()
                         }
-                    } else if name == "text:list" {
+                    } else if std.bytes.eq(q, "text:list") {
                         if list_depth > 0u64 { list_depth -= 1u64 }
                         if list_depth == 0u64 {
-                            current_page_text.push("\n")
+                            page_buf.push_byte(10u8)
                         }
-                    } else if name == "text:note-body" || name == "office:annotation" {
+                    } else if std.bytes.eq(q, "text:note-body") || std.bytes.eq(q, "office:annotation") {
                         in_note = false
-                    } else if (name == "table:table-cell" || name == "table:covered-table-cell") && in_table {
-                        let trimmed = cell_text.trim()
-                        for _ in 0..cell_repeat {
-                            current_row.push(trimmed.clone())
+                    } else if (std.bytes.eq(q, "table:table-cell") || std.bytes.eq(q, "table:covered-table-cell")) && in_table {
+                        let trimmed = bytes_to_str(trim_odf_bytes(cell_buf.view_of()))
+                        if cell_repeat == 1u64 {
+                            current_row.push(move trimmed)
+                        } else {
+                            for ri in 0..cell_repeat {
+                                if ri + 1u64 == cell_repeat {
+                                    current_row.push(trimmed.clone())
+                                } else {
+                                    current_row.push(trimmed.clone())
+                                }
+                            }
                         }
                         in_cell = false
-                        cell_text = ""
+                        cell_buf.clear()
                         cell_repeat = 1u64
-                    } else if name == "table:table-row" && in_table {
+                    } else if std.bytes.eq(q, "table:table-row") && in_table {
                         // Trim trailing empty cells
                         while !current_row.is_empty() && current_row[current_row.len() - 1u64].is_empty() {
                             if (try current_row.pop()).is_err() { break }
                         }
                         if !current_row.is_empty() {
-                            table_rows.push(current_row.clone())
+                            let row = std.mem.take(mut current_row)
+                            table_rows.push(move row)
+                        } else {
+                            current_row.clear()
                         }
-                        current_row.clear()
-                    } else if name == "table:table" && in_table {
-                        let tbl_md = render_table(table_rows)
-                        if !tbl_md.is_empty() {
-                            current_page_text.push(tbl_md)
-                            current_page_text.push("\n")
+                    } else if std.bytes.eq(q, "table:table") && in_table {
+                        if render_table_into(table_rows.view_of(), mut page_buf) {
+                            page_buf.push_byte(10u8)
                         }
                         table_rows.clear()
                         in_table = false
@@ -224,10 +241,11 @@ pub fn extract_odt(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
             }
         }
 
-        if !current_page_text.trim().is_empty() || pages.is_empty() {
+        let final_pt = trim_odf_bytes(page_buf.view_of())
+        if !final_pt.is_empty() || pages.is_empty() {
             pages.push(autopsy.Page {
                 number: page_num,
-                content: current_page_text.trim(),
+                content: bytes_to_str(final_pt),
                 needs_ocr: false,
                 width: .None,
                 height: .None,
@@ -237,14 +255,7 @@ pub fn extract_odt(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
         warnings.push("missing content.xml")
     }
 
-    let content = ""
-    for p in pages.view_of() {
-        if !p.content.is_empty() {
-            if !content.is_empty() { content.push("\n\n") }
-            content.push(p.content)
-        }
-    }
-
+    let content = join_pages_content(pages.view_of())
     let images = extract_pictures(archive, opts, image_pages, mut warnings)
     if metadata.page_count.is_none() && !pages.is_empty() {
         metadata.page_count = .Some(pages.len())

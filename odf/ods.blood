@@ -1,9 +1,54 @@
 namespace autopsy.odf
 
+priv struct OdsRow {
+    pub cells: Vec<str>
+    pub repeat: u64
+}
+
 pub fn row_is_empty(row: Vec<str>) -> bool {
     for c in row.view_of() {
-        if !c.trim().is_empty() {
+        let b: [u8] = c
+        if !trim_odf_bytes(b).is_empty() {
             return false
+        }
+    }
+    true
+}
+
+priv fn render_ods_table_into(rows: [OdsRow], mut out: std.bytes.Bytes) -> bool {
+    if rows.is_empty() {
+        return false
+    }
+    let max_cols: u64 = 0
+    for r in rows {
+        if r.cells.len() > max_cols {
+            max_cols = r.cells.len()
+        }
+    }
+    if max_cols == 0u64 {
+        return false
+    }
+    let emitted: u64 = 0
+    for r in rows {
+        let cells = r.cells.view_of()
+        for _ in 0..r.repeat {
+            out.push_byte(124u8)
+            for ci in 0..max_cols {
+                out.push_byte(32u8)
+                if ci < cells.len() {
+                    push_escaped_table_cell(mut out, cells[ci])
+                }
+                out.push_str(" |")
+            }
+            out.push_byte(10u8)
+            if emitted == 0u64 {
+                out.push_byte(124u8)
+                for _ in 0..max_cols {
+                    out.push_str(" --- |")
+                }
+                out.push_byte(10u8)
+            }
+            emitted += 1u64
         }
     }
     true
@@ -26,22 +71,23 @@ pub fn extract_ods(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
         let sc = new_scanner(cb.view_of())
         let in_sheet = false
         let sheet_name = ""
-        let rows: Vec<Vec<str>> = []
+        let rows: Vec<OdsRow> = []
         let current_row: Vec<str> = []
         let row_repeat: u64 = 1
         let in_cell = false
-        let cell_text = ""
+        let cell_buf = std.bytes.Bytes.new()
         let cell_repeat: u64 = 1
         let in_text_p = false
         let sheet_num: u64 = 1
+        let sheet_buf = std.bytes.Bytes.new()
 
         loop {
             let .Some(tok) = next_token(mut sc) else { break }
             let buf = sc.buffer()
             match tok.kind {
                 xml.TokenKind.StartTag => {
-                    let name = bytes_to_str(tok.qualified(buf))
-                    if name == "table:table" {
+                    let q = tok.qualified(buf)
+                    if std.bytes.eq(q, "table:table") {
                         if pages.len() >= opts.limits.max_pages {
                             warnings.push("sheet extraction truncated: max_pages limit reached")
                             break
@@ -49,7 +95,7 @@ pub fn extract_ods(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
                         in_sheet = true
                         sheet_name = attr_str(tok, buf, "table:name").unwrap_or("Sheet$sheet_num")
                         rows.clear()
-                    } else if name == "table:table-row" && in_sheet {
+                    } else if std.bytes.eq(q, "table:table-row") && in_sheet {
                         current_row.clear()
                         row_repeat = 1u64
                         if attr_str(tok, buf, "table:number-rows-repeated") is .Some(rr_s) {
@@ -57,22 +103,22 @@ pub fn extract_ods(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
                                 row_repeat = if rr > 100u64 { 100u64 } else { rr }
                             }
                         }
-                    } else if (name == "table:table-cell" || name == "table:covered-table-cell") && in_sheet {
+                    } else if (std.bytes.eq(q, "table:table-cell") || std.bytes.eq(q, "table:covered-table-cell")) && in_sheet {
                         in_cell = true
-                        cell_text = ""
+                        cell_buf.clear()
                         cell_repeat = 1u64
                         if attr_str(tok, buf, "table:number-columns-repeated") is .Some(cr_s) {
                             if parse_u64_opt(cr_s) is .Some(cr) {
                                 cell_repeat = if cr > 256u64 { 256u64 } else { cr }
                             }
                         }
-                    } else if name == "text:p" && in_cell {
+                    } else if std.bytes.eq(q, "text:p") && in_cell {
                         in_text_p = true
                     }
                 },
                 xml.TokenKind.EmptyTag => {
-                    let name = bytes_to_str(tok.qualified(buf))
-                    if (name == "table:table-cell" || name == "table:covered-table-cell") && in_sheet {
+                    let q = tok.qualified(buf)
+                    if (std.bytes.eq(q, "table:table-cell") || std.bytes.eq(q, "table:covered-table-cell")) && in_sheet {
                         let rep: u64 = 1
                         if attr_str(tok, buf, "table:number-columns-repeated") is .Some(cr_s) {
                             if parse_u64_opt(cr_s) is .Some(cr) {
@@ -86,30 +132,35 @@ pub fn extract_ods(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
                                 current_row.push("")
                             }
                         }
-                    } else if name == "text:s" && in_text_p {
-                        cell_text.push(" ")
-                    } else if name == "text:tab" && in_text_p {
-                        cell_text.push("\t")
+                    } else if std.bytes.eq(q, "text:s") && in_text_p {
+                        cell_buf.push_byte(32u8)
+                    } else if std.bytes.eq(q, "text:tab") && in_text_p {
+                        cell_buf.push_byte(9u8)
                     }
                 },
                 xml.TokenKind.Text | xml.TokenKind.Cdata => {
                     if in_text_p {
-                        cell_text.push(decode_text(tok, buf))
+                        decode_text_into(tok, buf, mut cell_buf)
                     }
                 },
                 xml.TokenKind.EndTag => {
-                    let name = bytes_to_str(tok.qualified(buf))
-                    if name == "text:p" && in_text_p {
+                    let q = tok.qualified(buf)
+                    if std.bytes.eq(q, "text:p") && in_text_p {
                         in_text_p = false
-                        if !cell_text.is_empty() {
-                            cell_text.push(" ")
+                        if !cell_buf.is_empty() {
+                            cell_buf.push_byte(32u8)
                         }
-                    } else if (name == "table:table-cell" || name == "table:covered-table-cell") && in_sheet {
-                        let trimmed = cell_text.trim()
-                        if !trimmed.is_empty() {
+                    } else if (std.bytes.eq(q, "table:table-cell") || std.bytes.eq(q, "table:covered-table-cell")) && in_sheet {
+                        let trimmed_b = trim_odf_bytes(cell_buf.view_of())
+                        if !trimmed_b.is_empty() {
+                            let trimmed = bytes_to_str(trimmed_b)
                             let to_push = if cell_repeat > 64u64 { 64u64 } else { cell_repeat }
-                            for _ in 0..to_push {
-                                current_row.push(trimmed.clone())
+                            if to_push == 1u64 {
+                                current_row.push(move trimmed)
+                            } else {
+                                for _ in 0..to_push {
+                                    current_row.push(trimmed.clone())
+                                }
                             }
                         } else if current_row.len() < 256u64 {
                             let to_push = if current_row.len() + cell_repeat > 256u64 { 256u64 - current_row.len() } else { cell_repeat }
@@ -118,29 +169,31 @@ pub fn extract_ods(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
                             }
                         }
                         in_cell = false
-                        cell_text = ""
+                        cell_buf.clear()
                         cell_repeat = 1u64
-                    } else if name == "table:table-row" && in_sheet {
-                        while !current_row.is_empty() && current_row[current_row.len() - 1u64].trim().is_empty() {
+                    } else if std.bytes.eq(q, "table:table-row") && in_sheet {
+                        while !current_row.is_empty() {
+                            let last_b: [u8] = current_row[current_row.len() - 1u64]
+                            if !trim_odf_bytes(last_b).is_empty() { break }
                             if (try current_row.pop()).is_err() { break }
                         }
                         if !current_row.is_empty() && !row_is_empty(current_row) {
                             let rr = if row_repeat > 100u64 { 100u64 } else { row_repeat }
-                            for _ in 0..rr {
-                                rows.push(current_row.clone())
-                            }
+                            let moved_row = std.mem.take(mut current_row)
+                            rows.push(OdsRow { cells: moved_row, repeat: rr })
+                        } else {
+                            current_row.clear()
                         }
-                        current_row.clear()
                         row_repeat = 1u64
-                    } else if name == "table:table" && in_sheet {
-                        let sheet_md = "## $sheet_name\n\n"
-                        let tbl_md = render_table(rows)
-                        if !tbl_md.is_empty() {
-                            sheet_md.push(tbl_md)
-                        }
+                    } else if std.bytes.eq(q, "table:table") && in_sheet {
+                        sheet_buf.clear()
+                        sheet_buf.push_str("## ")
+                        sheet_buf.push_str(sheet_name)
+                        sheet_buf.push_str("\n\n")
+                        let _ = render_ods_table_into(rows.view_of(), mut sheet_buf)
                         pages.push(autopsy.Page {
                             number: sheet_num,
-                            content: sheet_md.trim(),
+                            content: bytes_to_str(trim_odf_bytes(sheet_buf.view_of())),
                             needs_ocr: false,
                             width: .None,
                             height: .None,
@@ -157,14 +210,7 @@ pub fn extract_ods(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput fai
         warnings.push("missing content.xml")
     }
 
-    let content = ""
-    for p in pages.view_of() {
-        if !p.content.is_empty() {
-            if !content.is_empty() { content.push("\n\n") }
-            content.push(p.content)
-        }
-    }
-
+    let content = join_pages_content(pages.view_of())
     let images = extract_pictures(archive, opts, [], mut warnings)
     metadata.page_count = .Some(pages.len())
 

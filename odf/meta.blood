@@ -46,15 +46,52 @@ pub fn open_archive(data: [u8], opts: autopsy.Options) -> zip.Archive fails { au
 }
 
 pub fn read_entry_opt(archive: zip.Archive, path: str, opts: autopsy.Options) -> Option<Vec<u8>> {
-    if archive.find(path).is_none() {
+    let .Some(idx) = archive.find(path) else {
         return .None
     }
     let zopts = zip_options(opts)
-    (try archive.bytes(path, zopts)).ok()
+    (try archive.bytes_at(idx, zopts)).ok()
 }
 
 pub fn bytes_to_str(bs: [u8]) -> str {
     (try std.text.from_utf8_slice(bs)).unwrap_or("")
+}
+
+pub fn is_odf_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+pub fn trim_odf_bytes(b: [u8]) -> [u8] {
+    let lo: u64 = 0u64
+    let hi = b.len()
+    while lo < hi && is_odf_space(b[lo]) {
+        lo += 1u64
+    }
+    while hi > lo && is_odf_space(b[hi - 1u64]) {
+        hi -= 1u64
+    }
+    b[lo..hi]
+}
+
+pub fn has_amp(b: [u8]) -> bool {
+    for ch in b {
+        if ch == 38u8 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn decode_text_into(tok: xml.Token, buf: [u8], mut out: std.bytes.Bytes) {
+    let raw = tok.content(buf)
+    if raw.is_empty() {
+        return
+    }
+    if has_amp(raw) {
+        xml.decode_into(raw, mut out)
+    } else {
+        out.push_bytes(raw)
+    }
 }
 
 pub fn check_odf_manifest_encrypted(archive: zip.Archive, opts: autopsy.Options) -> bool {
@@ -104,21 +141,31 @@ pub fn parse_u64_opt(s: str) -> Option<u64> {
 pub fn parse_meta_xml(data: [u8]) -> autopsy.Metadata {
     let meta = autopsy.Metadata.empty()
     let sc = new_scanner(data)
-    let current_tag = ""
-    let text_buf = ""
+    let current_tag: u8 = 0u8
+    let text_buf = std.bytes.Bytes.new()
 
     loop {
         let .Some(tok) = next_token(mut sc) else { break }
         let buf = sc.buffer()
         match tok.kind {
             xml.TokenKind.StartTag => {
-                let name = bytes_to_str(tok.qualified(buf))
-                current_tag = name
-                text_buf = ""
+                let q = tok.qualified(buf)
+                current_tag = if std.bytes.eq(q, "dc:title") || std.bytes.eq(q, "title") { 1u8 }
+                else if std.bytes.eq(q, "dc:creator") || std.bytes.eq(q, "creator") { 2u8 }
+                else if std.bytes.eq(q, "meta:initial-creator") || std.bytes.eq(q, "initial-creator") { 3u8 }
+                else if std.bytes.eq(q, "dc:subject") || std.bytes.eq(q, "subject") { 4u8 }
+                else if std.bytes.eq(q, "dc:description") || std.bytes.eq(q, "description") { 5u8 }
+                else if std.bytes.eq(q, "dc:date") || std.bytes.eq(q, "date") { 6u8 }
+                else if std.bytes.eq(q, "meta:creation-date") || std.bytes.eq(q, "creation-date") { 7u8 }
+                else if std.bytes.eq(q, "dc:language") || std.bytes.eq(q, "language") { 8u8 }
+                else if std.bytes.eq(q, "meta:generator") || std.bytes.eq(q, "generator") { 9u8 }
+                else if std.bytes.eq(q, "meta:keyword") || std.bytes.eq(q, "keyword") { 10u8 }
+                else { 0u8 }
+                text_buf.clear()
             },
             xml.TokenKind.EmptyTag => {
-                let name = bytes_to_str(tok.qualified(buf))
-                if name == "meta:document-statistic" || name == "document-statistic" {
+                let q = tok.qualified(buf)
+                if std.bytes.eq(q, "meta:document-statistic") || std.bytes.eq(q, "document-statistic") {
                     if attr_str(tok, buf, "meta:page-count") is .Some(pc_s) {
                         if parse_u64_opt(pc_s) is .Some(pc) {
                             meta.page_count = .Some(pc)
@@ -127,68 +174,41 @@ pub fn parse_meta_xml(data: [u8]) -> autopsy.Metadata {
                 }
             },
             xml.TokenKind.Text | xml.TokenKind.Cdata => {
-                if !current_tag.is_empty() {
-                    text_buf.push(decode_text(tok, buf))
+                if current_tag != 0u8 {
+                    decode_text_into(tok, buf, mut text_buf)
                 }
             },
             xml.TokenKind.EndTag => {
-                let val = text_buf.trim()
-                if !val.is_empty() {
-                    match current_tag {
-                        "dc:title" | "title" => {
-                            if meta.title.is_none() {
-                                meta.title = .Some(val.clone())
-                            }
-                        },
-                        "dc:creator" | "creator" => {
-                            if meta.author.is_none() {
-                                meta.author = .Some(val.clone())
-                            }
-                        },
-                        "meta:initial-creator" | "initial-creator" => {
-                            if meta.creator.is_none() {
-                                meta.creator = .Some(val.clone())
-                            }
-                            if meta.author.is_none() {
-                                meta.author = .Some(val.clone())
-                            }
-                        },
-                        "dc:subject" | "subject" => {
-                            if meta.subject.is_none() {
-                                meta.subject = .Some(val.clone())
-                            }
-                        },
-                        "dc:description" | "description" => {
+                if current_tag != 0u8 {
+                    let trimmed = trim_odf_bytes(text_buf.view_of())
+                    if !trimmed.is_empty() {
+                        let val = bytes_to_str(trimmed)
+                        if current_tag == 1u8 {
+                            if meta.title.is_none() { meta.title = .Some(val) }
+                        } else if current_tag == 2u8 {
+                            if meta.author.is_none() { meta.author = .Some(val) }
+                        } else if current_tag == 3u8 {
+                            if meta.creator.is_none() { meta.creator = .Some(val.clone()) }
+                            if meta.author.is_none() { meta.author = .Some(val) }
+                        } else if current_tag == 4u8 {
+                            if meta.subject.is_none() { meta.subject = .Some(val) }
+                        } else if current_tag == 5u8 {
                             meta.add_extra("description", val)
-                        },
-                        "dc:date" | "date" => {
-                            if meta.modified.is_none() {
-                                meta.modified = .Some(val.clone())
-                            }
-                        },
-                        "meta:creation-date" | "creation-date" => {
-                            if meta.created.is_none() {
-                                meta.created = .Some(val.clone())
-                            }
-                        },
-                        "dc:language" | "language" => {
-                            if meta.language.is_none() {
-                                meta.language = .Some(val.clone())
-                            }
-                        },
-                        "meta:generator" | "generator" => {
-                            if meta.producer.is_none() {
-                                meta.producer = .Some(val.clone())
-                            }
-                        },
-                        "meta:keyword" | "keyword" => {
+                        } else if current_tag == 6u8 {
+                            if meta.modified.is_none() { meta.modified = .Some(val) }
+                        } else if current_tag == 7u8 {
+                            if meta.created.is_none() { meta.created = .Some(val) }
+                        } else if current_tag == 8u8 {
+                            if meta.language.is_none() { meta.language = .Some(val) }
+                        } else if current_tag == 9u8 {
+                            if meta.producer.is_none() { meta.producer = .Some(val) }
+                        } else if current_tag == 10u8 {
                             meta.add_extra("keyword", val)
-                        },
-                        _ => {},
+                        }
                     }
+                    current_tag = 0u8
+                    text_buf.clear()
                 }
-                current_tag = ""
-                text_buf = ""
             },
             _ => {},
         }
@@ -197,16 +217,16 @@ pub fn parse_meta_xml(data: [u8]) -> autopsy.Metadata {
 }
 
 pub fn lower_ascii(s: str) -> str {
-    let out = std.bytes.Bytes.new()
-    for i in 0..s.len() {
-        let b = s.byte(i)
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
         if b >= 65u8 && b <= 90u8 {
             out.push_byte(b + 32u8)
         } else {
             out.push_byte(b)
         }
     }
-    out.to_str() catch { std.Malformed => s.clone() }
+    std.bytes.Bytes.into_str(move out) catch { std.Malformed => s.clone() }
 }
 
 pub fn detect_image_format(path: str, data: [u8]) -> str {
@@ -249,7 +269,7 @@ pub fn build_extracted_image(
     index: u64,
     page: Option<u64>,
     path: str,
-    data: Vec<u8>,
+    move data: Vec<u8>,
 ) -> autopsy.ExtractedImage {
     let fmt = detect_image_format(path, data.view_of())
     let width: Option<u32> = .None
@@ -282,7 +302,7 @@ pub fn build_extracted_image(
         bits_per_component: .None,
         is_mask: false,
         bbox: .None,
-        data: data.clone(),
+        data: data,
     }
 }
 
@@ -306,7 +326,9 @@ pub fn extract_pictures(
     }
     let out: Vec<autopsy.ExtractedImage> = []
     let zopts = zip_options(opts)
-    for entry in archive.entries() {
+    let entries = archive.entries()
+    for ei in 0..entries.len() {
+        let entry = entries[ei]
         if !entry.path.starts_with("Pictures/") {
             continue
         }
@@ -321,7 +343,7 @@ pub fn extract_pictures(
             warnings.push("image skipped: exceeds max_image_bytes")
             continue
         }
-        match (try archive.bytes(entry.path, zopts)) {
+        match (try archive.bytes_at(ei, zopts)) {
             .Ok(img_bytes) => {
                 if img_bytes.len() > opts.limits.max_image_bytes {
                     warnings.push("image skipped: exceeds max_image_bytes")
@@ -332,7 +354,7 @@ pub fn extract_pictures(
                     continue
                 }
                 let page_opt = lookup_page_map(page_map, entry.path)
-                let img = build_extracted_image(out.len(), page_opt, entry.path, img_bytes)
+                let img = build_extracted_image(out.len(), page_opt, entry.path, move img_bytes)
                 out.push(move img)
             },
             .Err(_) => {},
@@ -341,38 +363,89 @@ pub fn extract_pictures(
     out
 }
 
-pub fn render_table(rows: Vec<Vec<str>>) -> str {
+pub fn push_escaped_table_cell(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    let trimmed = trim_odf_bytes(raw)
+    let n = trimmed.len()
+    let run_start: u64 = 0u64
+    for i in 0..n {
+        let ch = trimmed[i]
+        if ch == 10u8 {
+            if i > run_start { out.push_bytes(trimmed[run_start..i]) }
+            out.push_byte(32u8)
+            run_start = i + 1u64
+        } else if ch == 124u8 {
+            if i > run_start { out.push_bytes(trimmed[run_start..i]) }
+            out.push_byte(92u8)
+            out.push_byte(124u8)
+            run_start = i + 1u64
+        }
+    }
+    if n > run_start {
+        out.push_bytes(trimmed[run_start..n])
+    }
+}
+
+pub fn render_table_into(rows: [Vec<str>], mut out: std.bytes.Bytes) -> bool {
     if rows.is_empty() {
-        return ""
+        return false
     }
     let max_cols: u64 = 0
-    for r in rows.view_of() {
+    for r in rows {
         if r.len() > max_cols {
             max_cols = r.len()
         }
     }
     if max_cols == 0u64 {
+        return false
+    }
+    for ri in 0..rows.len() {
+        let r = rows[ri].view_of()
+        out.push_byte(124u8)
+        for ci in 0..max_cols {
+            out.push_byte(32u8)
+            if ci < r.len() {
+                push_escaped_table_cell(mut out, r[ci])
+            }
+            out.push_str(" |")
+        }
+        out.push_byte(10u8)
+        if ri == 0u64 {
+            out.push_byte(124u8)
+            for _ in 0..max_cols {
+                out.push_str(" --- |")
+            }
+            out.push_byte(10u8)
+        }
+    }
+    true
+}
+
+pub fn render_table(rows: Vec<Vec<str>>) -> str {
+    let out = std.bytes.Bytes.new()
+    if !render_table_into(rows.view_of(), mut out) {
         return ""
     }
-    let out = ""
-    let ri: u64 = 0
-    for r in rows.view_of() {
-        out.push("|")
-        for ci in 0..max_cols {
-            let cell = if ci < r.len() { r[ci].trim().replace("\n", " ").replace("|", "\\|") } else { "" }
-            out.push(" ")
-            out.push(cell)
-            out.push(" |")
-        }
-        out.push("\n")
-        if ri == 0u64 {
-            out.push("|")
-            for _ in 0..max_cols {
-                out.push(" --- |")
-            }
-            out.push("\n")
-        }
-        ri += 1u64
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn join_pages_content(pages: [autopsy.Page]) -> str {
+    if pages.is_empty() {
+        return ""
     }
-    out
+    if pages.len() == 1u64 {
+        return pages[0u64].content.clone()
+    }
+    let total: u64 = 0u64
+    for p in pages {
+        total += p.content.len()
+    }
+    let out = std.bytes.Bytes.with_capacity(total + pages.len() * 2u64)
+    for p in pages {
+        if !p.content.is_empty() {
+            if out.len() > 0u64 { out.push_str("\n\n") }
+            out.push_str(p.content)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
 }
