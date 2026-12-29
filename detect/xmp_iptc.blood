@@ -1,0 +1,511 @@
+namespace autopsy.detect
+
+// -- XMP XML extraction (via xml.Scanner) --
+
+fn xmp_local_match(buf: [u8], token: xml.Token, full_name: str, local_name: str) -> bool {
+    token.named(buf, full_name) || token.named(buf, local_name)
+}
+
+pub fn parse_xmp_xml(xml_bytes: [u8], mut meta: autopsy.Metadata) {
+    if xml_bytes.is_empty() {
+        return
+    }
+    let scanner = xml.Scanner.new()
+    scanner.push(xml_bytes)
+    scanner.finish()
+
+    let cur_field = ""
+    let field_buf = std.bytes.Bytes.new()
+    let in_li = false
+
+    let steps: u64 = 0u64
+    while steps < 100000u64 {
+        steps += 1u64
+        let step_res = try scanner.next()
+        let .Ok(step) = step_res else {
+            break
+        }
+        match step {
+            xml.Step.Eof => break,
+            xml.Step.NeedMore => break,
+            xml.Step.Token { token } => {
+                let buf = scanner.buffer()
+                match token.kind {
+                    xml.TokenKind.StartTag => {
+                        if xmp_local_match(buf, token, "dc:title", "title") {
+                            cur_field = "title"
+                            field_buf.clear()
+                        } else if xmp_local_match(buf, token, "dc:creator", "creator") {
+                            cur_field = "creator"
+                            field_buf.clear()
+                        } else if xmp_local_match(buf, token, "dc:description", "description") {
+                            cur_field = "description"
+                            field_buf.clear()
+                        } else if xmp_local_match(buf, token, "dc:subject", "subject") {
+                            cur_field = "subject"
+                            field_buf.clear()
+                        } else if xmp_local_match(buf, token, "xmp:CreatorTool", "CreatorTool") {
+                            cur_field = "creator_tool"
+                            field_buf.clear()
+                        } else if xmp_local_match(buf, token, "xmp:CreateDate", "CreateDate") {
+                            cur_field = "create_date"
+                            field_buf.clear()
+                        } else if xmp_local_match(buf, token, "photoshop:Credit", "Credit") {
+                            cur_field = "credit"
+                            field_buf.clear()
+                        } else if xmp_local_match(buf, token, "xmpRights:UsageTerms", "UsageTerms") {
+                            cur_field = "usage_terms"
+                            field_buf.clear()
+                        } else if token.named(buf, "rdf:li") || token.named(buf, "li") {
+                            in_li = true
+                        }
+                    }
+                    xml.TokenKind.EndTag => {
+                        if token.named(buf, "rdf:li") || token.named(buf, "li") {
+                            in_li = false
+                            if cur_field == "subject" && !field_buf.is_empty() {
+                                let kw = ((try field_buf.to_str()).unwrap_or("")).trim()
+                                if !kw.is_empty() {
+                                    meta.add_extra("keywords", kw)
+                                }
+                                field_buf.clear()
+                            }
+                        } else if !cur_field.is_empty() {
+                            let val = ((try field_buf.to_str()).unwrap_or("")).trim()
+                            let is_end = match cur_field {
+                                "title" => xmp_local_match(buf, token, "dc:title", "title"),
+                                "creator" => xmp_local_match(buf, token, "dc:creator", "creator"),
+                                "description" => xmp_local_match(buf, token, "dc:description", "description"),
+                                "subject" => xmp_local_match(buf, token, "dc:subject", "subject"),
+                                "creator_tool" => xmp_local_match(buf, token, "xmp:CreatorTool", "CreatorTool"),
+                                "create_date" => xmp_local_match(buf, token, "xmp:CreateDate", "CreateDate"),
+                                "credit" => xmp_local_match(buf, token, "photoshop:Credit", "Credit"),
+                                "usage_terms" => xmp_local_match(buf, token, "xmpRights:UsageTerms", "UsageTerms"),
+                                _ => false,
+                            }
+                            if is_end {
+                                if !val.is_empty() {
+                                    match cur_field {
+                                        "title" => {
+                                            if meta.title.is_none() {
+                                                meta.title = .Some(val)
+                                            }
+                                        }
+                                        "creator" => {
+                                            if meta.author.is_none() {
+                                                meta.author = .Some(val)
+                                            }
+                                        }
+                                        "description" => {
+                                            if meta.subject.is_none() {
+                                                meta.subject = .Some(val)
+                                            }
+                                        }
+                                        "subject" => {
+                                            meta.add_extra("keywords", val)
+                                        }
+                                        "creator_tool" => {
+                                            if meta.producer.is_none() {
+                                                meta.producer = .Some(val)
+                                            }
+                                        }
+                                        "create_date" => {
+                                            if meta.created.is_none() {
+                                                meta.created = .Some(val)
+                                            }
+                                        }
+                                        "credit" => {
+                                            meta.add_extra("photoshop:Credit", val)
+                                        }
+                                        "usage_terms" => {
+                                            meta.add_extra("xmpRights:UsageTerms", val)
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                cur_field = ""
+                                field_buf.clear()
+                            }
+                        }
+                    }
+                    xml.TokenKind.Text => {
+                        if !cur_field.is_empty() && (in_li || cur_field != "subject") {
+                            xml.decode_into(token.content(buf), mut field_buf)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+// -- IPTC IIM extraction (Dataset 1C 02 XX) --
+
+pub fn parse_iptc_iim(data: [u8], mut meta: autopsy.Metadata) {
+    let i: u64 = 0u64
+    let n = data.len()
+    let records: u64 = 0u64
+    while i + 5u64 <= n && records < 1024u64 {
+        if data[i] != 0x1cu8 {
+            i += 1u64
+            continue
+        }
+        let rec = data[i + 1u64]
+        let ds = data[i + 2u64]
+        let .Some(dlen_u16) = read_u16_be(data, i + 3u64) else {
+            break
+        }
+        if (dlen_u16 & 0x8000u16) != 0u16 {
+            // Extended dataset tag; skip
+            break
+        }
+        let dlen = dlen_u16.to_u64()
+        let vstart = i + 5u64
+        if vstart + dlen > n {
+            break
+        }
+        if rec == 2u8 && dlen > 0u64 {
+            let val = read_ascii_trimmed(data, vstart, dlen)
+            if !val.is_empty() {
+                if ds == 5u8 && meta.title.is_none() {
+                    meta.title = .Some(val)
+                } else if ds == 25u8 {
+                    meta.add_extra("keywords", val)
+                } else if ds == 80u8 && meta.author.is_none() {
+                    meta.author = .Some(val)
+                } else if ds == 105u8 {
+                    meta.add_extra("headline", val)
+                } else if ds == 116u8 {
+                    meta.add_extra("Copyright", val)
+                } else if ds == 120u8 && meta.subject.is_none() {
+                    meta.subject = .Some(val)
+                }
+            }
+        }
+        i = vstart + dlen
+        records += 1u64
+    }
+}
+
+// -- Photoshop 8BIM resource blocks (used in JPEG APP13 and PSD) --
+
+pub fn parse_8bim_resources(data: [u8], mut meta: autopsy.Metadata) {
+    let pos: u64 = 0u64
+    let n = data.len()
+    let blocks: u64 = 0u64
+    while pos + 12u64 <= n && blocks < 512u64 {
+        if data[pos] != 0x38u8 || data[pos + 1u64] != 0x42u8
+            || data[pos + 2u64] != 0x49u8 || data[pos + 3u64] != 0x4du8 {
+            break
+        }
+        let .Some(res_id) = read_u16_be(data, pos + 4u64) else {
+            break
+        }
+        let name_len = data[pos + 6u64].to_u64()
+        // Pascal string padded to even total length (1 + name_len)
+        let name_total = 1u64 + name_len
+        if (name_total & 1u64) == 1u64 {
+            name_total += 1u64
+        }
+        let size_off = pos + 6u64 + name_total
+        let .Some(res_size_u32) = read_u32_be(data, size_off) else {
+            break
+        }
+        let res_size = res_size_u32.to_u64()
+        let dstart = size_off + 4u64
+        if dstart + res_size > n {
+            break
+        }
+        if res_id == 0x0404u16 {
+            parse_iptc_iim(data[dstart..dstart + res_size], mut meta)
+        } else if res_id == 0x0424u16 {
+            parse_xmp_xml(data[dstart..dstart + res_size], mut meta)
+        }
+        let padded = if (res_size & 1u64) == 1u64 { res_size + 1u64 } else { res_size }
+        pos = dstart + padded
+        blocks += 1u64
+    }
+}
+
+// -- ISOBMFF (HEIC / HEIF / AVIF) dimension & metadata probing --
+
+fn box_type_eq(data: [u8], off: u64, tag: str) -> bool {
+    if off + 4u64 > data.len() || tag.len() != 4u64 {
+        return false
+    }
+    data[off] == tag.byte(0u64)
+        && data[off + 1u64] == tag.byte(1u64)
+        && data[off + 2u64] == tag.byte(2u64)
+        && data[off + 3u64] == tag.byte(3u64)
+}
+
+fn scan_ipco_for_ispe(data: [u8], start: u64, end: u64) -> (Option<u32>, Option<u32>) {
+    let pos = start
+    while pos + 8u64 <= end {
+        let .Some(bsize_u32) = read_u32_be(data, pos) else { break }
+        let bsize = bsize_u32.to_u64()
+        if bsize < 8u64 || pos + bsize > end {
+            break
+        }
+        if box_type_eq(data, pos + 4u64, "ispe") && bsize >= 20u64 {
+            let w = read_u32_be(data, pos + 12u64)
+            let h = read_u32_be(data, pos + 16u64)
+            return (w, h)
+        }
+        pos += bsize
+    }
+    (.None, .None)
+}
+
+fn scan_iprp_for_ispe(data: [u8], start: u64, end: u64) -> (Option<u32>, Option<u32>) {
+    let pos = start
+    while pos + 8u64 <= end {
+        let .Some(bsize_u32) = read_u32_be(data, pos) else { break }
+        let bsize = bsize_u32.to_u64()
+        if bsize < 8u64 || pos + bsize > end {
+            break
+        }
+        if box_type_eq(data, pos + 4u64, "ipco") {
+            return scan_ipco_for_ispe(data, pos + 8u64, pos + bsize)
+        }
+        pos += bsize
+    }
+    (.None, .None)
+}
+
+pub fn probe_isobmff_image(data: [u8], mut meta: autopsy.Metadata) -> (Option<u32>, Option<u32>) {
+    let _ = meta
+    let pos: u64 = 0u64
+    let n = data.len()
+    let boxes: u64 = 0u64
+    while pos + 8u64 <= n && boxes < 128u64 {
+        let .Some(bsize_u32) = read_u32_be(data, pos) else { break }
+        let bsize = bsize_u32.to_u64()
+        if bsize == 0u64 {
+            bsize = n - pos
+        } else if bsize == 1u64 && pos + 16u64 <= n {
+            // 64-bit extended size (low 32 bits sufficient for bounded in-memory buffers)
+            let .Some(lo) = read_u32_be(data, pos + 12u64) else { break }
+            bsize = lo.to_u64()
+        }
+        if bsize < 8u64 || pos + bsize > n {
+            break
+        }
+        if box_type_eq(data, pos + 4u64, "meta") && bsize >= 12u64 {
+            // meta is a FullBox: 4-byte version + flags after header
+            let mpos = pos + 12u64
+            let mend = pos + bsize
+            while mpos + 8u64 <= mend {
+                let .Some(msize_u32) = read_u32_be(data, mpos) else { break }
+                let msize = msize_u32.to_u64()
+                if msize < 8u64 || mpos + msize > mend {
+                    break
+                }
+                if box_type_eq(data, mpos + 4u64, "iprp") {
+                    return scan_iprp_for_ispe(data, mpos + 8u64, mpos + msize)
+                }
+                mpos += msize
+            }
+        }
+        pos += bsize
+        boxes += 1u64
+    }
+    (.None, .None)
+}
+
+// -- JPEG XL (JXL) dimension probing --
+
+fn read_bits_le(data: [u8], bit_off: u64, count: u64) -> Option<u32> {
+    let val: u32 = 0u32
+    for i in 0..count {
+        let abs_bit = bit_off + i
+        let byte_idx = abs_bit / 8u64
+        if byte_idx >= data.len() {
+            return .None
+        }
+        let bit_in_byte = (abs_bit % 8u64).to_u32()
+        let bit = ((data[byte_idx].to_u32()) >> bit_in_byte) & 1u32
+        val = val | (bit << i.to_u32())
+    }
+    .Some(val)
+}
+
+fn probe_jxl_codestream(data: [u8], start: u64) -> (Option<u32>, Option<u32>) {
+    if start + 4u64 > data.len() {
+        return (.None, .None)
+    }
+    if data[start] != 0xffu8 || data[start + 1u64] != 0x0au8 {
+        return (.None, .None)
+    }
+    let bit_off = (start + 2u64) * 8u64
+    let .Some(div8) = read_bits_le(data, bit_off, 1u64) else {
+        return (.None, .None)
+    }
+    bit_off += 1u64
+
+    let h: u32 = 0u32
+    if div8 == 1u32 {
+        let .Some(h5) = read_bits_le(data, bit_off, 5u64) else { return (.None, .None) }
+        bit_off += 5u64
+        h = (1u32 + h5) * 8u32
+    } else {
+        let .Some(sel) = read_bits_le(data, bit_off, 2u64) else { return (.None, .None) }
+        bit_off += 2u64
+        let bits: u64 = if sel == 0u32 { 9u64 } else if sel == 1u32 { 13u64 } else if sel == 2u32 { 18u64 } else { 30u64 }
+        let .Some(hv) = read_bits_le(data, bit_off, bits) else { return (.None, .None) }
+        bit_off += bits
+        h = 1u32 + hv
+    }
+
+    let .Some(ratio) = read_bits_le(data, bit_off, 3u64) else {
+        return (.None, .None)
+    }
+    bit_off += 3u64
+
+    let w: u32 = 0u32
+    if ratio == 0u32 {
+        if div8 == 1u32 {
+            let .Some(w5) = read_bits_le(data, bit_off, 5u64) else { return (.None, .None) }
+            w = (1u32 + w5) * 8u32
+        } else {
+            let .Some(sel) = read_bits_le(data, bit_off, 2u64) else { return (.None, .None) }
+            bit_off += 2u64
+            let bits: u64 = if sel == 0u32 { 9u64 } else if sel == 1u32 { 13u64 } else if sel == 2u32 { 18u64 } else { 30u64 }
+            let .Some(wv) = read_bits_le(data, bit_off, bits) else { return (.None, .None) }
+            w = 1u32 + wv
+        }
+    } else if ratio == 1u32 {
+        w = h
+    } else if ratio == 2u32 {
+        w = (h * 12u32) / 10u32
+    } else if ratio == 3u32 {
+        w = (h * 4u32) / 3u32
+    } else if ratio == 4u32 {
+        w = (h * 3u32) / 2u32
+    } else if ratio == 5u32 {
+        w = (h * 16u32) / 9u32
+    } else if ratio == 6u32 {
+        w = (h * 5u32) / 4u32
+    } else {
+        w = h * 2u32
+    }
+
+    (.Some(w), .Some(h))
+}
+
+pub fn probe_jxl(data: [u8]) -> (Option<u32>, Option<u32>) {
+    if data.len() >= 2u64 && data[0] == 0xffu8 && data[1] == 0x0au8 {
+        return probe_jxl_codestream(data, 0u64)
+    }
+    // ISOBMFF container: scan boxes for jxlc / jxlp
+    let pos: u64 = 0u64
+    let n = data.len()
+    let boxes: u64 = 0u64
+    while pos + 8u64 <= n && boxes < 64u64 {
+        let .Some(bsize_u32) = read_u32_be(data, pos) else { break }
+        let bsize = bsize_u32.to_u64()
+        if bsize == 0u64 {
+            bsize = n - pos
+        }
+        if bsize < 8u64 || pos + bsize > n {
+            break
+        }
+        if box_type_eq(data, pos + 4u64, "jxlc") {
+            return probe_jxl_codestream(data, pos + 8u64)
+        }
+        if box_type_eq(data, pos + 4u64, "jxlp") && bsize >= 14u64 {
+            return probe_jxl_codestream(data, pos + 12u64)
+        }
+        pos += bsize
+        boxes += 1u64
+    }
+    (.None, .None)
+}
+
+// -- Photoshop PSD header & Image Resources probing --
+
+pub fn probe_psd(data: [u8], mut meta: autopsy.Metadata) -> (Option<u32>, Option<u32>, Option<str>, Option<u8>) {
+    if data.len() < 26u64 {
+        return (.None, .None, .None, .None)
+    }
+    if data[0] != 0x38u8 || data[1] != 0x42u8 || data[2] != 0x50u8 || data[3] != 0x53u8 {
+        return (.None, .None, .None, .None)
+    }
+    let h = read_u32_be(data, 14u64)
+    let w = read_u32_be(data, 18u64)
+    let depth = read_u16_be(data, 22u64).map { move d => d.to_u8() }
+    let color_mode_opt = read_u16_be(data, 24u64)
+    let colorspace: Option<str> = match color_mode_opt {
+        .Some(0u16) => .Some("bitmap"),
+        .Some(1u16) => .Some("gray"),
+        .Some(2u16) => .Some("indexed"),
+        .Some(3u16) => .Some("rgb"),
+        .Some(4u16) => .Some("cmyk"),
+        .Some(7u16) => .Some("multichannel"),
+        .Some(8u16) => .Some("duotone"),
+        .Some(9u16) => .Some("lab"),
+        _ => .None,
+    }
+
+    // Parse Image Resources section for 8BIM IPTC (0x0404) and XMP (0x0424)
+    if data.len() >= 34u64 {
+        if read_u32_be(data, 26u64) is .Some(cmd_len_u32) {
+            let res_len_off = 30u64 + cmd_len_u32.to_u64()
+            if res_len_off + 4u64 <= data.len() {
+                if read_u32_be(data, res_len_off) is .Some(res_len_u32) {
+                    let res_start = res_len_off + 4u64
+                    let res_end = res_start + res_len_u32.to_u64()
+                    if res_end <= data.len() {
+                        parse_8bim_resources(data[res_start..res_end], mut meta)
+                    }
+                }
+            }
+        }
+    }
+
+    (w, h, colorspace, depth)
+}
+
+// -- ICO header probing --
+
+pub fn probe_ico(data: [u8]) -> (Option<u32>, Option<u32>, Option<u8>) {
+    if data.len() < 22u64 {
+        return (.None, .None, .None)
+    }
+    if data[0] != 0u8 || data[1] != 0u8 || data[2] != 1u8 || data[3] != 0u8 {
+        return (.None, .None, .None)
+    }
+    let .Some(count_u16) = read_u16_le(data, 4u64) else {
+        return (.None, .None, .None)
+    }
+    let count = count_u16.to_u64()
+    if count == 0u64 || count > 64u64 {
+        return (.None, .None, .None)
+    }
+    let best_w: u32 = 0u32
+    let best_h: u32 = 0u32
+    let best_bits: Option<u8> = .None
+    for i in 0..count {
+        let eoff = 6u64 + i * 16u64
+        if eoff + 16u64 > data.len() {
+            break
+        }
+        let w = if data[eoff] == 0u8 { 256u32 } else { data[eoff].to_u32() }
+        let h = if data[eoff + 1u64] == 0u8 { 256u32 } else { data[eoff + 1u64].to_u32() }
+        if w * h >= best_w * best_h {
+            best_w = w
+            best_h = h
+            if read_u16_le(data, eoff + 6u64) is .Some(bc) {
+                if bc > 0u16 && bc <= 64u16 {
+                    best_bits = .Some(bc.to_u8())
+                }
+            }
+        }
+    }
+    if best_w == 0u32 {
+        (.None, .None, .None)
+    } else {
+        (.Some(best_w), .Some(best_h), best_bits)
+    }
+}

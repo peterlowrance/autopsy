@@ -252,3 +252,35 @@ test "tika corpus html eml rtf and structured" {
     }
     assert checked > 0u64
 }
+
+test "html readability strips boilerplate and prefers article" {
+    let html = "<html><body><nav>Site Navigation Menu</nav><div class=\"cookie-banner\">Accept cookies</div><article><h1>Main Story</h1><p>This is the primary article body with plenty of meaningful sentences so that readability prefers extracting it over surrounding page chrome.</p></article><footer>Copyright 2026</footer></body></html>"
+    let opts_off = autopsy.Options.default()
+    let out_off = extract_html(std.bytes.of_str(html).view_of(), opts_off)
+    assert out_off.content.contains("Site Navigation Menu")
+    assert out_off.content.contains("Accept cookies")
+    assert out_off.content.contains("Copyright 2026")
+
+    let opts_on = autopsy.Options.default()
+    opts_on.readability = true
+    let out_on = extract_html(std.bytes.of_str(html).view_of(), opts_on)
+    assert out_on.content.contains("Main Story")
+    assert out_on.content.contains("primary article body")
+    assert !out_on.content.contains("Site Navigation Menu")
+    assert !out_on.content.contains("Accept cookies")
+    assert !out_on.content.contains("Copyright 2026")
+}
+
+test "rtf objdata extracts embedded image and class name" {
+    // Minimal OLE 1.0 ObjectHeader wrapping a tiny PNG magic payload
+    // version=0x00000001, format_id=0x00000005, class="Paint\0" (len 6), topic="" (0), item="" (0), data_len=16, PNG bytes
+    let hex_obj = "0105000002000000060000005061696e740000000000000000001000000089504e470d0a1a0a0000000d49484452"
+    let rtf = "{\\rtf1 Hello {\\object{\\*\\objdata $hex_obj}} World}"
+    let opts = autopsy.Options.default()
+    let out = extract_rtf(std.bytes.of_str(rtf).view_of(), opts)
+    assert out.content.contains("Hello")
+    assert out.content.contains("World")
+    assert out.images.len() == 1u64
+    assert out.images[0].format == "png"
+    assert out.metadata.get_extra("ole_object_class") == .Some("Paint")
+}

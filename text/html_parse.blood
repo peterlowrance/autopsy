@@ -25,6 +25,39 @@ fn is_skip_tag(name: str) -> bool {
     name == "script" || name == "style" || name == "noscript" || name == "template"
 }
 
+fn is_boilerplate_tag(name: str) -> bool {
+    name == "nav" || name == "header" || name == "footer" || name == "aside"
+        || name == "form" || name == "menu" || name == "dialog"
+}
+
+fn has_boilerplate_token(val: str) -> bool {
+    if val.is_empty() {
+        return false
+    }
+    let lv = ascii_lower(val)
+    lv.contains("sidebar") || lv.contains("cookie") || lv.contains("banner")
+        || lv.contains("nav") || lv.contains("footer") || lv.contains("breadcrumb")
+        || lv.contains("social-share") || lv.contains("comment") || lv.contains("advert")
+        || lv.contains("promo") || lv.contains("modal") || lv.contains("popup")
+}
+
+fn is_boilerplate_element(tag: HtmlTag) -> bool {
+    if is_boilerplate_tag(tag.name) {
+        return true
+    }
+    if find_attr(tag.attrs.view_of(), "class") is .Some(cls) {
+        if has_boilerplate_token(cls) {
+            return true
+        }
+    }
+    if find_attr(tag.attrs.view_of(), "id") is .Some(id) {
+        if has_boilerplate_token(id) {
+            return true
+        }
+    }
+    false
+}
+
 fn is_name_char(b: u8) -> bool {
     (b >= 97u8 && b <= 122u8)
         || (b >= 65u8 && b <= 90u8)
@@ -292,6 +325,12 @@ pub fn extract_html(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
     let header_emitted = false
     let list_depth: u64 = 0u64
     let in_blockquote = false
+    let readability = opts.readability
+    let bp_skip_tag = ""
+    let bp_skip_depth: u64 = 0u64
+    let main_depth: u64 = 0u64
+    let main_start: u64 = 0u64
+    let main_buf = std.bytes.Bytes.new()
 
     let comment_start = std.bytes.of_str("<!--")
     let comment_end = std.bytes.of_str("-->")
@@ -358,6 +397,41 @@ pub fn extract_html(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
                     skip_tag = tag.name.clone()
                 }
                 continue
+            }
+
+            if readability {
+                if !bp_skip_tag.is_empty() {
+                    if tag.name == bp_skip_tag && !tag.is_self_close {
+                        if tag.is_end {
+                            bp_skip_depth -= 1u64
+                            if bp_skip_depth == 0u64 {
+                                bp_skip_tag = ""
+                            }
+                        } else {
+                            bp_skip_depth += 1u64
+                        }
+                    }
+                    continue
+                }
+                if tag.name == "article" || tag.name == "main" {
+                    if !tag.is_end && !tag.is_self_close {
+                        if main_depth == 0u64 {
+                            main_start = out.len()
+                        }
+                        main_depth += 1u64
+                    } else if tag.is_end && main_depth > 0u64 {
+                        main_depth -= 1u64
+                        if main_depth == 0u64 && out.len() > main_start {
+                            let seg = out.view_of()[main_start..out.len()]
+                            main_buf.push_bytes(seg)
+                            main_buf.push_str("\n\n")
+                        }
+                    }
+                } else if !tag.is_end && !tag.is_self_close && main_depth == 0u64 && is_boilerplate_element(tag) {
+                    bp_skip_tag = tag.name.clone()
+                    bp_skip_depth = 1u64
+                    continue
+                }
             }
 
             // Metadata tags
@@ -635,7 +709,7 @@ pub fn extract_html(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
             while i < n && src[i] != 60u8 {
                 i += 1u64
             }
-            if !skip_tag.is_empty() {
+            if !skip_tag.is_empty() || !bp_skip_tag.is_empty() {
                 continue
             }
             if in_title {
@@ -652,12 +726,21 @@ pub fn extract_html(data: [u8], opts: autopsy.Options) -> autopsy.ParseOutput {
         }
     }
 
-    let text = try {
-        out.to_str()?
-    } catch {
-        std.Malformed => bytes_to_str_lossy(out.view_of()),
+    let chosen = if readability && main_buf.len() >= 80u64 {
+        let mt = try {
+            main_buf.to_str()?
+        } catch {
+            std.Malformed => bytes_to_str_lossy(main_buf.view_of()),
+        }
+        let mt_trimmed = mt.trim()
+        if mt_trimmed.len() >= 80u64 {
+            mt_trimmed
+        } else {
+            (try { out.to_str()? } catch { std.Malformed => bytes_to_str_lossy(out.view_of()) }).trim()
+        }
+    } else {
+        (try { out.to_str()? } catch { std.Malformed => bytes_to_str_lossy(out.view_of()) }).trim()
     }
-    let trimmed = text.trim()
-    let final_text = enforce_output_limit(trimmed, max_bytes, mut warnings)
+    let final_text = enforce_output_limit(chosen, max_bytes, mut warnings)
     single_page_output(move meta, move final_text, [], move warnings)
 }
