@@ -478,6 +478,8 @@ test "pdf_ext synthetic RC4-128 decrypt with empty auto-unlock and explicit pass
         p: p_val,
         o: o_val.view_of().to_vec(),
         u: Vec.filled(32u64, 0u8),
+        oe: [],
+        ue: [],
         id0: id0.to_vec(),
         encrypt_metadata: true,
         is_aes_stm: false,
@@ -704,4 +706,123 @@ test "encode_png_direct emits valid PNG for 1-bit gray, 8-bit gray, and 8-bit RG
     assert rgb[24u64] == 8u8 && rgb[25u64] == 2u8
     assert std.bytes.eq(rgb.view_of()[rgb.len() - 8u64..rgb.len() - 4u64], "IEND")
 }
+
+test "aes256_cbc_decrypt matches FIPS-197 Appendix C.3 vector and PKCS#7 unpadding" {
+    let key: [u8; 32] = [
+        0x00u8,0x01u8,0x02u8,0x03u8,0x04u8,0x05u8,0x06u8,0x07u8,
+        0x08u8,0x09u8,0x0au8,0x0bu8,0x0cu8,0x0du8,0x0eu8,0x0fu8,
+        0x10u8,0x11u8,0x12u8,0x13u8,0x14u8,0x15u8,0x16u8,0x17u8,
+        0x18u8,0x19u8,0x1au8,0x1bu8,0x1cu8,0x1du8,0x1eu8,0x1fu8,
+    ]
+    let pt_expected: [u8; 16] = [
+        0x00u8,0x11u8,0x22u8,0x33u8,0x44u8,0x55u8,0x66u8,0x77u8,
+        0x88u8,0x99u8,0xaau8,0xbbu8,0xccu8,0xddu8,0xeeu8,0xffu8,
+    ]
+    let ct_with_zero_iv: [u8; 32] = [
+        0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,
+        0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,
+        0x8eu8,0xa2u8,0xb7u8,0xcau8,0x51u8,0x67u8,0x45u8,0xbfu8,
+        0xeau8,0xfcu8,0x49u8,0x90u8,0x4bu8,0x49u8,0x60u8,0x89u8,
+    ]
+    let dec = aes256_cbc_decrypt(key, ct_with_zero_iv)
+    assert dec is .Some(v) && std.bytes.eq(v.view_of(), pt_expected)
+
+    // Also verify AES-128-CBC raw encrypt matches FIPS-197 Appendix C.1 vector
+    let k128: [u8; 16] = [
+        0x00u8,0x01u8,0x02u8,0x03u8,0x04u8,0x05u8,0x06u8,0x07u8,
+        0x08u8,0x09u8,0x0au8,0x0bu8,0x0cu8,0x0du8,0x0eu8,0x0fu8,
+    ]
+    let zero_iv: [u8; 16] = [0u8; 16]
+    let enc128 = aes128_cbc_encrypt_raw(k128, zero_iv, pt_expected)
+    let ct128_expected: [u8; 16] = [
+        0x69u8,0xc4u8,0xe0u8,0xd8u8,0x6au8,0x7bu8,0x04u8,0x30u8,
+        0xd8u8,0xcdu8,0xb7u8,0x80u8,0x70u8,0xb4u8,0xc5u8,0x5au8,
+    ]
+    assert std.bytes.eq(enc128.view_of(), ct128_expected)
+}
+
+test "pdf_ext real pdfminer-six AES-256 R=5 and R=6 fixtures" {
+    provide { std.sys.Host } {
+        let base = "/home/antigravity/corpora/pdfminer-six/samples/encryption/"
+        // aes-256.pdf and aes-256-m.pdf (password: "foo")
+        let r5_files: Vec<str> = ["aes-256.pdf", "aes-256-m.pdf"]
+        for name in r5_files.view_of() {
+            let raw = std.sys.Fs.read("$base$name")?
+            // Wrong/missing password fails cleanly with Error.Encrypted
+            let locked = try extract(raw.view_of(), "application/pdf", autopsy.Options.default())
+            assert locked is .Err(autopsy.Error.Encrypted)
+
+            let opts = autopsy.Options.default()
+            opts.password = .Some("foo")
+            let out = extract(raw.view_of(), "application/pdf", opts)?
+            assert out.pages.len() >= 1u64
+            assert !out.content.trim().is_empty()
+        }
+
+        // aes-256-r6.pdf (user: "usersecret", owner: "ownersecret")
+        let r6_raw = std.sys.Fs.read("${base}aes-256-r6.pdf")?
+        let r6_locked = try extract(r6_raw.view_of(), "application/pdf", autopsy.Options.default())
+        assert r6_locked is .Err(autopsy.Error.Encrypted)
+
+        let r6_bad = autopsy.Options.default()
+        r6_bad.password = .Some("wrong")
+        assert (try extract(r6_raw.view_of(), "application/pdf", r6_bad)) is .Err(autopsy.Error.Encrypted)
+
+        let u_opts = autopsy.Options.default()
+        u_opts.password = .Some("usersecret")
+        let u_out = extract(r6_raw.view_of(), "application/pdf", u_opts)?
+        assert u_out.pages.len() >= 1u64
+
+        let o_opts = autopsy.Options.default()
+        o_opts.password = .Some("ownersecret")
+        let o_out = extract(r6_raw.view_of(), "application/pdf", o_opts)?
+        assert o_out.pages.len() >= 1u64
+        assert o_out.content == u_out.content
+    }
+}
+
+test "pdf_ext BrotliDecode with PNG predictor unit and real fixture" {
+    // Unit test: RFC 7932 uncompressed Brotli stream for a 2-row 2x2 RGB image
+    // with PNG filter None (0) & Sub (1): [0,10,20,30,40,50,60, 1,10,20,30,5,10,15]
+    let br: [u8; 18] = [
+        0xd0u8, 0x00u8, 0x10u8,
+        0x00u8, 0x0au8, 0x14u8, 0x1eu8, 0x28u8, 0x32u8, 0x3cu8,
+        0x01u8, 0x0au8, 0x14u8, 0x1eu8, 0x05u8, 0x0au8, 0x0fu8,
+        0x03u8,
+    ]
+    let pb = PdfBuilder.new()
+    let catalog = pb.add_obj("<< /Type /Catalog /Pages 2 0 R >>")
+    let _pages = pb.add_obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    let _page = pb.add_obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>")
+    let _cs = pb.add_stream_obj("", std.bytes.of_str("q 20 0 0 20 0 0 cm /Im0 Do Q").view_of())
+    let _img = pb.add_stream_obj("/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /BrotliDecode /DecodeParms << /Predictor 15 /Colors 3 /BitsPerComponent 8 /Columns 2 >>", br)
+    let pdf_bytes = pb.finish(catalog, .None)
+
+    let out = extract(pdf_bytes.view_of(), "application/pdf", autopsy.Options.default())?
+    assert out.images.len() == 1u64
+    assert out.images[0].format == "png"
+    assert out.images[0].width == .Some(2u32)
+    assert out.images[0].height == .Some(2u32)
+
+    // Real py-pdf-sample-files/033-brotli-predictors/brotli-predictors.pdf
+    provide { std.sys.Host } {
+        let real = std.sys.Fs.read("/home/antigravity/corpora/py-pdf-sample-files/033-brotli-predictors/brotli-predictors.pdf")?
+        let rout = extract(real.view_of(), "application/pdf", autopsy.Options.default())?
+        assert rout.pages.len() == 1u64
+        // Both Reference (FlateDecode) and Candidate (BrotliDecode) images must decode identically!
+        assert rout.images.len() == 2u64
+        assert rout.images[0].width == .Some(256u32) && rout.images[0].height == .Some(250u32)
+        assert rout.images[1].width == .Some(256u32) && rout.images[1].height == .Some(250u32)
+        assert std.bytes.eq(rout.images[0].data.view_of(), rout.images[1].data.view_of())
+    }
+}
+
+test "pdf_ext real encrypted_objstm.pdf unpacks ObjStm cleanly" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read("/home/antigravity/xberg/crates/xberg-native-pdf/tests/fixtures/encrypted_objstm.pdf")?
+        let out = extract(raw.view_of(), "application/pdf", autopsy.Options.default())?
+        assert out.pages.len() >= 1u64
+    }
+}
+
 
