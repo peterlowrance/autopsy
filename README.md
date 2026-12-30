@@ -4,6 +4,10 @@
 
 [![CI](https://github.com/peterlowrance/autopsy/actions/workflows/ci.yml/badge.svg)](https://github.com/peterlowrance/autopsy/actions/workflows/ci.yml)
 
+<p align="center">
+  <img src="assets/autopsy-promo.webp" alt="Autopsy v0.5.1 demo: PDF to Markdown extraction, OCR-free image hand-off, throughput and peak memory benchmarks" width="900">
+</p>
+
 Autopsy is a pure-Blood, zero-IO, OCR-free document detection and extraction library designed as a modern replacement for Apache Tika. It models its output after Xberg's clean `ExtractedImage` hand-off contract. Built on Blood `0.0.26`.
 
 ## Features
