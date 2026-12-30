@@ -501,6 +501,15 @@ test "charset v4 short text bigram disambiguation" {
     assert rk_out == "¥100｡｢｣"
 }
 
+test "eml extracts embedded document attachments recursively" {
+    let rtf_doc = r#"{\rtf1\ansi Attached report content}"#
+    let b64 = std.enc.base64_str(std.bytes.of_str(rtf_doc).view_of(), std.enc.Base64.Standard)
+    let eml = "From: alice@example.com\r\nSubject: Report\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"bnd1\"\r\n\r\n--bnd1\r\nContent-Type: text/plain\r\n\r\nSee attached.\r\n--bnd1\r\nContent-Type: application/rtf; name=\"note.rtf\"\r\nContent-Transfer-Encoding: base64\r\n\r\n${b64}\r\n--bnd1--\r\n"
+    let out = extract(std.bytes.of_str(eml).view_of(), "message/rfc822", autopsy.Options.default())?
+    assert out.content.contains("See attached.")
+    assert out.content.contains("Attached report content")
+}
+
 @tag("corpus")
 test "text recall regressions big preamble xml binary rtf rquote eml html" {
     let checked: u64 = 0u64

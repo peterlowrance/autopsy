@@ -242,6 +242,113 @@ fn extract_pptx_comments(
     }
 }
 
+fn extract_pptx_slide_masters(
+    archive: zip.Archive,
+    zopts: zip.Options,
+    mut full_parts: Vec<str>,
+) {
+    let seen: Set<str> = Set.new()
+    let entries = archive.entries()
+    for ei in 0..entries.len() {
+        let entry = entries[ei]
+        if !entry.path.starts_with("ppt/slideMasters/") || !entry.path.ends_with(".xml") {
+            continue
+        }
+        let .Some(mb) = (try archive.bytes_at(ei, zopts)).ok() else {
+            continue
+        }
+        let sc = xml.Scanner.with_options(xml_opts())
+        sc.push(mb.view_of())
+        sc.finish()
+        let in_sp = false
+        let sp_depth: u64 = 0u64
+        let has_ph = false
+        let in_t = false
+        let cur_p = ""
+        let sp_lines: Vec<str> = []
+        loop {
+            let step = sc.next() catch { xml.Error.Malformed { .. } | xml.Error.Truncated { .. } | xml.Error.TooLarge { .. } | xml.Error.TooManyAttributes { .. } | xml.Error.WrongState { .. } => break }
+            match step {
+                .Token { token } => {
+                    let buf = sc.buffer()
+                    let tag = token.local(buf)
+                    match token.kind {
+                        .StartTag => {
+                            if std.bytes.eq(tag, "sp") {
+                                if !in_sp {
+                                    in_sp = true
+                                    sp_depth = 1u64
+                                    has_ph = false
+                                    sp_lines.clear()
+                                    cur_p = ""
+                                } else {
+                                    sp_depth += 1u64
+                                }
+                            } else if in_sp {
+                                if std.bytes.eq(tag, "ph") {
+                                    has_ph = true
+                                } else if std.bytes.eq(tag, "t") {
+                                    in_t = true
+                                } else if std.bytes.eq(tag, "p") {
+                                    cur_p = ""
+                                } else if std.bytes.eq(tag, "br") {
+                                    cur_p.push("\n")
+                                }
+                            }
+                        }
+                        .EmptyTag => {
+                            if in_sp {
+                                if std.bytes.eq(tag, "ph") {
+                                    has_ph = true
+                                } else if std.bytes.eq(tag, "br") {
+                                    cur_p.push("\n")
+                                }
+                            }
+                        }
+                        .Text | .Cdata => {
+                            if in_sp && in_t && !has_ph {
+                                cur_p.push(tok_text_decoded(token, buf))
+                            }
+                        }
+                        .EndTag => {
+                            if in_sp {
+                                if std.bytes.eq(tag, "t") {
+                                    in_t = false
+                                } else if std.bytes.eq(tag, "p") {
+                                    let tr = cur_p.trim()
+                                    if !tr.is_empty() && !has_ph {
+                                        sp_lines.push(tr)
+                                    }
+                                    cur_p = ""
+                                } else if std.bytes.eq(tag, "sp") {
+                                    if sp_depth <= 1u64 {
+                                        if !has_ph && !sp_lines.is_empty() {
+                                            let joined = std.text.join(sp_lines, "\n").trim()
+                                            if !joined.is_empty() && !seen.contains(joined) {
+                                                seen.insert(joined.clone())
+                                                full_parts.push(joined)
+                                            }
+                                        }
+                                        in_sp = false
+                                        sp_depth = 0u64
+                                        has_ph = false
+                                        in_t = false
+                                        sp_lines.clear()
+                                    } else {
+                                        sp_depth -= 1u64
+                                    }
+                                }
+                            }
+                        }
+                        _ => (),
+                    }
+                }
+                .NeedMore | .Eof => break,
+            }
+        }
+    }
+}
+
 pub fn extract_pptx(
     archive: zip.Archive,
     zopts: zip.Options,
@@ -427,6 +534,7 @@ pub fn extract_pptx(
     extract_metafile_texts_in_prefix(archive, "ppt/media/", zopts, opts, mut full_parts)
     extract_diagrams_in_prefix(archive, "ppt/diagrams/", zopts, mut full_parts)
     extract_pptx_comments(archive, zopts, mut full_parts)
+    extract_pptx_slide_masters(archive, zopts, mut full_parts)
     extract_embedded_ole_objects(archive, "ppt/embeddings/", zopts, opts, mut full_parts, mut images, mut warnings)
 
     if meta.page_count is .None {

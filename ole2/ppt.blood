@@ -196,18 +196,33 @@ priv fn extract_ppt_embedded_stg(
 }
 
 priv fn extract_embedded_zip_ooxml(data: [u8], opts: autopsy.Options, mut out_parts: Vec<str>) {
+    let (det_mime, _, _) = autopsy.detect.detect_format(data, .None)
+    if det_mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        || det_mime == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        || det_mime == "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        || det_mime == "application/vnd.ms-excel.sheet.binary.macroenabled.12"
+        || det_mime == "application/vnd.ms-visio.drawing.main+xml"
+        || det_mime == "application/vnd.ms-xpsdocument" {
+        if (try autopsy.ooxml.extract(data, det_mime, opts)) is .Ok(out) {
+            let t = out.content.trim()
+            if !t.is_empty() {
+                out_parts.push(t)
+            }
+        }
+        return
+    }
     let mimes: Vec<str> = [
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     ]
     for mime in mimes.view_of() {
         if (try autopsy.ooxml.extract(data, mime, opts)) is .Ok(out) {
             let t = out.content.trim()
             if !t.is_empty() {
                 out_parts.push(t)
+                return
             }
-            return
         }
     }
 }

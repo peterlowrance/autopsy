@@ -21,14 +21,14 @@ Autopsy is a pure-Blood, zero-IO, OCR-free document detection and extraction lib
 | Family | Formats & Depth Features |
 |---|---|
 | **PDF** | `application/pdf` (reading-order text, ToUnicode/encoding decoding, **JIS H/V CMap support**, **ISO 32000-1 `/ActualText` marked content**, `Flate`/`LZW`/`ASCII85`/`ASCIIHex`/`BrotliDecode` + predictors/`DCT`/`JPX` filters, **wrong-`/Length` stream recovery**, **`/ObjStm` unpacking**, **document outlines**, **CCITTFax G3/G4 -> PNG**, **AcroForms**, **XFA**, **page annotations, links & PDF 2.0 UTF-8 highlights**, **embedded file attachments**, **Standard Security Handler V=1/2/4/5 (RC4-40/128, AES-128-CBC, AES-256-CBC R5/R6) with empty-password auto-unlock**, `needs_ocr` accounting) |
-| **OOXML** | `.docx`, `.xlsx`, `.pptx`, **`.xlsb`** (BIFF12), **`.vsdx`** (Visio), **`.xps`** (OpenXPS), **Word 2006 Flat OPC XML** (`<pkg:package>`) — metadata, Markdown tables, speaker notes, **comments & SmartArt**, **embedded OLE objects**, **WMF/EMF metafile text & preservation**, lenient Central-Directory ZIP fallback for non-UTF-8 / local-header-mismatch spreadsheets |
+| **OOXML** | `.docx`, `.xlsx`, `.pptx`, **`.xlsb`** (BIFF12), **`.vsdx`** (Visio), **`.xps`** (OpenXPS), **Word 2006 Flat OPC XML** (`<pkg:package>`) — metadata, Markdown tables, speaker notes, **slide-master footers**, **comments & SmartArt**, **embedded OLE objects**, **WMF/EMF metafile text & preservation**, lenient Central-Directory ZIP fallback for non-UTF-8 / local-header-mismatch spreadsheets |
 | **Apple iWork** | **`.pages`**, **`.numbers`**, **`.key`** (modern IWA/Snappy + legacy XML) |
 | **ODF & EPUB** | `.odt`, `.ods`, `.odp`, **`.odg`** (OpenDocument Graphics), `.epub`, flat ODF (**`.fodt`**, **`.fods`**, **`.fodp`**) — **headers, footers, notes, and master slide footers** |
-| **Legacy Microsoft / OLE2** | `.doc` (incl. **`ObjectPool` embedded docs**), `.xls`, `.ppt` (incl. **`SlideListWithText` & embedded `Package`/`CONTENTS`**), `.msg` (incl. **HTML/RTF body priority, `\fromhtml1`, & recipient extraction**), **`.one`** (OneNote), **`.pub`** (Publisher), **`.vsd`** (Visio), **`.pst`** (Outlook PST), **master slide text, embedded OLE objects, textboxes, and Excel date formatting**, plus `application/x-ole-storage` auto-dispatch |
+| **Legacy Microsoft / OLE2** | `.doc` (incl. **`ObjectPool` embedded docs**), `.xls`, `.ppt` (incl. **`SlideListWithText` & embedded `Package`/`CONTENTS`/OOXML**), `.msg` (incl. **HTML/RTF body priority, `\fromhtml1`, & recipient extraction**), **`.one`** (OneNote), **`.pub`** (Publisher), **`.vsd`** (Visio), **`.pst`** (Outlook PST), **master slide text, embedded OLE objects, textboxes, and Excel date formatting**, plus `application/x-ole-storage` auto-dispatch |
 | **Publishing, Academic & Outlines** | **`.hwpx`** (Korean OWPML), **`.hwp`**, **`.tex`** (LaTeX), **`.bib`** (BibTeX), **`.adoc`** (AsciiDoc), **`.rst`** (reStructuredText), **`.org`** (Org-mode), **JATS XML**, **DocBook XML**, **`.opml`**, **`.wpd`**, **`.chm`**, **`.mobi`**, **`.fb2`** |
 | **E-books, Archives & Misc** | **`.ipynb`**, **`.mbox`**, **`.mhtml`/`.mht`** (MIME web archive), **`.tnef`** (`winmail.dat`), **`.ics`**, **`.vcf`**, **`.rss`**, **`.atom`**, **`.srt`**, **`.vtt`**, **`.warc`**, **`.wacz`** |
 | **Data, Media & Code** | **`.parquet`**, **`.arrow`**, **`.sqlite`**, **`.flac`**, **`.mp3`**, **`.ogg`**, **`.mp4`**, **`.m4a`**, **`.wav`**, **ELF / Mach-O / PE**, **source code** |
-| **Web, Email & Text** | `.html` (with optional **`readability: true`** boilerplate stripping), `.xhtml`, `.xml`, `.eml`, `.rtf` (with **embedded `\objdata` image, OLE2, OLE1 Package & PDF extraction**), `.csv`, `.tsv`, `.yaml`, `.toml`, `.json`, `.txt`, `.md` (with **legacy charset auto-detection & bigram scoring**) |
+| **Web, Email & Text** | `.html` (with optional **`readability: true`** boilerplate stripping), `.xhtml`, `.xml`, `.eml` (with **recursive document attachment extraction**), `.rtf` (with **embedded `\objdata` image, OLE2, OLE1 Package & PDF extraction**), `.csv`, `.tsv`, `.yaml`, `.toml`, `.json`, `.txt`, `.md` (with **legacy charset auto-detection & bigram scoring**) |
 | **Standalone Images** | `.jpg`, `.png`, `.webp`, `.gif`, `.tiff`, `.bmp`, `.svg` (with **`<text>` & `<desc>` extraction**), **`.heic`**, **`.heif`**, **`.avif`**, **`.jxl`**, **`.jp2`**, **`.j2k`**, **`.jpx`**, **`.jb2`**, **`.psd`**, **`.ico`** (header/viewport probe + **EXIF / XMP / IPTC** metadata + passthrough) |
 
 > **Security note on PDF decryption:** PDF Standard Security Handler decryption (`RC4-40/128`, `AES-128-CBC`, `AES-256-CBC` R5/R6) is implemented strictly for **reading** user-provided documents (including empty-password auto-unlock for owner-only permissions restrictions). Blood's cryptography (`std.crypto`) and these pure-Blood decryption helpers are pre-alpha and unaudited — do not rely on them for security-critical encryption.
@@ -123,16 +123,16 @@ Measured across the 68-file corpus (53 text-bearing files in Tika, 15 zero-text,
 
 | Metric | `autopsy` |
 |---|---:|
-| Mean token recall | **94.02%** |
+| Mean token recall | **94.30%** |
 | Median token recall | **100.00%** |
-| Files `≥ 95%` recall | **43 / 53** |
-| Files `80–95%` recall | **5 / 53** |
+| Files `≥ 95%` recall | **45 / 53** |
+| Files `80–95%` recall | **3 / 53** |
 | Files `< 80%` recall | **5 / 53** |
 | Metadata diffs (`title` / `author`) | **0** |
 | `U+FFFD` replacement characters | **0 files (0 total)** |
 | Tika / Autopsy errors | **0 / 0** |
 
-All 5 remaining `< 80%` diffs are embedded image/attachment filenames emitted as text by Tika (e.g. `image1.jpeg`, `embed.doc`) that `autopsy` intentionally separates into `doc.images` or extracts inline without filename scaffolding.
+All 8 remaining `< 95%` diffs are synthetic embedded image/attachment filenames emitted as body text by Tika (e.g. `image1.jpeg`, `UNKNOWN-2`, `embed.doc`) that `autopsy` intentionally separates into `doc.images` or extracts inline without filename scaffolding, plus one nested generic ZIP-of-ZIPs inside RTF.
 
 ### 821-File External Non-Tika Corpus
 

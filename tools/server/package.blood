@@ -1,6 +1,6 @@
 Package {
     name: "autopsy_server"
-    version: "0.5.0"
+    version: "0.5.1"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
     deps: [
         Dep { name: "autopsy" },

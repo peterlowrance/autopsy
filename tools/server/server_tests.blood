@@ -42,7 +42,7 @@ test "health endpoint" {
         assert resp.status == 200u16
         let body = resp_body_str(resp)?
         assert body.contains("\"status\":\"ok\"")
-        assert body.contains("0.5.0")
+        assert body.contains("0.5.1")
     }
 }
 

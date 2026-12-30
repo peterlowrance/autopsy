@@ -608,6 +608,21 @@ test "ooxml_xlsx_backslash_and_renamed_workbook" {
     assert out3.content.contains("Hello")
 }
 
+test "pptx extracts non-placeholder slide master footer text" {
+    let pres_xml = r#"<?xml version="1.0" encoding="UTF-8"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>"#
+    let pres_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>"#
+    let slide_xml = r#"<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Slide Body</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+    let master_xml = r#"<?xml version="1.0" encoding="UTF-8"?><p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Click to edit Master title style</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:nvPr/></p:nvSpPr><p:txBody><a:p><a:r><a:t>© 2026 Acme Corporation</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sldMaster>"#
+    let arch = zip.Archive.new()
+    arch.put("ppt/presentation.xml", std.bytes.of_str(pres_xml).view_of(), zip.Method.Stored)?
+    arch.put("ppt/_rels/presentation.xml.rels", std.bytes.of_str(pres_rels).view_of(), zip.Method.Stored)?
+    arch.put("ppt/slides/slide1.xml", std.bytes.of_str(slide_xml).view_of(), zip.Method.Stored)?
+    arch.put("ppt/slideMasters/slideMaster1.xml", std.bytes.of_str(master_xml).view_of(), zip.Method.Stored)?
+    let out = extract(arch.to_bytes().view_of(), PPTX_MIME, autopsy.Options.default())?
+    assert out.content.contains("Slide Body")
+    assert out.content.contains("© 2026 Acme Corporation")
+    assert !out.content.contains("Click to edit Master title style")
+}
 
 @tag("corpus")
 test "recall fixes: PPTX/XLSX comments and SmartArt diagramData" {

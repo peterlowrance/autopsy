@@ -458,6 +458,52 @@ fn collect_eml_part(
         if !s.is_empty() {
             html_parts.push(s)
         }
+    } else if media == "message/rfc822" {
+        collect_eml_part(part_bytes, depth + 1u64, opts, mut plain_parts, mut html_parts, mut images, mut warnings)
+    } else if depth <= 4u64 && !part_bytes.is_empty() && part_bytes.len() <= opts.limits.max_input_bytes {
+        let (det_mime, conf, _ext) = autopsy.detect.detect_format(part_bytes, .None)
+        if conf >= 0.8
+            && det_mime != "message/rfc822"
+            && det_mime != "application/x-mimearchive"
+            && det_mime != "text/plain"
+            && !det_mime.starts_with("image/") {
+            let sub_opts = autopsy.Options {
+                limits: opts.limits,
+                extract_images: opts.extract_images,
+                filename_hint: .None,
+                mime_hint: .Some(det_mime),
+                password: opts.password.clone(),
+                readability: opts.readability,
+            }
+            if (try autopsy.extract_with(part_bytes, sub_opts)) is .Ok(sub_doc) {
+                let st = sub_doc.content.trim()
+                if !st.is_empty() {
+                    plain_parts.push(st)
+                }
+                let rev_imgs: Vec<autopsy.ExtractedImage> = []
+                while (try sub_doc.images.pop()) is .Ok(img) {
+                    rev_imgs.push(move img)
+                }
+                while (try rev_imgs.pop()) is .Ok(img) {
+                    if images.len() >= opts.limits.max_images {
+                        break
+                    }
+                    let moved = autopsy.ExtractedImage {
+                        index: images.len(),
+                        page: img.page,
+                        format: move img.format,
+                        width: img.width,
+                        height: img.height,
+                        colorspace: move img.colorspace,
+                        bits_per_component: img.bits_per_component,
+                        is_mask: img.is_mask,
+                        bbox: img.bbox,
+                        data: move img.data,
+                    }
+                    images.push(move moved)
+                }
+            }
+        }
     }
 }
 
